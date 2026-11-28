@@ -200,10 +200,15 @@ class PSDJobTests(unittest.TestCase):
             export_psd(Image.new('RGB',(10,10)),Page(''),dest)
             self.assertEqual(list(Path(folder).iterdir()),[dest])
 
-    def test_unprepared_translation_cannot_silently_disappear(self):
-        page=Page('source.png',[Bubble([0,0,100,100],translation='สวัสดี')])
+    def test_unprepared_translation_is_auto_laid_out_and_not_lost(self):
+        bubble=Bubble([0,0,100,100],translation='สวัสดี')
+        page=Page('source.png',[bubble])
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError,'เพิ่ม Text'):prepare_job(folder,Image.new('RGB',(100,100)),page)
+            job=prepare_job(folder,Image.new('RGB',(100,100),'white'),page)
+            self.assertEqual(len(job['texts']),1)
+            self.assertEqual(job['texts'][0]['translation'],'สวัสดี')
+            self.assertEqual(job['texts'][0]['id'],bubble.id)
+            self.assertTrue(is_current(bubble))
 
     def test_existing_psd_is_never_overwritten_and_cancel_has_no_launch(self):
         with tempfile.TemporaryDirectory() as folder,patch('photoshop_export.run_script') as run:

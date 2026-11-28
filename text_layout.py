@@ -2182,6 +2182,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
          'alignment':'center','layout_version':'3.1','paragraph_style':'manga-centred',
          'boundary_found':bool(found),'needs_review':bool(overflow_fallback or not found or size<14),**CHARACTER_STYLE}
     if chosen!=FONT_NAME:out['font_choice']=chosen
+    if chosen!=chosen_req:out['requested_font']=chosen_req
     if c_size>0:out['custom_size']=c_size
     if c_width>0:out['custom_width']=c_width
     return out
@@ -2224,14 +2225,15 @@ def is_current(bubble):
     if not layer:return False
     chosen=normalize_font_choice(getattr(bubble,'font_choice',None) or FONT_NAME)
     layer_font=normalize_font_choice(layer.get('font_choice',FONT_NAME))
+    req_font=normalize_font_choice(layer['requested_font']) if layer.get('requested_font') else None
     c_size=int(getattr(bubble,'custom_size',0) or 0)
     c_width=int(getattr(bubble,'custom_width',0) or 0)
     c_off=_normalize_offset(getattr(bubble,'text_offset',[]))
     c_rot=_normalize_rotation(getattr(bubble,'custom_rotation',None))
     l_rot=_normalize_rotation(layer.get('custom_rotation',None))
-    font_ok=(layer_font==chosen or layer_font==FONT_NAME)
-    return bool(layer['translation']==bubble.translation.strip().replace('\r\n','\n').replace('\r','\n')
-                and layer['bubble_box']==list(bubble.box)
+    font_ok=(layer_font==chosen or (req_font is not None and req_font==chosen))
+    return bool(layer.get('translation')==(bubble.translation or '').strip().replace('\r\n','\n').replace('\r','\n')
+                and layer.get('bubble_box')==list(bubble.box)
                 and layer.get('bubble_quad',[])==getattr(bubble,'quad',[])
                 and font_ok
                 and int(layer.get('custom_size',0) or 0)==c_size

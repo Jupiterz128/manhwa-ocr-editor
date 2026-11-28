@@ -13,7 +13,7 @@ import tempfile
 import time
 from photopea_export import PhotopeaSession
 from bubble_cleaner import compose_page
-from text_layout import FONT_NAME, FONT_POSTSCRIPT, is_current, resolve_font, validate_layer
+from text_layout import FONT_NAME, FONT_POSTSCRIPT, is_current, layout_text, resolve_font, validate_layer
 
 COMPONENT_VERSION='4.0'
 DEFAULT_PSD_BACKEND='photoshop'
@@ -220,21 +220,57 @@ try {
     return []
 
 
+def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
+    """Auto-layout a bubble whose translation/font/frame changed or wasn't laid out yet."""
+    previous=copy.deepcopy(bubble.text_layer) if isinstance(bubble.text_layer,dict) else {}
+    chosen=getattr(bubble,'font_choice',None) or FONT_NAME
+    layer=layout_text(
+        work_im,
+        bubble,
+        bubble.translation,
+        font_choice=chosen,
+        original=image,
+        cleaned=clean_im,
+        custom_size=getattr(bubble,'custom_size',0),
+        custom_width=getattr(bubble,'custom_width',0),
+        text_offset=getattr(bubble,'text_offset',[]),
+        custom_rotation=getattr(bubble,'custom_rotation',None),
+        page_bubbles=page.bubbles,
+    )
+    if previous.get('alignment') in ('left','center','right'):
+        layer['alignment']=previous['alignment']
+    if previous.get('manual_effects') and isinstance(previous.get('color'),list) and len(previous['color'])==3:
+        layer['color']=previous['color']
+    if previous.get('hidden'):
+        layer['hidden']=True
+    bubble.text_layer=layer
+    return layer
+
+
 def prepare_job(folder,image,page,include_text=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     image.convert('RGB').save(folder/'background.png',compress_level=1)
     job={'background':str(folder/'background.png'),'font':FONT_POSTSCRIPT,'patches':[],'texts':[],
          'output':str(folder/'result.psd'),
          'report':str(folder/'report.json'),'cancel_file':str(folder/'cancel.flag')}
+    clean_im=None
     if page.clean_patches:
         path=folder/'clean.png'
-        compose_page(image,page.clean_patches).save(path,compress_level=1)
+        clean_im=compose_page(image,page.clean_patches)
+        clean_im.save(path,compress_level=1)
         job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
     if include_text:
+        work_im=clean_im if clean_im is not None else image
         for index,b in enumerate(page.bubbles):
-            if not b.translation.strip() and not b.text_layer:continue
-            if not is_current(b):raise ValueError(f'กรอบ {index+1}: คำแปล/ฟอนต์/กรอบเปลี่ยนแล้วหรือยังไม่ได้เพิ่ม Text — กดเพิ่ม Text เพื่อจัดใหม่ก่อน')
-            layer=b.text_layer;validate_layer(layer)
+            if not (b.translation or '').strip():
+                continue
+            if isinstance(b.text_layer,dict) and b.text_layer.get('hidden'):
+                continue
+            if not is_current(b):
+                layer=_sync_bubble_text_layer(image,work_im,clean_im,page,b)
+            else:
+                layer=b.text_layer
+            validate_layer(layer)
             if layer['box'][2]>image.width or layer['box'][3]>image.height:raise ValueError('ชั้นข้อความอยู่นอกภาพ')
             job['texts'].append(dict(layer,id=b.id,name=f'TEXT {index+1:03d} - {b.id}'))
     return job

@@ -1532,7 +1532,7 @@ def export(key: str, d: dict):
                             b.text_layer.update(effects())
                     if fmt != 'mtp':
                         visible = copy.copy(p)
-                        visible.bubbles = [b for b in p.bubbles if not b.text_layer.get('hidden')]
+                        visible.bubbles = [b for b in p.bubbles if not (b.text_layer or {}).get('hidden')]
                         out = _unique_path(folder, f'{i:02}', '.psd')
                         progress['status']=f'กำลังส่งออกหน้า {i}/{len(pages)} ผ่าน {d["backend"]}…'
                         started = perf_counter()

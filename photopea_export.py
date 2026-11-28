@@ -489,6 +489,8 @@ class PhotopeaSession:
             for item in job['texts']:
                 if cancel is not None and cancel.is_set():
                     raise InterruptedError('หยุดส่งออกแล้ว')
+                if not str(item.get('text') or '').strip():
+                    continue
                 choice=item.get('font_choice') or item.get('font') or FONT_NAME
                 ps_name,warn=self.ensure_font(choice)
                 if warn and warn not in warnings:
