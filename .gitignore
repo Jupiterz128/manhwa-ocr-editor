@@ -47,3 +47,4 @@ dist/
 gemini_api_key.txt
 runner_cache/
 runner_jobs/
+.update_backup/

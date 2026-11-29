@@ -1,16 +1,27 @@
-"""Build a lightweight, self-installing Desktop ZIP package for friends.
+"""Build the Desktop Friend ZIP, Code-Only Update ZIP, and version.json manifest.
 
-Output: dist/ManhwaOCREditor_Friend.zip
+Outputs in `dist/` (or `output_zip.parent`):
+1. `ManhwaOCREditor_Friend.zip` — First-time self-installing Desktop package (with `update_config.json`)
+2. `ManhwaOCREditor_Update_<version>.zip` — Lightweight code-only update package (~0.5 MB)
+3. `version.json` — Release manifest with auto-computed `sha256` and `size_bytes`
+
 Strictly whitelists only Desktop UI files and excludes secrets, runner caches,
 Git metadata, virtualenvs, and heavy AI weights.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
+from urllib.parse import urljoin
 import zipfile
+
+from app_updater import is_whitelisted_update_path
+from app_version import APP_VERSION, normalize_version
 
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -20,6 +31,8 @@ DEFAULT_OUTPUT = REPO_ROOT / 'dist' / 'ManhwaOCREditor_Friend.zip'
 DESKTOP_FILES = (
     'app_ui.py',
     'app_ui_legacy.py',
+    'app_updater.py',
+    'app_version.py',
     'bubble_cleaner.py',
     'check_installation.py',
     'clean_diagnostics.py',
@@ -404,6 +417,101 @@ def _copy_whitelisted_dir(src_dir: Path, dst_dir: Path) -> None:
         shutil.copy2(item, target)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _stamp_app_version(app_version_path: Path, version: str) -> None:
+    """Update `APP_VERSION = '...'` inside the staged `app_version.py` only."""
+    text = app_version_path.read_text(encoding='utf-8')
+    updated, count = re.subn(
+        r"^APP_VERSION\s*=\s*['\"][^'\"]+['\"]",
+        f"APP_VERSION = '{version}'",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise RuntimeError('Could not stamp APP_VERSION in staged app_version.py')
+    app_version_path.write_text(updated, encoding='utf-8', newline='\n')
+
+
+def _normalize_changelog(changelog: list[str] | str | None, version: str) -> list[str]:
+    items: list[str] = []
+    if isinstance(changelog, str):
+        raw_list = [changelog]
+    elif isinstance(changelog, (list, tuple)):
+        raw_list = list(changelog)
+    else:
+        raw_list = []
+    for entry in raw_list:
+        for line in str(entry or '').splitlines():
+            clean = line.strip().lstrip('-•*').strip()
+            if clean:
+                items.append(clean)
+    if not items:
+        items = [f'อัปเดต Manhwa OCR Editor v{version} (ปรับปรุงประสิทธิภาพและแก้ไขข้อบกพร่อง)']
+    return items
+
+
+def _derive_download_url(manifest_url: str, update_zip_name: str, explicit_download_url: str = '') -> str:
+    explicit = str(explicit_download_url or '').strip()
+    if explicit:
+        return explicit
+    m_url = str(manifest_url or '').strip()
+    if m_url.lower().startswith(('http://', 'https://')):
+        return urljoin(m_url, update_zip_name)
+    return ''
+
+
+def verify_update_zip(zip_path: Path) -> dict:
+    """Verify the code-only update ZIP contains ONLY whitelisted code files and zero secrets."""
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        names = sorted(zf.namelist())
+
+    violations = []
+    for name in names:
+        norm = name.replace('\\', '/')
+        if not is_whitelisted_update_path(norm):
+            violations.append(f'Non-whitelisted entry in update ZIP: {norm}')
+
+    required = (
+        'app_version.py',
+        'app_updater.py',
+        'web_api.py',
+        'manhwa_ocr.py',
+        'photoshop_export.jsx',
+        'requirements_friend.txt',
+        'web/index.html',
+        'web/studio.css',
+        'web/studio.js',
+    )
+    name_set = set(names)
+    missing = [req for req in required if req not in name_set]
+
+    if violations:
+        raise RuntimeError('Update ZIP failed whitelist verification:\n' + '\n'.join(violations))
+    if missing:
+        raise RuntimeError('Update ZIP is missing required code files:\n' + '\n'.join(missing))
+
+    size_bytes = zip_path.stat().st_size
+    return {
+        'zip_path': str(zip_path),
+        'file_count': len(names),
+        'size_bytes': size_bytes,
+        'size_mb': round(size_bytes / (1024 * 1024), 3),
+        'sha256': _sha256_file(zip_path),
+        'names': names,
+    }
+
+
 def verify_release_zip(zip_path: Path) -> dict:
     """Verify the produced ZIP contains required Desktop files and zero forbidden/secret entries."""
     with zipfile.ZipFile(zip_path, 'r') as zf:
@@ -426,6 +534,9 @@ def verify_release_zip(zip_path: Path) -> dict:
         'วิธีใช้งานเบื้องต้น.txt',
         'requirements_friend.txt',
         'prepare_friend_models.py',
+        'app_version.py',
+        'app_updater.py',
+        'update_config.json',
         'web_api.py',
         'manhwa_ocr.py',
         'photopea_export.py',
@@ -455,11 +566,24 @@ def build_friend_release(
     *,
     source_root: Path = REPO_ROOT,
     output_zip: Path = DEFAULT_OUTPUT,
+    version: str | None = None,
+    changelog: list[str] | str | None = None,
+    manifest_url: str = '',
+    download_url: str = '',
 ) -> dict:
-    """Stage Desktop-only files into a temporary folder and compress to `output_zip`."""
+    """Stage Desktop files and build Friend ZIP, Code-Only Update ZIP, and version.json."""
     source_root = Path(source_root).resolve()
     output_zip = Path(output_zip).resolve()
-    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = output_zip.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ver = normalize_version(version or APP_VERSION)
+    manifest_url_clean = str(manifest_url or '').strip()
+    changelog_items = _normalize_changelog(changelog, ver)
+    update_zip_name = f'ManhwaOCREditor_Update_{ver}.zip'
+    update_zip_path = out_dir / update_zip_name
+    manifest_path = out_dir / 'version.json'
+    update_config_text = json.dumps({'manifest_url': manifest_url_clean}, ensure_ascii=False, indent=2) + '\n'
 
     with tempfile.TemporaryDirectory(prefix='manhwa-friend-stage-') as tmp:
         stage = Path(tmp) / 'stage'
@@ -475,16 +599,22 @@ def build_friend_release(
         if missing_sources:
             raise FileNotFoundError(f'Missing required desktop source files: {", ".join(missing_sources)}')
 
+        _stamp_app_version(stage / 'app_version.py', ver)
+
         for dir_name in DESKTOP_DIRS:
             _copy_whitelisted_dir(source_root / dir_name, stage / dir_name)
 
         _write_text(stage / 'requirements_friend.txt', REQUIREMENTS_FRIEND_TXT, crlf=True)
         _write_text(stage / 'prepare_friend_models.py', PREPARE_FRIEND_MODELS_PY, crlf=False)
+        _write_text(stage / 'update_config.json', update_config_text, crlf=False)
         _write_text(stage / 'ติดตั้งครั้งแรก.bat', INSTALL_FIRST_TIME_BAT, crlf=True)
         _write_text(stage / 'เปิดโปรแกรม.bat', OPEN_APP_BAT, crlf=True)
         _write_text(stage / 'วิธีใช้งานเบื้องต้น.txt', QUICKSTART_TXT, crlf=True)
 
+        # 1) Full Friend ZIP
         tmp_zip = output_zip.with_suffix('.zip.tmp')
+        tmp_update_zip = update_zip_path.with_suffix('.zip.tmp')
+        tmp_manifest = manifest_path.with_suffix('.json.tmp')
         try:
             with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                 for file_path in sorted(stage.rglob('*')):
@@ -493,27 +623,107 @@ def build_friend_release(
                     arcname = file_path.relative_to(stage).as_posix()
                     zf.write(file_path, arcname=arcname)
             report = verify_release_zip(tmp_zip)
+
+            # 2) Code-only Update ZIP (~0.5 MB, strictly whitelisted code files)
+            with zipfile.ZipFile(tmp_update_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as uzf:
+                for file_path in sorted(stage.rglob('*')):
+                    if not file_path.is_file():
+                        continue
+                    arcname = file_path.relative_to(stage).as_posix()
+                    if arcname == 'update_config.json' and not manifest_url_clean:
+                        continue
+                    if not is_whitelisted_update_path(arcname):
+                        continue
+                    uzf.write(file_path, arcname=arcname)
+            upd_report = verify_update_zip(tmp_update_zip)
+
+            # 3) version.json manifest
+            resolved_dl_url = _derive_download_url(manifest_url_clean, update_zip_name, download_url)
+            manifest_obj = {
+                'version': ver,
+                'download_url': resolved_dl_url,
+                'sha256': upd_report['sha256'],
+                'size_bytes': upd_report['size_bytes'],
+                'changelog': changelog_items,
+            }
+            _write_text(
+                tmp_manifest,
+                json.dumps(manifest_obj, ensure_ascii=False, indent=2) + '\n',
+                crlf=False,
+            )
+
             tmp_zip.replace(output_zip)
-            report['zip_path'] = str(output_zip)
+            tmp_update_zip.replace(update_zip_path)
+            tmp_manifest.replace(manifest_path)
+
+            report.update({
+                'zip_path': str(output_zip),
+                'version': ver,
+                'update_zip_path': str(update_zip_path),
+                'update_file_count': upd_report['file_count'],
+                'update_size_bytes': upd_report['size_bytes'],
+                'update_size_mb': upd_report['size_mb'],
+                'update_sha256': upd_report['sha256'],
+                'update_names': upd_report['names'],
+                'manifest_path': str(manifest_path),
+                'manifest': manifest_obj,
+            })
             return report
         finally:
             tmp_zip.unlink(missing_ok=True)
+            tmp_update_zip.unlink(missing_ok=True)
+            tmp_manifest.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Build Manhwa OCR Editor 4.0 Friend Edition ZIP.')
+    parser = argparse.ArgumentParser(
+        description='Build Manhwa OCR Editor 4.0 Friend ZIP, Code-Only Update ZIP, and version.json.'
+    )
     parser.add_argument(
         '--output',
         type=Path,
         default=DEFAULT_OUTPUT,
-        help='Destination ZIP path (default: dist/ManhwaOCREditor_Friend.zip)',
+        help='Destination Friend ZIP path (default: dist/ManhwaOCREditor_Friend.zip)',
+    )
+    parser.add_argument(
+        '--version',
+        default=APP_VERSION,
+        help=f'Semver release version (default: {APP_VERSION})',
+    )
+    parser.add_argument(
+        '--changelog',
+        action='append',
+        default=None,
+        help='Thai/English changelog item (repeatable or multi-line)',
+    )
+    parser.add_argument(
+        '--manifest-url',
+        default='',
+        help='Public URL to version.json (GitHub Releases / Cloudflare R2) embedded in update_config.json',
+    )
+    parser.add_argument(
+        '--download-url',
+        default='',
+        help='Optional explicit download URL for the update ZIP (defaults to sibling of --manifest-url)',
     )
     args = parser.parse_args(argv)
-    report = build_friend_release(output_zip=args.output)
+    report = build_friend_release(
+        output_zip=args.output,
+        version=args.version,
+        changelog=args.changelog,
+        manifest_url=args.manifest_url,
+        download_url=args.download_url,
+    )
     print(
         f"Built {report['zip_path']} ({report['file_count']} files, {report['size_mb']:.2f} MB)",
         flush=True,
     )
+    print(
+        f"Built {report['update_zip_path']} ({report['update_file_count']} files, "
+        f"{report['update_size_mb']:.2f} MB, sha256={report['update_sha256'][:12]}...)",
+        flush=True,
+    )
+    print(f"Built {report['manifest_path']} (v{report['version']})", flush=True)
     return 0
 
 

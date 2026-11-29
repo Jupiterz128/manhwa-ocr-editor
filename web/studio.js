@@ -2892,11 +2892,244 @@ async function openSettingsModal(focusKey=false){
  const sNote=el('p','เหมาะสำหรับจอโน้ตบุ๊ก (1280×720 / 1366×768 / 150% DPI) ปรับขนาดแถบเครื่องมือและแผงข้างทันทีโดยไม่กระทบสเกลภาพในแคนวาส');
  sNote.className='settings-note';
  sSec.append(sTitle,sGroup,sNote);
+ // Section 3: App Auto-Update
+ const uSec=el('section');uSec.className='settings-sec';
+ const uTitle=el('h3','3. อัปเดตโปรแกรม');
+ const uRow=el('div');uRow.className='settings-status-row';
+ const uVerLbl=el('span','เวอร์ชันปัจจุบัน: v'+(updateInfo?.current_version||'4.0.0'));
+ uVerLbl.id='settingsAppVersion';
+ const uBadge=el('span');uBadge.id='settingsUpdateStatus';
+ uRow.append(uVerLbl,uBadge);
+ const uMsg=el('p','');uMsg.id='settingsUpdateMsg';uMsg.className='settings-note';
+ const uActions=el('div');uActions.className='settings-upd-actions';
+ const checkBtn=btn('เช็คอัปเดตตอนนี้',async()=>{
+  checkBtn.disabled=true;
+  checkBtn.textContent='กำลังเช็คอัปเดต…';
+  try{
+   const res=await checkForAppUpdate(false);
+   renderUpdateSection(res);
+   if(res?.message)info(res.message);
+  }finally{
+   checkBtn.disabled=false;
+   checkBtn.textContent='เช็คอัปเดตตอนนี้';
+  }
+ });
+ checkBtn.id='checkUpdateNowBtn';
+ const openUpdBtn=btn('ดูรายละเอียด & อัปเดต',()=>openUpdateModal());
+ openUpdBtn.id='openUpdateModalFromSettingsBtn';
+ openUpdBtn.className='btn-update-go';
+ openUpdBtn.hidden=true;
+ uActions.append(checkBtn,openUpdBtn);
+ uSec.append(uTitle,uRow,uMsg,uActions);
+ function renderUpdateSection(st){
+  const cur=st?.current_version||'4.0.0';
+  uVerLbl.textContent='เวอร์ชันปัจจุบัน: v'+cur;
+  if(!st){
+   uBadge.className='settings-badge off';
+   uBadge.textContent='ยังไม่ได้ตรวจสอบ';
+   uMsg.textContent='กด "เช็คอัปเดตตอนนี้" เพื่อตรวจสอบเวอร์ชันล่าสุด';
+   openUpdBtn.hidden=true;
+   return;
+  }
+  if(st.has_update){
+   uBadge.className='settings-badge ok';
+   uBadge.textContent='มีเวอร์ชันใหม่ v'+st.latest_version;
+   const sz=formatUpdateSizeMb(st.size_bytes,st.size_mb);
+   uMsg.textContent='พบอัปเดตเฉพาะโค้ด v'+st.latest_version+(sz?' ('+sz+')':'')+(st.is_git_repo?' · โหมดนักพัฒนา (.git)':'');
+   openUpdBtn.hidden=false;
+  }else if(st.status==='up_to_date'){
+   uBadge.className='settings-badge ok';
+   uBadge.textContent='เป็นรุ่นล่าสุดแล้ว';
+   uMsg.textContent=st.message||('คุณกำลังใช้เวอร์ชันล่าสุดแล้ว (v'+cur+')');
+   openUpdBtn.hidden=true;
+  }else if(st.status==='unconfigured'){
+   uBadge.className='settings-badge off';
+   uBadge.textContent='ยังไม่ได้ตั้งค่าลิงก์';
+   uMsg.textContent=st.message||'ยังไม่ได้ตั้งค่าลิงก์อัปเดต (update_config.json)';
+   openUpdBtn.hidden=true;
+  }else{
+   uBadge.className='settings-badge off';
+   uBadge.textContent=st.status==='offline'?'ออฟไลน์':'ตรวจสอบไม่สำเร็จ';
+   uMsg.textContent=st.message||'ไม่สามารถตรวจสอบอัปเดตได้ในขณะนี้';
+   openUpdBtn.hidden=true;
+  }
+ }
  const actions=el('div');actions.className='modal-actions';
  actions.append(btn('ปิด',()=>$('dialog').close()));
- m.append(gSec,sSec,actions);
+ m.append(gSec,sSec,uSec,actions);
  renderStatus(status);
+ renderUpdateSection(updateInfo);
+ if(!updateInfo){
+  checkForAppUpdate(true).then(res=>{if($('settingsUpdateStatus'))renderUpdateSection(res)});
+ }
  if(focusKey)setTimeout(()=>keyInput.focus(),30);
+}
+let updateInfo=null;
+function formatUpdateSizeMb(sizeBytes,sizeMb){
+ const bytes=Number(sizeBytes||0);
+ if(bytes>0)return (bytes/(1024*1024)).toFixed(2)+' MB';
+ const mb=Number(sizeMb||0);
+ if(mb>0)return mb.toFixed(2)+' MB';
+ return '';
+}
+function syncUpdateBadge(st){
+ const badge=$('updateBadgeBtn');
+ const label=$('updateBadgeText');
+ if(!badge||!label)return;
+ if(st&&st.has_update&&st.latest_version){
+  label.textContent='↑ อัปเดต v'+st.latest_version;
+  badge.title='มีเวอร์ชันใหม่ v'+st.latest_version+' พร้อมอัปเดต (เฉพาะไฟล์โค้ด)';
+  badge.hidden=false;
+ }else{
+  badge.hidden=true;
+ }
+}
+async function checkForAppUpdate(silent=true){
+ try{
+  const r=await fetch('/api/update/check',{cache:'no-store'});
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  const data=await r.json();
+  updateInfo=data;
+  syncUpdateBadge(data);
+  return data;
+ }catch(err){
+  const fallback={
+   ok:false,configured:true,has_update:false,update_available:false,
+   current_version:updateInfo?.current_version||'4.0.0',
+   latest_version:updateInfo?.current_version||'4.0.0',
+   status:'offline',is_git_repo:!!updateInfo?.is_git_repo,
+   message:'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์อัปเดตได้ในขณะนี้',changelog:[]
+  };
+  if(!updateInfo)updateInfo=fallback;
+  syncUpdateBadge(null);
+  if(!silent)return fallback;
+  return updateInfo;
+ }
+}
+async function openUpdateModal(){
+ if(!updateInfo)await checkForAppUpdate(true);
+ const st=updateInfo||{current_version:'4.0.0',latest_version:'4.0.0',has_update:false,changelog:[],is_git_repo:false};
+ const cur=st.current_version||'4.0.0';
+ const latest=st.latest_version||cur;
+ const sizeLabel=formatUpdateSizeMb(st.size_bytes,st.size_mb)||'~0.50 MB';
+ const m=modal('↑ อัปเดต Manhwa OCR Editor');
+ const hero=el('div');hero.className='upd-hero';
+ const verFlow=el('span',st.has_update?('v'+cur+' → v'+latest):('เวอร์ชันปัจจุบัน v'+cur));
+ verFlow.id='updateVersionTransition';
+ verFlow.className='upd-ver-flow';
+ const sizePill=el('span',sizeLabel);
+ sizePill.id='updateSizeBadge';
+ sizePill.className='upd-size-pill';
+ hero.append(verFlow,sizePill);
+ const logBox=el('div');logBox.className='upd-changelog';
+ const logTitle=el('div','รายการเปลี่ยนแปลง (Changelog)');
+ logTitle.className='upd-changelog-title';
+ const ul=el('ul');ul.id='updateChangelogList';
+ const items=Array.isArray(st.changelog)&&st.changelog.length?st.changelog:['ปรับปรุงประสิทธิภาพและแก้ไขข้อบกพร่องทั่วไป'];
+ items.forEach(line=>ul.append(el('li',line)));
+ logBox.append(logTitle,ul);
+ const safeNote=el('div','✓ โหลดทับเฉพาะไฟล์โค้ด ไม่ลบโมเดล AI, ฟอนต์โปรไฟล์ และงานเก่า');
+ safeNote.id='updateSafeNote';
+ safeNote.className='upd-safe-note';
+ m.append(hero,logBox,safeNote);
+ if(st.is_git_repo){
+  const gitWarn=el('div','ตรวจพบโฟลเดอร์ .git (เครื่องนักพัฒนา) — ปิดปุ่มอัปเดตอัตโนมัติเพื่อป้องกันการเขียนทับโค้ดในเครื่อง Dev');
+  gitWarn.id='updateGitGuardNote';
+  gitWarn.className='warn-note';
+  m.append(gitWarn);
+ }
+ const progBox=el('div');progBox.id='updateProgressBox';progBox.className='upd-progress-box';
+ const stepsRow=el('div');stepsRow.className='upd-steps';
+ const STEP_DEFS=[
+  ['download','1. ดาวน์โหลด'],
+  ['verify','2. ตรวจ SHA-256'],
+  ['backup','3. สำรองไฟล์'],
+  ['restart','4. รีสตาร์ท']
+ ];
+ const stepNodes={};
+ STEP_DEFS.forEach(([k,lbl])=>{
+  const node=el('span',lbl);
+  node.className='upd-step';
+  node.dataset.updStep=k;
+  stepNodes[k]=node;
+  stepsRow.append(node);
+ });
+ const bar=el('progress');bar.id='updateProgressBar';bar.max=100;bar.value=0;
+ const pTxt=el('output',st.has_update?'พร้อมดาวน์โหลดและติดตั้งอัปเดตเฉพาะไฟล์โค้ด':(st.message||'คุณกำลังใช้เวอร์ชันล่าสุดแล้ว'));
+ pTxt.id='updateProgressText';pTxt.className='upd-progress-text';pTxt.setAttribute('aria-live','polite');
+ progBox.append(stepsRow,bar,pTxt);
+ m.append(progBox);
+ const actions=el('div');actions.className='modal-actions';
+ const laterBtn=btn('ไว้ทีหลัง',()=>$('dialog').close());
+ laterBtn.id='updateLaterBtn';
+ const applyBtn=btn('อัปเดตและรีสตาร์ทเลย',async()=>{
+  if(!st.has_update||st.is_git_repo)return;
+  applyBtn.disabled=true;laterBtn.disabled=true;$('close').disabled=true;
+  $('dialog').oncancel=e=>e.preventDefault();
+  applyBtn.classList.add('working');
+  applyBtn.textContent='กำลังอัปเดต…';
+  pTxt.className='upd-progress-text';
+  const setStepVisual=(activeStep,isErr=false)=>{
+   const order=['download','verify','backup','restart'];
+   const idx=order.indexOf(activeStep);
+   order.forEach((k,i)=>{
+    const nd=stepNodes[k];if(!nd)return;
+    nd.className='upd-step';
+    if(isErr){if(i===Math.max(0,idx))nd.classList.add('err');else if(i<idx)nd.classList.add('done')}
+    else if(idx>=0){
+     if(i<idx||(activeStep==='restart'&&i===3))nd.classList.add('done');
+     else if(i===idx)nd.classList.add('active');
+    }
+   });
+  };
+  let keepLocked=false;
+  try{
+   setStepVisual('download');
+   pTxt.textContent='0% · กำลังเริ่มต้นดาวน์โหลดอัปเดต…';
+   await api('update/apply',{});
+   while(true){
+    const s=await api('update/status');
+    const pct=Math.max(0,Math.min(100,Number(s.progress||0)));
+    bar.value=pct;
+    if(s.state==='error'){
+     setStepVisual(s.step||'download',true);
+     pTxt.className='upd-progress-text err';
+     pTxt.textContent=s.error||s.message||'อัปเดตไม่สำเร็จ';
+     info(pTxt.textContent);
+     break;
+    }
+    setStepVisual(s.step||'download',false);
+    pTxt.textContent=pct+'% · '+(s.message||'กำลังดำเนินการ…');
+    if(s.state==='restarting'||s.restarting){
+     bar.value=100;
+     setStepVisual('restart',false);
+     pTxt.className='upd-progress-text ok';
+     pTxt.textContent='100% · อัปเดตสำเร็จ กำลังปิดและเปิดโปรแกรมใหม่ให้อัตโนมัติ…';
+     applyBtn.textContent='กำลังรีสตาร์ท…';
+     keepLocked=true;
+     break;
+    }
+    await new Promise(ok=>setTimeout(ok,250));
+   }
+  }catch(err){
+   setStepVisual('download',true);
+   pTxt.className='upd-progress-text err';
+   pTxt.textContent='อัปเดตไม่สำเร็จ: '+err.message;
+   info(pTxt.textContent);
+  }finally{
+   if(!keepLocked){
+    $('close').disabled=false;$('dialog').oncancel=null;
+    laterBtn.disabled=false;applyBtn.disabled=!(st.has_update&&!st.is_git_repo);
+    applyBtn.classList.remove('working');
+    applyBtn.textContent='อัปเดตและรีสตาร์ทเลย';
+   }
+  }
+ });
+ applyBtn.id='updateApplyBtn';
+ applyBtn.className='btn-update-go';
+ applyBtn.disabled=!st.has_update||!!st.is_git_repo;
+ actions.append(laterBtn,applyBtn);
+ m.append(actions);
 }
 async function applyFontPreset(){
  if(!key||!pages.length){info('เปิดโปรเจกต์ก่อนจัดฟอนต์ตามโปรไฟล์');return}
@@ -3197,7 +3430,8 @@ const commands={
  compareOriginal:['เทียบภาพต้นฉบับ + Text (เปิด/ปิดตา)',toggleCompareOriginal,'Tab'],
  left:['พับ/กาง แผงซ้าย',()=>side('left'),'['],
  right:['พับ/กาง แผงขวา (Inspector)',()=>side('right'),']'],
- settings:['ตั้งค่า (Gemini API Key / ขนาด UI)',()=>openSettingsModal(false),''],
+ settings:['ตั้งค่า (Gemini API Key / ขนาด UI / อัปเดตโปรแกรม)',()=>openSettingsModal(false),''],
+ updateModal:['ตรวจสอบ / อัปเดตโปรแกรม (Code-Only Update)',()=>openUpdateModal(),''],
  export:['ส่งออก PSD / MTP',exportModal,''],
  open:['เปิดโปรเจกต์',projectList,''],
  create:['สร้างโปรเจกต์',()=>$('files').click(),'']
@@ -3498,6 +3732,7 @@ applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
 restorePanels();
 refresh();
 run(async()=>{await loadPresets();let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
+setTimeout(()=>{checkForAppUpdate(true)},1500);
 
 $('viewport').addEventListener('pointerleave',()=>{cursorPoint=null;updateCursor();if(!eyedropDrag&&eyedropLoupe)eyedropLoupe.hidden=true});
 document.addEventListener('pointermove',e=>{

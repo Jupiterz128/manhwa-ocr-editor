@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 import uvicorn
 
+import app_updater
 import manhwa_ocr as core
 from sound_effects import SoundEffects
 sounds=SoundEffects()
@@ -73,6 +74,7 @@ pipeline = None
 ocr_cache = None
 cleaner_inst = None
 main_window = None
+_active_server = None
 
 
 def _pick_save_path(default_name, filetypes, title='บันทึกไฟล์', initial_dir=''):
@@ -599,6 +601,48 @@ def update_gemini_settings(d: dict):
 @app.delete('/api/settings/gemini')
 def delete_gemini_settings():
     return update_gemini_settings({'delete': True})
+
+
+def _schedule_graceful_shutdown_for_update(_result=None):
+    """Give the frontend a brief window to read 'restarting' status, then exit cleanly."""
+    def _shutdown():
+        import time
+
+        time.sleep(0.9)
+        win = main_window
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        srv = _active_server
+        if srv is not None:
+            try:
+                srv.should_exit = True
+            except Exception:
+                pass
+
+    threading.Thread(target=_shutdown, daemon=True, name='manhwa-update-shutdown').start()
+
+
+@app.get('/api/update/check')
+def api_update_check():
+    return app_updater.updater.check()
+
+
+@app.post('/api/update/apply')
+def api_update_apply(d: dict | None = None):
+    try:
+        return app_updater.updater.start_apply(
+            on_ready_to_restart=_schedule_graceful_shutdown_for_update,
+        )
+    except app_updater.UpdateError as exc:
+        return JSONResponse({'detail': str(exc), 'code': exc.code}, status_code=400)
+
+
+@app.get('/api/update/status')
+def api_update_status():
+    return app_updater.updater.status()
 
 
 @app.get('/api/font-presets')
@@ -1806,7 +1850,9 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
         url = f'http://127.0.0.1:{port}'
+        global _active_server
         server = uvicorn.Server(uvicorn.Config(app, log_level='warning'))
+        _active_server = server
         thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         thread.start()
         import time
@@ -1835,6 +1881,7 @@ def main():
             thread.join()
         finally:
             main_window = None
+            _active_server = None
             server.should_exit = True
             thread.join(5)
 

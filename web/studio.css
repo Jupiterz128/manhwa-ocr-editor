@@ -351,6 +351,33 @@ dialog::backdrop{background:rgba(0,0,0,.65)}
 a{color:var(--indigo-soft)}
 .btn-settings{padding:4px 7px;color:#cbd5e1}
 .btn-settings:hover{color:#fff}
+.btn-update-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;background:rgba(34,197,94,.16);border:1px solid rgba(52,211,153,.52);color:#86EFAC;font-weight:600;font-size:12px;line-height:1.3;flex:0 0 auto}
+.btn-update-pill:hover{background:rgba(34,197,94,.28);border-color:rgba(52,211,153,.82);color:#DCFCE7}
+.btn-update-pill[hidden]{display:none}
+.upd-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);flex:0 0 auto;box-shadow:0 0 0 0 rgba(34,197,94,.72);animation:updPulse 1.8s infinite}
+@keyframes updPulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.72)}70%{box-shadow:0 0 0 6px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+@media(prefers-reduced-motion:reduce){.upd-dot{animation:none}}
+.settings-upd-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+.btn-update-go{background:rgba(34,197,94,.22);border-color:rgba(52,211,153,.55);color:#BBF7D0;font-weight:600}
+.btn-update-go:hover:not(:disabled){background:rgba(34,197,94,.34);border-color:rgba(52,211,153,.85);color:#F0FDF4}
+.btn-update-go:disabled{opacity:.45;cursor:not-allowed}
+.upd-hero{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;margin:10px 0;border-radius:8px;background:rgba(34,197,94,.08);border:1px solid rgba(52,211,153,.3)}
+.upd-ver-flow{font:700 14px "JetBrains Mono",Consolas,monospace;color:#DCFCE7;letter-spacing:.01em}
+.upd-size-pill{padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid var(--border);font:600 11.5px "JetBrains Mono",Consolas,monospace;color:#cbd5e1;white-space:nowrap}
+.upd-changelog{margin:8px 0;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card);max-height:190px;overflow:auto}
+.upd-changelog-title{font-size:12px;font-weight:600;color:#cbd5e1;margin-bottom:6px}
+.upd-changelog ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:#e5e7eb;line-height:1.45}
+.upd-safe-note{padding:8px 10px;border-radius:7px;background:rgba(16,185,129,.1);border:1px solid rgba(52,211,153,.32);color:#A7F3D0;font-size:12px;line-height:1.45;margin:8px 0}
+.upd-progress-box{margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.02)}
+.upd-steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:8px}
+.upd-step{padding:4px 6px;border-radius:6px;text-align:center;font-size:11px;font-weight:600;color:var(--muted);background:var(--card);border:1px solid var(--border);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upd-step.active{background:rgba(94,106,210,.24);border-color:rgba(129,140,248,.65);color:#E0E7FF}
+.upd-step.done{background:rgba(34,197,94,.18);border-color:rgba(52,211,153,.5);color:#86EFAC}
+.upd-step.err{background:rgba(239,68,68,.18);border-color:rgba(251,113,133,.5);color:#FCA5A5}
+.upd-progress-box progress{width:100%;height:9px;accent-color:var(--green)}
+.upd-progress-text{display:block;margin-top:6px;font-size:12px;color:#cbd5e1}
+.upd-progress-text.err{color:#FCA5A5}
+.upd-progress-text.ok{color:#86EFAC}
 .panel-rail{position:absolute;top:50%;transform:translateY(-50%);z-index:9;width:16px;height:44px;padding:0;display:flex;align-items:center;justify-content:center;font-size:13px;line-height:1;color:#cbd5e1;background:rgba(17,19,25,.86);border:1px solid var(--border);opacity:.72;transition:opacity .15s,background .15s,color .15s}
 .panel-rail:hover{opacity:1;background:#232633;color:#fff;border-color:rgba(255,255,255,.22)}
 .rail-left{left:0;border-left:0;border-radius:0 7px 7px 0}
@@ -387,7 +414,9 @@ html[data-ui-scale="90"] #strokeModal,html[data-ui-scale="85"] #strokeModal{zoom
  .brand i{font-size:17px}
  #projectName{display:none}
  nav{gap:3px}
- header button{padding:3px 6px;font-size:11.5px}
+ header button{padding:3px 5.5px;font-size:11.5px}
+ header .btn-update-pill{padding:2px 7px;font-size:11px;gap:4px}
+ header .upd-dot{width:6px;height:6px}
  header button kbd{display:none}
  aside{padding:8px}
  #left{gap:6px}
