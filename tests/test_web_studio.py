@@ -652,7 +652,7 @@ class StudioPersistenceTests(unittest.TestCase):
                                 tab.keyboard.press('t')
                                 tab.locator('#txtArea').wait_for()
                                 tab.locator('#txtMode').select_option('numbered')
-                                tab.wait_for_timeout(250)
+                                tab.wait_for_function("() => document.getElementById('txtArea').value.includes('1.')", timeout=10000)
                                 self.assertIn('1.', tab.locator('#txtArea').input_value())
                                 txt_saved = root / f'saved_{int(ratio * 100)}_ocr.txt'
                                 with patch.object(studio, '_pick_save_path', return_value=txt_saved):
@@ -707,7 +707,8 @@ class StudioPersistenceTests(unittest.TestCase):
                                 tab.locator('#cleanPanel').wait_for(state='hidden', timeout=30000)
 
                                 # Test V-key Move/Transform (full bubble frame, 8 handles, 4 rotate zones, Ctrl+Z/Ctrl+Y, PSD+MTP export)
-                                tab.keyboard.press('v')
+                                if tab.locator('.handle').count() == 0:
+                                    tab.keyboard.press('v')
                                 self.assertEqual(tab.locator('.handle').count(), 8)
                                 self.assertEqual(tab.locator('.rot-zone').count(), 4)
                                 self.assertEqual(tab.locator('.bubble .badge').count(), 0)

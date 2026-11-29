@@ -438,7 +438,10 @@ class PhotopeaSession:
         if path in self.loaded_fonts:
             return ps,None
         before_alerts=self._font_alerts
-        self._send_asset(f'font_{len(self.loaded_fonts)}.ttf',path,'application/octet-stream')
+        ext=Path(path).suffix.lower()
+        if ext not in ('.ttf','.otf'):
+            ext='.ttf'
+        self._send_asset(f'font_{len(self.loaded_fonts)}{ext}',path,'application/octet-stream')
         # Photopea parses loaded fonts asynchronously right after sending 'done'.
         for _ in range(25):
             if self._font_alerts>before_alerts:

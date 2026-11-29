@@ -1,10 +1,225 @@
-"""Windows Uniscribe text measurement/rendering, including Thai mark shaping."""
+"""Windows Uniscribe text measurement/rendering and Windows font discovery."""
 import ctypes as c
 from ctypes import wintypes as w
+import hashlib
 import os
+from pathlib import Path
+import re
+import struct
+import threading
+import uuid
 from PIL import Image
 
 COMPONENT_VERSION='4.0'
+
+WINDOWS_FONT_EXTS=frozenset({'.ttf','.otf','.ttc'})
+_FONT_SCAN_LOCK=threading.RLock()
+_FONT_SCAN_CACHE={}
+
+
+def _font_slug(value):
+    return re.sub(r'[^a-z0-9]+','',(value or '').lower())
+
+
+def windows_font_dirs(extra_dirs=None):
+    """Return existing Windows system/user font folders (plus optional extra dirs)."""
+    candidates=[]
+    user_fonts=Path(os.environ.get('LOCALAPPDATA',''))/'Microsoft'/'Windows'/'Fonts'
+    win_fonts=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
+    candidates.extend([user_fonts,win_fonts])
+    if extra_dirs:
+        for d in extra_dirs:
+            if d:candidates.append(Path(d))
+    out=[];seen=set()
+    for d in candidates:
+        try:
+            if not d.is_dir():continue
+            key=os.path.normcase(str(d.resolve()))
+            if key not in seen:
+                seen.add(key)
+                out.append(d.resolve())
+        except OSError:
+            continue
+    return out
+
+
+def is_allowed_windows_font_path(path, extra_dirs=None):
+    """Validate that `path` is an existing font file strictly inside allowed font folders."""
+    try:
+        resolved=Path(path).resolve()
+    except OSError:
+        return False
+    if not resolved.is_file() or resolved.suffix.lower() not in WINDOWS_FONT_EXTS:
+        return False
+    roots=list(windows_font_dirs(extra_dirs=extra_dirs))
+    local_assets=Path(__file__).resolve().parent/'assets'/'fonts'
+    if local_assets.is_dir():
+        try:roots.append(local_assets.resolve())
+        except OSError:pass
+    norm_file=os.path.normcase(str(resolved))
+    for root in roots:
+        try:
+            norm_root=os.path.normcase(str(root.resolve()))
+            if os.path.commonpath([norm_file,norm_root])==norm_root:
+                return True
+        except (OSError,ValueError):
+            continue
+    return False
+
+
+def _ttc_font_count(path):
+    try:
+        with Path(path).open('rb') as fh:
+            hdr=fh.read(12)
+        if len(hdr)==12 and hdr[:4]==b'ttcf':
+            _, _, _, count=struct.unpack('>4sHHI',hdr)
+            return max(1,min(64,int(count)))
+    except OSError:
+        pass
+    return 1
+
+
+def read_windows_font_face(path, font_index=0):
+    """Read display/family/PostScript metadata and Thai glyph support from one TTF/OTF/TTC face."""
+    from fontTools.ttLib import TTFont
+    p=Path(path).resolve()
+    idx=max(0,int(font_index or 0))
+    kwargs={'lazy':True}
+    if p.suffix.lower()=='.ttc':
+        kwargs['fontNumber']=idx
+    with TTFont(p,**kwargs) as font:
+        names=font['name']
+        typo_family=(names.getDebugName(16) or names.getDebugName(1) or p.stem).strip()
+        gdi_family=(names.getDebugName(1) or typo_family).strip()
+        subfamily=(names.getDebugName(17) or names.getDebugName(2) or '').strip()
+        full_name=(names.getDebugName(4) or '').strip()
+        ps_name=(names.getDebugName(6) or _font_slug(full_name or typo_family) or p.stem).strip()
+        cmap=font.getBestCmap() or {}
+        has_thai=bool(0x0E01 in cmap and 0x0E23 in cmap)
+    if full_name:
+        display_name=full_name
+    elif subfamily and subfamily.lower() not in ('regular','normal'):
+        display_name=f'{typo_family} {subfamily}'.strip()
+    else:
+        display_name=typo_family or p.stem
+    sub_all=f'{subfamily} {full_name} {ps_name}'.lower()
+    is_italic=int('italic' in sub_all or 'oblique' in sub_all)
+    is_bold=int('bold' in sub_all)
+    is_thin=int('thin' in sub_all or 'light' in sub_all)
+    is_black=int('black' in sub_all or 'heavy' in sub_all)
+    weight=700 if (is_bold or is_black) else (300 if is_thin else 400)
+    return {
+        'name':display_name,
+        'family':gdi_family,
+        'display_family':typo_family,
+        'subfamily':subfamily,
+        'postscript':ps_name,
+        'path':str(p),
+        'font_index':idx if p.suffix.lower()=='.ttc' else 0,
+        'weight':weight,
+        'italic':is_italic,
+        'has_thai':has_thai,
+        'ext':p.suffix.lower(),
+    }
+
+
+def _scan_single_font_file(path):
+    p=Path(path).resolve()
+    st=p.stat()
+    if st.st_size<=0 or st.st_size>45_000_000:
+        return []
+    cache_key=(os.path.normcase(str(p)),st.st_mtime_ns,st.st_size)
+    with _FONT_SCAN_LOCK:
+        cached=_FONT_SCAN_CACHE.get(cache_key)
+        if cached is not None:
+            return [dict(item) for item in cached]
+    count=_ttc_font_count(p) if p.suffix.lower()=='.ttc' else 1
+    faces=[]
+    for idx in range(count):
+        try:
+            faces.append(read_windows_font_face(p,idx))
+        except Exception:
+            continue
+    with _FONT_SCAN_LOCK:
+        _FONT_SCAN_CACHE[cache_key]=[dict(item) for item in faces]
+    return faces
+
+
+def scan_windows_fonts(extra_dirs=None, force=False):
+    """Scan installed Windows font directories (.ttf/.otf/.ttc) and return deduplicated metadata."""
+    if force:
+        with _FONT_SCAN_LOCK:
+            _FONT_SCAN_CACHE.clear()
+    raw=[]
+    seen_files=set()
+    for root in windows_font_dirs(extra_dirs=extra_dirs):
+        try:
+            entries=sorted(root.iterdir(),key=lambda x:x.name.casefold())
+        except OSError:
+            continue
+        for p in entries:
+            try:
+                if not p.is_file() or p.suffix.lower() not in WINDOWS_FONT_EXTS:
+                    continue
+                rp=p.resolve()
+                fkey=os.path.normcase(str(rp))
+                if fkey in seen_files:
+                    continue
+                seen_files.add(fkey)
+                raw.extend(_scan_single_font_file(rp))
+            except OSError:
+                continue
+    deduped=[]
+    seen_ps_name=set()
+    name_counts={}
+    for item in raw:
+        key=(item['postscript'].casefold(),item['name'].casefold())
+        if key in seen_ps_name:
+            continue
+        seen_ps_name.add(key)
+        base_cf=item['name'].casefold()
+        name_counts[base_cf]=name_counts.get(base_cf,0)+1
+        deduped.append(item)
+    used_names=set()
+    for item in deduped:
+        nm=item['name']
+        if name_counts.get(nm.casefold(),0)>1 or nm.casefold() in used_names:
+            sub=item.get('subfamily') or ''
+            cand=f'{nm} ({sub})' if sub and sub.casefold() not in nm.casefold() else f'{nm} [{item["postscript"]}]'
+            if cand.casefold() in used_names:
+                cand=f'{nm} [{item["postscript"]}]'
+            item['name']=cand
+        used_names.add(item['name'].casefold())
+    deduped.sort(key=lambda r:(not r['has_thai'],r['name'].casefold()))
+    return deduped
+
+
+def extracted_fonts_cache_dir():
+    return Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ManhwaOCREditor'/'extracted_fonts'
+
+
+def extract_font_face_ttf(path, font_index=0, cache_dir=None):
+    """Return a browser/Photopea-compatible .ttf/.otf file path, extracting a single face from .ttc if needed."""
+    p=Path(path).resolve()
+    if p.suffix.lower()!='.ttc':
+        return p
+    idx=max(0,int(font_index or 0))
+    st=p.stat()
+    digest=hashlib.sha256(f'{os.path.normcase(str(p))}|{st.st_mtime_ns}|{st.st_size}|{idx}'.encode('utf-8')).hexdigest()[:16]
+    out_dir=Path(cache_dir) if cache_dir is not None else extracted_fonts_cache_dir()
+    out_dir.mkdir(parents=True,exist_ok=True)
+    target=out_dir/f'{digest}_{idx}.ttf'
+    if target.is_file() and target.stat().st_size>0:
+        return target
+    from fontTools.ttLib import TTFont
+    tmp=out_dir/f'{digest}_{idx}.{uuid.uuid4().hex[:8]}.tmp'
+    try:
+        with TTFont(p,fontNumber=idx) as font:
+            font.save(str(tmp))
+        os.replace(tmp,target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
 
 
 class SIZE(c.Structure):

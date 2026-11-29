@@ -354,9 +354,12 @@ class CleanEditor:
         layer=np.zeros_like(self.region.mask)
         for line in self.remaining_lines:
             b=[int(round(v)) for v in line['box']]
-            lx0=max(0,b[0]-x0-8);ly0=max(0,b[1]-y0-8)
-            lx1=min(self.region.mask.shape[1],b[2]-x0+8);ly1=min(self.region.mask.shape[0],b[3]-y0+8)
-            layer[ly0:ly1,lx0:lx1]=255
+            lx0=max(0,min(self.region.mask.shape[1],b[0]-x0-8))
+            ly0=max(0,min(self.region.mask.shape[0],b[1]-y0-8))
+            lx1=max(0,min(self.region.mask.shape[1],b[2]-x0+8))
+            ly1=max(0,min(self.region.mask.shape[0],b[3]-y0+8))
+            if lx1>lx0 and ly1>ly0:
+                layer[ly0:ly1,lx0:lx1]=255
         if self.allow_outside.get():
             self._expand_safe_for_drawn(layer)
         else:

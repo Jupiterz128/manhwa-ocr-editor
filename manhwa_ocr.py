@@ -179,8 +179,10 @@ def union_box(boxes):
 
 
 def clip_box(b, w, h, pad=0):
-    return [max(0, int(b[0])-pad), max(0, int(b[1])-pad),
-            min(w, int(np.ceil(b[2]))+pad), min(h, int(np.ceil(b[3]))+pad)]
+    x0, x1 = (b[0], b[2]) if b[0] <= b[2] else (b[2], b[0])
+    y0, y1 = (b[1], b[3]) if b[1] <= b[3] else (b[3], b[1])
+    return [max(0, min(w, int(x0)-pad)), max(0, min(h, int(y0)-pad)),
+            max(0, min(w, int(np.ceil(x1))+pad)), max(0, min(h, int(np.ceil(y1))+pad))]
 
 
 def polygon_box(poly):
@@ -1205,6 +1207,9 @@ class LocalPipeline:
             self.check()
             self.log(f'อ่านบับเบิ้ล {i+1}/{len(unique)}')
             box = clip_box(region, image.width, image.height)
+            if box[2] <= box[0] or box[3] <= box[1]:
+                self.on_progress(.25+.74*(i+1)/len(unique))
+                continue
             label,kind=region_labels[tuple(region)]
             crop = image.crop(box)
             ls, errors = None, []

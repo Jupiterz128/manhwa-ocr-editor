@@ -159,9 +159,15 @@ def effects(layer=None):
 def sample_style(orig, cleaned, bubble, *, include_color=False):
     style = effects()
     bounds = [l['box'] for l in getattr(bubble,'lines',[]) if l.get('box')]
-    x,y,r,b = map(int,bubble.box)
+    x,y,r,b = [int(round(v)) for v in bubble.box]
+    if x > r: x, r = r, x
+    if y > b: y, b = b, y
+    ix0, iy0 = max(0, min(orig.width, x)), max(0, min(orig.height, y))
+    ix1, iy1 = max(0, min(orig.width, r)), max(0, min(orig.height, b))
+    if ix1 - ix0 < 5 or iy1 - iy0 < 5:
+        return style
     pad = 10
-    box = (max(0,x-pad),max(0,y-pad),min(orig.width,r+pad),min(orig.height,b+pad))
+    box = (max(0,ix0-pad),max(0,iy0-pad),min(orig.width,ix1+pad),min(orig.height,iy1+pad))
     if box[2]-box[0]<5 or box[3]-box[1]<5:
         return style
     rgb = np.asarray(orig.crop(box).convert('RGB'))
@@ -178,8 +184,9 @@ def sample_style(orig, cleaned, bubble, *, include_color=False):
         if include_color and bounds:
             samples=[]
             for lx,ly,rx,by in bounds:
-                x0=max(0,int(lx)-box[0]-2);y0=max(0,int(ly)-box[1]-2)
-                x1=min(lab.shape[1],int(rx)-box[0]+2);y1=min(lab.shape[0],int(by)-box[1]+2)
+                x0=max(0,min(lab.shape[1],int(lx)-box[0]-2));y0=max(0,min(lab.shape[0],int(ly)-box[1]-2))
+                x1=max(0,min(lab.shape[1],int(rx)-box[0]+2));y1=max(0,min(lab.shape[0],int(by)-box[1]+2))
+                if x1<=x0 or y1<=y0:continue
                 region=lab[y0:y1,x0:x1]
                 if region.size:samples.extend((region[0],region[-1],region[:,0],region[:,-1]))
             if samples:
@@ -197,7 +204,12 @@ def sample_style(orig, cleaned, bubble, *, include_color=False):
                           (int(x1)-box[0]+3,int(y1)-box[1]+3),1,-1)
         mask &= allowed.astype(bool)
     valid = np.zeros_like(mask)
-    valid[max(0,y-box[1]):b-box[1],max(0,x-box[0]):r-box[0]] = True
+    vy0 = max(0, min(mask.shape[0], y - box[1]))
+    vy1 = max(0, min(mask.shape[0], b - box[1]))
+    vx0 = max(0, min(mask.shape[1], x - box[0]))
+    vx1 = max(0, min(mask.shape[1], r - box[0]))
+    if vy1 > vy0 and vx1 > vx0:
+        valid[vy0:vy1, vx0:vx1] = True
     mask &= valid
     if mask.sum()<32 or mask.mean()>.70:
         return style

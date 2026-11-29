@@ -157,6 +157,186 @@ def presets_config_path():
     return Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ManhwaOCREditor'/'font_presets.json'
 
 
+def custom_fonts_config_path():
+    return Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ManhwaOCREditor'/'custom_fonts.json'
+
+
+_CUSTOM_FONTS_LOCK=threading.RLock()
+
+
+def _custom_fonts_sig():
+    path=custom_fonts_config_path()
+    try:
+        st=path.stat()
+        return (str(path),st.st_mtime_ns,st.st_size)
+    except OSError:
+        return (str(path),0,0)
+
+
+def load_custom_fonts():
+    """Load persisted custom Windows fonts from %LOCALAPPDATA%\\ManhwaOCREditor\\custom_fonts.json."""
+    with _CUSTOM_FONTS_LOCK:
+        path=custom_fonts_config_path()
+        try:
+            exists=path.is_file()
+        except OSError:
+            return []
+        if not exists:
+            return []
+        try:
+            raw=json.loads(path.read_text(encoding='utf-8-sig'))
+        except Exception:
+            return []
+        items=raw.get('fonts',[]) if isinstance(raw,dict) else (raw if isinstance(raw,list) else [])
+        out=[];seen=set()
+        for rec in items:
+            if not isinstance(rec,dict):
+                continue
+            name=str(rec.get('name') or '').strip()
+            fpath=str(rec.get('path') or '').strip()
+            if not name or not fpath:
+                continue
+            key=name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                'name':name,
+                'family':str(rec.get('family') or name).strip(),
+                'display_family':str(rec.get('display_family') or rec.get('family') or name).strip(),
+                'subfamily':str(rec.get('subfamily') or '').strip(),
+                'postscript':str(rec.get('postscript') or _slug(name)).strip(),
+                'path':fpath,
+                'font_index':max(0,int(rec.get('font_index',0) or 0)),
+                'weight':int(rec.get('weight',400) or 400),
+                'italic':int(bool(rec.get('italic',0))),
+                'has_thai':bool(rec.get('has_thai',True)),
+            })
+        return out
+
+
+def save_custom_fonts(records):
+    """Atomically save custom Windows fonts and invalidate font caches."""
+    with _CUSTOM_FONTS_LOCK:
+        path=custom_fonts_config_path()
+        path.parent.mkdir(parents=True,exist_ok=True)
+        clean=[];seen=set()
+        for rec in (records or []):
+            if not isinstance(rec,dict):
+                continue
+            name=str(rec.get('name') or '').strip()
+            fpath=str(rec.get('path') or '').strip()
+            if not name or not fpath or name.casefold() in seen:
+                continue
+            seen.add(name.casefold())
+            clean.append({
+                'name':name,
+                'family':str(rec.get('family') or name).strip(),
+                'display_family':str(rec.get('display_family') or rec.get('family') or name).strip(),
+                'subfamily':str(rec.get('subfamily') or '').strip(),
+                'postscript':str(rec.get('postscript') or _slug(name)).strip(),
+                'path':fpath,
+                'font_index':max(0,int(rec.get('font_index',0) or 0)),
+                'weight':int(rec.get('weight',400) or 400),
+                'italic':int(bool(rec.get('italic',0))),
+                'has_thai':bool(rec.get('has_thai',True)),
+            })
+        payload=json.dumps({'version':1,'fonts':clean},ensure_ascii=False,indent=2)
+        tmp=path.with_name(f'{path.name}.{uuid.uuid4().hex[:10]}.tmp')
+        try:
+            with tmp.open('w',encoding='utf-8',newline='\n') as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp,path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        _resolve_font_cached.cache_clear()
+        _font_catalog.cache_clear()
+        return clean
+
+
+def all_font_choices():
+    """Return built-in font choices plus any user-added Windows fonts (deduplicated)."""
+    out=list(FONT_CHOICES)
+    seen={name.strip().casefold() for name in out}
+    for rec in load_custom_fonts():
+        cf=rec['name'].casefold()
+        if cf not in seen:
+            seen.add(cf)
+            out.append(rec['name'])
+    return out
+
+
+def add_custom_font(path, name=None, font_index=0):
+    """Add a Windows font file (.ttf/.otf/.ttc) to the persistent custom font registry."""
+    from windows_text import extract_font_face_ttf, read_windows_font_face
+    p=Path(path).resolve()
+    if not p.is_file() or p.suffix.lower() not in ('.ttf','.otf','.ttc'):
+        raise ValueError(f'ไม่พบไฟล์ฟอนต์ที่รองรับ (.ttf/.otf/.ttc): {path}')
+    idx=max(0,int(font_index or 0)) if p.suffix.lower()=='.ttc' else 0
+    meta=read_windows_font_face(p,idx)
+    chosen_name=str(name or meta['name'] or p.stem).strip()
+    if not chosen_name:
+        raise ValueError('ไม่สามารถอ่านชื่อฟอนต์ได้')
+    # Pre-extract .ttc face so @font-face and Photopea can load it immediately
+    if p.suffix.lower()=='.ttc':
+        extract_font_face_ttf(p,idx)
+    builtin_match=_FONT_CHOICES_CASEFOLD.get(chosen_name.casefold())
+    if builtin_match:
+        return dict(meta,name=builtin_match,builtin=True)
+    with _CUSTOM_FONTS_LOCK:
+        current=load_custom_fonts()
+        norm_p=os.path.normcase(str(p))
+        record={
+            'name':chosen_name,
+            'family':meta['family'],
+            'display_family':meta.get('display_family',meta['family']),
+            'subfamily':meta.get('subfamily',''),
+            'postscript':meta['postscript'],
+            'path':str(p),
+            'font_index':idx,
+            'weight':int(meta['weight']),
+            'italic':int(meta['italic']),
+            'has_thai':bool(meta.get('has_thai',False)),
+        }
+        updated=False
+        for i,existing in enumerate(current):
+            same_file=(os.path.normcase(existing['path'])==norm_p and int(existing.get('font_index',0))==idx)
+            same_name=(existing['name'].casefold()==chosen_name.casefold())
+            if same_file or same_name:
+                current[i]=record
+                updated=True
+                break
+        if not updated:
+            current.append(record)
+        save_custom_fonts(current)
+        return record
+
+
+def remove_custom_font(name=None, path=None, font_index=None):
+    """Remove a user-added Windows font from the persistent registry (built-in fonts are protected)."""
+    target_name=str(name or '').strip()
+    target_path=os.path.normcase(str(Path(path).resolve())) if path else ''
+    if target_name and target_name.casefold() in _FONT_CHOICES_CASEFOLD:
+        raise ValueError(f'ไม่สามารถลบฟอนต์หลักของโปรแกรม "{target_name}" ได้')
+    with _CUSTOM_FONTS_LOCK:
+        current=load_custom_fonts()
+        kept=[];removed=None
+        for rec in current:
+            match_name=bool(target_name and rec['name'].casefold()==target_name.casefold())
+            match_path=bool(target_path and os.path.normcase(rec['path'])==target_path and
+                            (font_index is None or int(rec.get('font_index',0))==int(font_index)))
+            if removed is None and (match_name or match_path):
+                removed=rec
+                continue
+            kept.append(rec)
+        if removed is None:
+            raise ValueError(f'ไม่พบฟอนต์ "{target_name or path}" ในรายการฟอนต์ที่เพิ่มไว้')
+        save_custom_fonts(kept)
+        return removed,kept
+
+
 _PRESETS_LOCK=threading.RLock()
 _LEGACY_FRAME_KEY_ALIASES={
     'thought':('think',),
@@ -170,7 +350,11 @@ def load_font_presets():
     with _PRESETS_LOCK:
         presets={name:dict(mapping) for name,mapping in DEFAULT_FONT_PRESETS.items()}
         path=presets_config_path()
-        if path.is_file():
+        try:
+            exists=path.is_file()
+        except OSError:
+            exists=False
+        if exists:
             try:
                 saved=json.loads(path.read_text(encoding='utf-8-sig'))
                 if isinstance(saved,dict):
@@ -372,6 +556,8 @@ def classify_bubble_type(image,bubble,gpu=False,*,refresh=False):
     x0,y0,x1,y1=bubble.box
     bw=max(1,x1-x0);bh=max(1,y1-y0)
     roi=bounded_box(bubble.box,image.size,round(.4*max(bw,bh)))
+    if roi[2]<=roi[0] or roi[3]<=roi[1]:
+        return 'normal' if speech else 'floating'
     gray=np.asarray(image.crop(roi).convert('L'))
     if gray.size<16:return 'normal' if speech else 'floating'
     cx=(x0+x1)/2-roi[0];cy=(y0+y1)/2-roi[1]
@@ -720,8 +906,26 @@ _FONT_ALIAS_MAP={
 }
 
 
+def _match_custom_font_record(text):
+    """Find a user-added Windows font record by exact name, case-insensitive name, or PostScript name."""
+    if not text:
+        return None
+    cf=text.casefold()
+    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf','.ttc')) else text)
+    for rec in load_custom_fonts():
+        if rec['name']==text or rec['name'].casefold()==cf:
+            return rec
+        if rec['postscript'] and rec['postscript'].casefold()==cf:
+            return rec
+    if slug:
+        for rec in load_custom_fonts():
+            if _slug(rec['name'])==slug or _slug(rec['postscript'])==slug:
+                return rec
+    return None
+
+
 def normalize_preset_font(choice, default=FONT_NAME):
-    """Match known font names (exact, case-insensitive+trim, or alias) while preserving unlisted custom names."""
+    """Match known font names (exact, case-insensitive+trim, alias, or custom Windows font) while preserving unlisted custom names."""
     if choice is None:
         return default
     text=str(choice).strip()
@@ -732,7 +936,10 @@ def normalize_preset_font(choice, default=FONT_NAME):
     ci=_FONT_CHOICES_CASEFOLD.get(text.casefold())
     if ci:
         return ci
-    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf')) else text)
+    custom=_match_custom_font_record(text)
+    if custom:
+        return custom['name']
+    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf','.ttc')) else text)
     if slug in _FONT_ALIAS_MAP:
         return _FONT_ALIAS_MAP[slug]
     return text
@@ -744,7 +951,9 @@ def normalize_font_choice(choice):
     if text in FONT_CHOICES:return text
     ci=_FONT_CHOICES_CASEFOLD.get(text.casefold())
     if ci:return ci
-    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf')) else text)
+    custom=_match_custom_font_record(text)
+    if custom:return custom['name']
+    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf','.ttc')) else text)
     return _FONT_ALIAS_MAP.get(slug,FONT_NAME)
 
 
@@ -861,6 +1070,17 @@ def _match_entry(choice,records):
         'TF PHETAI':(('tfphethai','tfphetai','phethai','phetai'),False),
         'TF Phethai Italic':(('tfphethai','tfphetai','phethai','phetai'),True),
     }
+    if choice not in rules:
+        slug=_slug(choice)
+        cf=choice.casefold()
+        for r in records:
+            if r['ps'].casefold()==cf or r['full'].casefold()==cf or r['family'].casefold()==cf:
+                return r
+        if slug:
+            for r in records:
+                if slug in r['hay']:
+                    return r
+        return None
     tokens,want_italic=rules[choice]
     matches=[]
     for r in records:
@@ -877,18 +1097,54 @@ def _match_entry(choice,records):
     return matches[0][1] if matches else None
 
 
-@lru_cache(maxsize=32)
-def resolve_font(choice=FONT_NAME):
-    canonical=normalize_font_choice(choice)
+def _resolve_custom_font_info(rec):
+    from fontTools.ttLib import TTFont
+    from windows_text import extract_font_face_ttf
+    raw_path=Path(rec['path'])
+    if not raw_path.is_file():
+        raise RuntimeError(f'ไม่พบไฟล์ฟอนต์ "{rec["name"]}" ที่ {rec["path"]}')
+    idx=max(0,int(rec.get('font_index',0) or 0))
+    kwargs={'lazy':True}
+    if raw_path.suffix.lower()=='.ttc':
+        kwargs['fontNumber']=idx
+    with TTFont(raw_path,**kwargs) as font:
+        cmap=frozenset(font.getBestCmap() or ())
+    playable=extract_font_face_ttf(raw_path,idx)
+    return FontInfo(
+        rec['name'],
+        str(playable),
+        rec['family'],
+        rec['postscript'],
+        int(rec.get('weight',400) or 400),
+        int(bool(rec.get('italic',0))),
+        cmap,
+    )
+
+
+@lru_cache(maxsize=64)
+def _resolve_font_cached(canonical, custom_sig):
+    custom=_match_custom_font_record(canonical)
+    if custom and canonical not in FONT_CHOICES:
+        return _resolve_custom_font_info(custom)
     entry=_match_entry(canonical,_font_catalog(True))
     if entry is None:
         _font_catalog.cache_clear()
         entry=_match_entry(canonical,_font_catalog(False))
     if entry is None:
+        if custom:
+            return _resolve_custom_font_info(custom)
         if canonical==FONT_NAME:
             raise RuntimeError('ไม่พบ TH Sarabun New Bold กรุณาติดตั้งฟอนต์นี้แล้วเปิดโปรแกรมใหม่ (ไม่ใช้ฟอนต์อื่นแทน)')
         raise RuntimeError(f'ไม่พบฟอนต์ "{canonical}" ในเครื่อง กรุณาติดตั้งไฟล์ .ttf/.otf ลงใน Windows (หรือวางไว้ในโฟลเดอร์ assets/fonts) แล้วลองอีกครั้ง')
     return FontInfo(canonical,entry['path'],entry['family'],entry['ps'],entry['weight'],entry['italic'],entry['cmap'])
+
+
+def resolve_font(choice=FONT_NAME):
+    canonical=normalize_font_choice(choice)
+    return _resolve_font_cached(canonical,_custom_fonts_sig())
+
+
+resolve_font.cache_clear=_resolve_font_cached.cache_clear
 
 
 @lru_cache(maxsize=1)
@@ -1018,8 +1274,19 @@ def _shift_box_preserving_span(box,dx,dy,page_size,as_int=False):
 
 
 def _sample_text_color(image,box):
-    sample_box=_clamp_box_in_page(box,image.size)
-    pixels=np.asarray(image.crop(sample_box).convert('RGB'),dtype=float)/255
+    W,H=image.size
+    x0,y0,x1,y1=[float(v) for v in box]
+    if x0>x1:x0,x1=x1,x0
+    if y0>y1:y0,y1=y1,y0
+    ix0=max(0,min(W,int(round(x0))))
+    iy0=max(0,min(H,int(round(y0))))
+    ix1=max(0,min(W,int(round(x1))))
+    iy1=max(0,min(H,int(round(y1))))
+    if ix1<=ix0 or iy1<=iy0:
+        return [0,0,0]
+    pixels=np.asarray(image.crop((ix0,iy0,ix1,iy1)).convert('RGB'),dtype=float)/255
+    if pixels.size==0:
+        return [0,0,0]
     linear=np.where(pixels<=.04045,pixels/12.92,((pixels+.055)/1.055)**2.4)
     luminance=float(np.median(linear@np.array([.2126,.7152,.0722])))
     return [255,255,255] if luminance<.179 else [0,0,0]
@@ -1566,6 +1833,8 @@ def _anchor_lobe(mask, anchor):
 def _mtp_enclosed_body(image,box):
     """Recover a closed balloon surrounding a small imported text anchor."""
     roi=bounded_box(box,image.size,max(640,min(900,3*int(max(box[2]-box[0],box[3]-box[1])))))
+    if roi[2]-roi[0]<8 or roi[3]-roi[1]<8:
+        return None
     gray=np.asarray(image.crop(roi).convert('L'))
     edges=cv2.morphologyEx(cv2.Canny(gray,30,100),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
     contours,_=cv2.findContours(edges,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)
@@ -1598,6 +1867,7 @@ def _mtp_enclosed_body(image,box):
                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(diameter,diameter)))
         free=(barrier==0).astype(np.uint8)
         seed=tuple(int(round(v)) for v in center)
+        if not (0<=seed[0]<gray.shape[1] and 0<=seed[1]<gray.shape[0]):continue
         if not free[seed[1],seed[0]]:continue
         count,_,_,(x,y,w,h)=cv2.floodFill(free,None,seed,2)
         if x<=0 or y<=0 or x+w>=gray.shape[1] or y+h>=gray.shape[0]:continue
@@ -1618,6 +1888,9 @@ def _bubble_interior_region(image,bubble,page_bubbles=()):
         pad=12
         rbox=bounded_box(bubble.box,image.size,pad)
         rw,rh=rbox[2]-rbox[0],rbox[3]-rbox[1]
+        if rw<=0 or rh<=0:
+            rbox=_clamp_box_in_page(bubble.box,image.size)
+            rw,rh=max(1,rbox[2]-rbox[0]),max(1,rbox[3]-rbox[1])
         safe=np.zeros((rh,rw),np.uint8)
         lx0=max(0,bx0-rbox[0]+8);ly0=max(0,by0-rbox[1]+8)
         lx1=min(rw,bx1-rbox[0]-8);ly1=min(rh,by1-rbox[1]-8)
@@ -2194,12 +2467,12 @@ def validate_layer(layer):
         if not isinstance(layer.get(key),str) or not layer[key].strip() or len(layer[key])>20000:raise ValueError('ข้อความใน layer ไม่ถูกต้อง')
     for key in ('box','bubble_box'):
         box=layer.get(key)
-        if not isinstance(box,list) or len(box)!=4 or not all(isinstance(v,(int,float)) and np.isfinite(v) for v in box) or box[0]<0 or box[1]<0 or box[2]<=box[0] or box[3]<=box[1]:raise ValueError('พิกัด Text ไม่ถูกต้อง')
+        if not isinstance(box,list) or len(box)!=4 or not all(isinstance(v,(int,float)) and np.isfinite(v) for v in box) or box[2]<=box[0] or box[3]<=box[1]:raise ValueError('พิกัด Text ไม่ถูกต้อง')
     size=layer.get('font_size')
     if not isinstance(size,(int,float)) or not np.isfinite(size) or not 6<=size<=220:raise ValueError('ขนาด Text ไม่ถูกต้อง')
     choice=layer.get('font_choice',FONT_NAME)
     ps_font=layer.get('font')
-    if choice not in FONT_CHOICES or not isinstance(ps_font,str) or not ps_font.strip():
+    if choice not in all_font_choices() or not isinstance(ps_font,str) or not ps_font.strip():
         raise ValueError('รูปแบบฟอนต์ Text ไม่ตรงกับค่าที่รองรับ')
     if choice==FONT_NAME and ps_font!=FONT_POSTSCRIPT:
         raise ValueError('รูปแบบ Text ไม่ตรงกับค่าที่รองรับ')
@@ -2270,5 +2543,8 @@ def composite_text_crop(crop,bubbles,origin):
             from text_style_sampler import styled_tile
             tile=styled_tile(tile,layer)
         left=round((b[0]+b[2]-tile.width)/2)-x;top=round((b[1]+b[3]-tile.height)/2)-y
-        out.alpha_composite(tile,(left,top))
+        sx=max(0,-left);sy=max(0,-top)
+        dx=max(0,left);dy=max(0,top)
+        if sx<tile.width and sy<tile.height and dx<out.width and dy<out.height:
+            out.alpha_composite(tile,(dx,dy),(sx,sy))
     return out.convert('RGB')

@@ -144,7 +144,9 @@ class CleanRegion:
 def bounded_box(box, size, pad=0):
     w,h=size
     x0,y0,x1,y1=[int(round(v)) for v in box]
-    return [max(0,x0-pad),max(0,y0-pad),min(w,x1+pad),min(h,y1+pad)]
+    if x0>x1:x0,x1=x1,x0
+    if y0>y1:y0,y1=y1,y0
+    return [max(0,min(w,x0-pad)),max(0,min(h,y0-pad)),max(0,min(w,x1+pad)),max(0,min(h,y1+pad))]
 
 
 def _rect(mask, box, value=255, pad=0):
@@ -448,6 +450,18 @@ def prepare_region(image, bubble, margin=6, grow=6, coverage=True):
     margin=int(np.clip(margin,2,30));grow=int(np.clip(grow,0,20))
     bw=abs(bubble.box[2]-bubble.box[0]);bh=abs(bubble.box[3]-bubble.box[1])
     manual_quad=getattr(bubble,'quad',[])
+    overlap=bounded_box(bubble.box,image.size,0)
+    if overlap[2]<=overlap[0] or overlap[3]<=overlap[1]:
+        sx0=max(0,min(max(0,image.width-1),overlap[0]))
+        sy0=max(0,min(max(0,image.height-1),overlap[1]))
+        sx1=min(image.width,max(sx0+1,sx0+16))
+        sy1=min(image.height,max(sy0+1,sy0+16))
+        sx0=max(0,sx1-min(16,image.width))
+        sy0=max(0,sy1-min(16,image.height))
+        sbox=[sx0,sy0,sx1,sy1]
+        scrop=image.crop(sbox).convert('RGB')
+        empty=np.zeros((scrop.height,scrop.width),np.uint8)
+        return CleanRegion(sbox,scrop,empty.copy(),empty.copy(),False,'กรอบอยู่นอกขอบภาพ — ข้ามการสร้างมาสก์',False)
     box=bounded_box(bubble.box,image.size,max(20,min(180,round(max(bw,bh)*.55))))
     if box[2]-box[0]<8 or box[3]-box[1]<8:
         raise ValueError('กรอบเล็กเกินไปสำหรับคลีน')

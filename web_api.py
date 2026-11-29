@@ -37,18 +37,27 @@ from text_layout import (
     FRAME_TYPE_LABELS,
     FRAME_TYPES,
     _bubble_interior_region,
+    add_custom_font,
+    all_font_choices,
     classify_bubble_type,
     detect_and_parse_translations,
     export_source_script,
     layout_text,
+    load_custom_fonts,
     load_font_presets,
     normalize_font_choice,
     normalize_preset_font,
+    remove_custom_font,
     resolve_font,
     save_font_presets,
     validate_layer,
 )
 from text_style_sampler import effects, sample_style
+from windows_text import (
+    extract_font_face_ttf,
+    is_allowed_windows_font_path,
+    scan_windows_fonts,
+)
 
 ROOT = core.DATA_DIR / 'studio4'
 WEB = Path(__file__).with_name('web')
@@ -505,9 +514,100 @@ def get_font_presets():
     presets = load_font_presets()
     return dict(
         presets=presets,
-        fonts=list(FONT_CHOICES),
+        fonts=all_font_choices(),
+        custom_fonts=load_custom_fonts(),
         frame_types=[dict(key=k, label=v) for k, v in FRAME_TYPES],
     )
+
+
+def _builtin_font_lookup():
+    names = {n.strip().casefold(): n for n in FONT_CHOICES}
+    ps_map = {}
+    for n in FONT_CHOICES:
+        try:
+            info = resolve_font(n)
+            if info.postscript:
+                ps_map[info.postscript.casefold()] = info.choice
+        except Exception:
+            continue
+    return names, ps_map
+
+
+@app.get('/api/windows-fonts')
+def list_windows_fonts(refresh: bool = False):
+    scanned = scan_windows_fonts(force=bool(refresh))
+    custom_list = load_custom_fonts()
+    custom_by_file = {
+        (os.path.normcase(r['path']), int(r.get('font_index', 0))): r for r in custom_list
+    }
+    custom_by_name = {r['name'].casefold(): r for r in custom_list}
+    custom_by_ps = {r['postscript'].casefold(): r for r in custom_list if r.get('postscript')}
+    builtin_names, builtin_ps = _builtin_font_lookup()
+
+    items = []
+    for entry in scanned:
+        item = dict(entry)
+        fkey = (os.path.normcase(item['path']), int(item.get('font_index', 0)))
+        name_cf = item['name'].casefold()
+        ps_cf = (item.get('postscript') or '').casefold()
+        builtin_choice = builtin_names.get(name_cf) or builtin_ps.get(ps_cf)
+        custom_rec = custom_by_file.get(fkey) or custom_by_name.get(name_cf) or custom_by_ps.get(ps_cf)
+        item['builtin'] = bool(builtin_choice)
+        item['custom'] = bool(custom_rec) and not bool(builtin_choice)
+        item['added'] = bool(builtin_choice or custom_rec)
+        item['installed_name'] = builtin_choice or (custom_rec['name'] if custom_rec else '')
+        items.append(item)
+    return dict(
+        fonts=items,
+        custom_fonts=custom_list,
+        all_fonts=all_font_choices(),
+    )
+
+
+@app.get('/api/windows-fonts/file')
+def windows_font_file(path: str, index: int = 0):
+    raw = str(path or '').strip()
+    if not raw or not is_allowed_windows_font_path(raw):
+        raise HTTPException(403, 'ไฟล์ฟอนต์อยู่นอกโฟลเดอร์ฟอนต์ของ Windows')
+    playable = extract_font_face_ttf(raw, max(0, int(index or 0)))
+    media = 'font/otf' if playable.suffix.lower() == '.otf' else 'font/ttf'
+    return FileResponse(playable, media_type=media, headers={'Cache-Control': 'public, max-age=3600'})
+
+
+@app.post('/api/windows-fonts/add')
+def add_windows_font(d: dict):
+    with lock:
+        raw_path = str(d.get('path') or '').strip()
+        font_index = max(0, int(d.get('font_index', 0) or 0))
+        req_name = str(d.get('name') or '').strip() or None
+        if not raw_path or not is_allowed_windows_font_path(raw_path):
+            raise ValueError('ไม่พบไฟล์ฟอนต์ที่รองรับในโฟลเดอร์ฟอนต์ของ Windows')
+        rec = add_custom_font(raw_path, name=req_name, font_index=font_index)
+        return dict(
+            ok=True,
+            font=rec,
+            fonts=all_font_choices(),
+            custom_fonts=load_custom_fonts(),
+            note=f'เพิ่มฟอนต์ "{rec["name"]}" เข้าโปรแกรมแล้ว',
+        )
+
+
+@app.post('/api/windows-fonts/remove')
+def remove_windows_font(d: dict):
+    with lock:
+        name = str(d.get('name') or '').strip() or None
+        raw_path = str(d.get('path') or '').strip() or None
+        font_index = d.get('font_index', None)
+        if font_index is not None:
+            font_index = max(0, int(font_index))
+        removed, remaining = remove_custom_font(name=name, path=raw_path, font_index=font_index)
+        return dict(
+            ok=True,
+            removed=removed,
+            fonts=all_font_choices(),
+            custom_fonts=remaining,
+            note=f'นำฟอนต์ "{removed["name"]}" ออกจากรายการแล้ว',
+        )
 
 
 @app.post('/api/font-presets')
@@ -667,7 +767,7 @@ def state(key: str):
     pages, _ = load(key)
     return dict(
         pages=[summary(p) for p in pages],
-        fonts=list(FONT_CHOICES),
+        fonts=all_font_choices(),
         json_path=project_json_path(key),
         font_preset=project_font_preset(key),
     )
@@ -675,9 +775,11 @@ def state(key: str):
 
 @app.get('/api/font/{font}')
 def font_file(font: str):
-    if font not in FONT_CHOICES:
+    if font not in all_font_choices():
         raise HTTPException(404)
-    return FileResponse(resolve_font(font).path)
+    path = Path(resolve_font(font).path)
+    media = 'font/otf' if path.suffix.lower() == '.otf' else 'font/ttf'
+    return FileResponse(path, media_type=media, headers={'Cache-Control': 'public, max-age=3600'})
 
 
 def find(pages, n, bid):
@@ -770,7 +872,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
     return Response(buf.getvalue(), media_type='image/png', headers=headers)
 
 
-def _clip_bubble_box(raw, im):
+def _clip_bubble_box(raw, im, allow_outside=False):
     if not isinstance(raw, list) or len(raw) != 4:
         raise ValueError('พิกัดกรอบไม่ถูกต้อง')
     vals = [float(v) for v in raw]
@@ -778,10 +880,18 @@ def _clip_bubble_box(raw, im):
         raise ValueError('พิกัดกรอบไม่ถูกต้อง')
     x0, x1 = sorted((vals[0], vals[2]))
     y0, y1 = sorted((vals[1], vals[3]))
-    x0 = max(0, min(im.width - 1, int(round(x0))))
-    y0 = max(0, min(im.height - 1, int(round(y0))))
-    x1 = max(0, min(im.width, int(round(x1))))
-    y1 = max(0, min(im.height, int(round(y1))))
+    if allow_outside:
+        margin_x = max(im.width * 2, 2000)
+        margin_y = max(im.height * 2, 2000)
+        x0 = max(-margin_x, min(im.width + margin_x, int(round(x0))))
+        y0 = max(-margin_y, min(im.height + margin_y, int(round(y0))))
+        x1 = max(-margin_x, min(im.width + margin_x, int(round(x1))))
+        y1 = max(-margin_y, min(im.height + margin_y, int(round(y1))))
+    else:
+        x0 = max(0, min(im.width - 1, int(round(x0))))
+        y0 = max(0, min(im.height - 1, int(round(y0))))
+        x1 = max(0, min(im.width, int(round(x1))))
+        y1 = max(0, min(im.height, int(round(y1))))
     if x1 - x0 < 8 or y1 - y0 < 8:
         raise ValueError('กรอบเล็กเกินไป (ต้องกว้าง/สูงอย่างน้อย 8 px)')
     return [x0, y0, x1, y1]
@@ -806,7 +916,7 @@ def _default_editor_box(b, layer, im):
 
 def text_update(im, page, b, d, font_preset=None):
     if 'bubble_box' in d:
-        b.box = _clip_bubble_box(d['bubble_box'], im)
+        b.box = _clip_bubble_box(d['bubble_box'], im, allow_outside=True)
         b.quad = []
         if b.text_layer:
             b.text_layer['bubble_box'] = list(b.box)
@@ -884,32 +994,24 @@ def text_update(im, page, b, d, font_preset=None):
     if not -180 <= angle <= 180 or not 6 <= size <= 220 or align not in ('left', 'center', 'right'):
         raise ValueError('รูปแบบข้อความไม่ถูกต้อง')
     w, h = r - x, bt - y
+    max_span = max(float(max(im.width, im.height)) * 4.0, 4000.0)
+    if w > max_span or h > max_span:
+        raise ValueError('ขนาดกรอบข้อความใหญ่เกินกำหนด')
     cs, sn = abs(math.cos(math.radians(angle))), abs(math.sin(math.radians(angle)))
     rw, rh = w * cs + h * sn, w * sn + h * cs
     tw_fit, th_fit = w, h
-    if rw > im.width or rh > im.height:
-        scale_fit = min(im.width / max(1e-6, rw), im.height / max(1e-6, rh)) * 0.998
-        tw_fit, th_fit = w * scale_fit, h * scale_fit
-        rw, rh = tw_fit * cs + th_fit * sn, tw_fit * sn + th_fit * cs
-    # Respect the exact user-dragged editor_box without snapping or warping its anchor.
-    # Clamp only the exported outer AABB `box` into page bounds for validate_layer/PSD.
+    # Preserve exact user-dragged coordinates even when extending outside image edges (Photoshop-style).
+    rect = [x, y, r, bt]
     if abs(angle) < 1e-6:
-        ex0 = max(0.0, min(float(im.width) - min(w, float(im.width)), x))
-        ey0 = max(0.0, min(float(im.height) - min(h, float(im.height)), y))
-        ex1 = min(float(im.width), ex0 + min(w, float(im.width)))
-        ey1 = min(float(im.height), ey0 + min(h, float(im.height)))
-        rect = [ex0, ey0, ex1, ey1]
-        tw_fit, th_fit = ex1 - ex0, ey1 - ey0
         box_aabb = list(rect)
     else:
-        rect = [x, y, r, bt]
-        cx = min(max((x + r) / 2.0, rw / 2.0), float(im.width) - rw / 2.0)
-        cy = min(max((y + bt) / 2.0, rh / 2.0), float(im.height) - rh / 2.0)
+        cx = (x + r) / 2.0
+        cy = (y + bt) / 2.0
         box_aabb = [
-            max(0.0, cx - rw / 2.0),
-            max(0.0, cy - rh / 2.0),
-            min(float(im.width), cx + rw / 2.0),
-            min(float(im.height), cy + rh / 2.0),
+            cx - rw / 2.0,
+            cy - rh / 2.0,
+            cx + rw / 2.0,
+            cy + rh / 2.0,
         ]
     layer.update(
         box=box_aabb,

@@ -38,7 +38,7 @@ async function api(path,data){
  if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
  let r=await fetch('/api/'+path,opts);if(!r.ok){let t=await r.text();try{let j=JSON.parse(t);t=j.line?`บรรทัด ${j.line}: ${j.detail}`:j.detail}catch{}throw Error(t)}return r.json()
 }
-function modal(title){$('modal').replaceChildren(el('h2',title));if(!$('dialog').open)$('dialog').showModal();return $('modal')}
+function modal(title,wide=false){$('dialog').classList.toggle('wide-dialog',!!wide);$('modal').replaceChildren(el('h2',title));if(!$('dialog').open)$('dialog').showModal();return $('modal')}
 $('close').onclick=()=>$('dialog').close();
 let pending=null, timer, chain=Promise.resolve(), editSeq=0, sliderDragging=false;
 function queueEdit(values){
@@ -55,7 +55,7 @@ async function flush(){
   chain=chain.catch(()=>{}).then(async()=>{
    const res=await api(p.key+'/page/'+p.n+'/edit',{...p.data,id:p.id});
    if(key===p.key){
-    if(res.presets){presetsVersion++;fontPresets=clonePresetsMap(res.presets)}
+    if(res.presets){presetsVersion++;fontPresets=clonePresetsMap(res.presets);syncFontOptions()}
     for(const [idx,pg] of Object.entries(res.following_pages||{}))pages[idx]=pg
    }
    if(key===p.key && !pending && !drag && !sliderDragging && p.seq===editSeq){
@@ -142,6 +142,77 @@ function fillFontSelect(node,fontList,savedValue,fallbackValue=''){
  if(resolved.value)node.value=resolved.value;
  return resolved.value;
 }
+function fillGroupedFontSelect(node,fontList,savedValue,activeProfileId,presetsMap){
+ const list=Array.isArray(fontList)?[...fontList]:[];
+ const presets=(presetsMap&&typeof presetsMap==='object')?presetsMap:{};
+ const profileIds=Object.keys(presets);
+ const activeId=(activeProfileId&&Object.prototype.hasOwnProperty.call(presets,activeProfileId))
+  ?activeProfileId
+  :(profileIds[0]||'');
+ const frameKeys=FRAME_OPTIONS.map(x=>x[0]);
+ const collectProfileFonts=pid=>{
+  const mapping=presets[pid];
+  if(!mapping||typeof mapping!=='object')return [];
+  const seen=new Set(), out=[];
+  const keys=[...frameKeys,...Object.keys(mapping).filter(k=>!frameKeys.includes(k))];
+  for(const k of keys){
+   const raw=mapping[k];
+   if(!raw)continue;
+   const r=resolveFontOption(raw,list);
+   if(r.value&&!r.missing&&!seen.has(r.value)){
+    seen.add(r.value);
+    out.push(r.value);
+   }
+  }
+  return out;
+ };
+ const usedAcrossProfiles=new Set();
+ const nodes=[];
+ if(activeId){
+  const activeFonts=collectProfileFonts(activeId);
+  if(activeFonts.length){
+   const grp=document.createElement('optgroup');
+   grp.label='★ '+activeId+' (ใช้อยู่)';
+   grp.dataset.profileGroup=activeId;
+   grp.dataset.activeProfile='1';
+   for(const f of activeFonts){grp.append(new Option(f,f));usedAcrossProfiles.add(f)}
+   nodes.push(grp);
+  }
+ }
+ for(const pid of profileIds){
+  if(pid===activeId)continue;
+  const pFonts=collectProfileFonts(pid);
+  if(pFonts.length){
+   const grp=document.createElement('optgroup');
+   grp.label=pid;
+   grp.dataset.profileGroup=pid;
+   for(const f of pFonts){grp.append(new Option(f,f));usedAcrossProfiles.add(f)}
+   nodes.push(grp);
+  }
+ }
+ const otherFonts=list.filter(f=>!usedAcrossProfiles.has(f));
+ if(otherFonts.length){
+  if(nodes.length){
+   const grp=document.createElement('optgroup');
+   grp.label='ฟอนต์อื่นๆ ทั้งหมด';
+   grp.dataset.otherGroup='1';
+   for(const f of otherFonts)grp.append(new Option(f,f));
+   nodes.push(grp);
+  }else{
+   for(const f of otherFonts)nodes.push(new Option(f,f));
+  }
+ }
+ let resolved=resolveFontOption(savedValue,list);
+ if(!resolved.value&&list.length)resolved=resolveFontOption(list[0],list);
+ if(resolved.value&&resolved.missing){
+  const tempOpt=new Option(resolved.value+' (ฟอนต์เดิมในโปรไฟล์)',resolved.value);
+  tempOpt.dataset.preservedFont='1';
+  nodes.push(tempOpt);
+ }
+ node.replaceChildren(...nodes);
+ if(resolved.value)node.value=resolved.value;
+ return resolved.value;
+}
 function setFontSelectValue(node,savedValue){
  if(!node)return '';
  const optionValues=Array.from(node.options).filter(o=>!o.dataset.preservedFont).map(o=>o.value);
@@ -190,12 +261,14 @@ function renderPresets(){
   sel.value=selectedPreset;
   localStorage.setItem('studio-preset',selectedPreset);
  }
+ syncFontOptions();
 }
 $('presetSelect').onchange=()=>run(async()=>{
  const nextPreset=$('presetSelect').value;
  if(!nextPreset||!Object.prototype.hasOwnProperty.call(fontPresets,nextPreset))return;
  selectedPreset=nextPreset;
  localStorage.setItem('studio-preset',selectedPreset);
+ syncFontOptions();
  if(key){
   const res=await api(key+'/font-preset',{preset:selectedPreset});
   if(res?.note)info(res.note)
@@ -413,19 +486,22 @@ const tbAlignBtns=Array.from(document.querySelectorAll('#tbAlign [data-tb-align]
 let barFrame=0,barTarget='',barPin=null,barDrag=null,barTransitionTimer=0;
 let textBarFrame=0,textBarTarget='',textBarPin=null,textBarDrag=null,mountedFontsSig='';
 
-function syncFontOptions(){
+function syncFontOptions(force=false){
  const list=availableFonts.length?availableFonts:fonts;
- const sig=list.join('\0');
- if(!list.length||sig===mountedFontsSig)return;
+ if(!list.length)return;
+ const activeProfile=$('presetSelect')?.value||selectedPreset||Object.keys(fontPresets)[0]||'';
+ const sig=list.join('\0')+'\x01'+activeProfile+'\x01'+JSON.stringify(fontPresets);
+ if(!force&&sig===mountedFontsSig)return;
  mountedFontsSig=sig;
+ const curBubbleFont=bubble()?.font_choice||'';
  if(tbFont){
-  const cur=tbFont.value;
-  fillFontSelect(tbFont,list,cur);
+  const cur=curBubbleFont||tbFont.value;
+  fillGroupedFontSelect(tbFont,list,cur,activeProfile,fontPresets);
  }
  const inspFont=$('font');
  if(inspFont){
-  const cur=inspFont.value;
-  fillFontSelect(inspFont,list,cur);
+  const cur=curBubbleFont||inspFont.value;
+  fillGroupedFontSelect(inspFont,list,cur,activeProfile,fontPresets);
  }
 }
 
@@ -592,6 +668,20 @@ function applyTypographyAlign(b,alignVal){
  queueEdit({alignment:alignVal});run(flush);
  applyLiveBubbleStyle();
 }
+function applyTypographySizeLive(b,rawVal){
+ if(!b)return null;
+ const parsed=Number(rawVal);
+ if(!Number.isFinite(parsed))return null;
+ const v=Math.max(6,Math.min(220,Math.round(parsed)));
+ if(!b.text_layer)b.text_layer={};
+ b.text_layer.font_size=v;
+ b.text_layer.auto_leading=true;
+ if($('size'))$('size').value=v;
+ if($('sizeValue'))$('sizeValue').value=v;
+ if(tbSize)tbSize.value=v;
+ applyLiveBubbleStyle();
+ return v;
+}
 function applyTypographySize(b,rawVal,commit=false,beforeSnap=null){
  if(!b)return;
  const parsed=Number(rawVal);
@@ -615,7 +705,7 @@ tbColor.oninput=()=>{lastColorTarget='text';const b=bubble();if(b)applyTypograph
 for(const btnNode of tbAlignBtns){
  btnNode.onclick=()=>{const b=bubble();if(b)applyTypographyAlign(b,btnNode.dataset.tbAlign)};
 }
-let tbSizeBefore=null;
+let tbSizeBefore=null, tbSizeHold=null;
 tbSize.onfocus=()=>{tbSizeBefore=captureTransform(bubble())};
 tbSize.oninput=()=>{
  const b=bubble();if(!b)return;
@@ -628,18 +718,98 @@ tbSize.onchange=()=>{
  tbSizeBefore=null;
 };
 tbSize.onkeydown=e=>{const c=shortcutCode(e);if(c==='Enter'||c==='NumpadEnter'){tbSize.blur()}};
-tbSizeDec.onclick=e=>{
- const b=bubble();if(!b)return;
- const before=captureTransform(b), cur=Math.round((b.text_layer||{}).font_size||24);
- applyTypographySize(b,cur-(e.shiftKey?5:1),false,before);
- tbSize.value=Math.round((b.text_layer||{}).font_size||24);
-};
-tbSizeInc.onclick=e=>{
- const b=bubble();if(!b)return;
- const before=captureTransform(b), cur=Math.round((b.text_layer||{}).font_size||24);
- applyTypographySize(b,cur+(e.shiftKey?5:1),false,before);
- tbSize.value=Math.round((b.text_layer||{}).font_size||24);
-};
+
+const TB_SIZE_HOLD_DELAY_MS=250;
+function stopTbSizeHold(commit=true){
+ if(!tbSizeHold)return;
+ const h=tbSizeHold;
+ tbSizeHold=null;
+ sliderDragging=false;
+ if(h.rafId>0)cancelAnimationFrame(h.rafId);
+ h.rafId=-1;
+ h.btn?.classList.remove('holding');
+ if(commit){
+  const b=page()?.bubbles.find(x=>x.id===h.bubbleId);
+  if(b){
+   const finalVal=Math.max(6,Math.min(220,Math.round((b.text_layer||{}).font_size||24)));
+   if(tbSize)tbSize.value=finalVal;
+   pushTransformHistory(h.before,captureTransform(b),'การปรับขนาดฟอนต์');
+   queueEdit({box:bounds(b),font_size:finalVal});
+   run(flush);
+   scheduleTextBar();
+  }
+ }
+}
+function bindTbSizeRepeatButton(btnEl,delta){
+ if(!btnEl)return;
+ btnEl.addEventListener('pointerdown',e=>{
+  if(e.button!==0)return;
+  stopTbSizeHold(true);
+  const b=bubble();if(!b)return;
+  e.preventDefault();
+  btnEl.dataset.pointerHandled='1';
+  const before=captureTransform(b);
+  const cur=Math.round((b.text_layer||{}).font_size||24);
+  const step=e.shiftKey?5:1;
+  sliderDragging=true;
+  const nextVal=applyTypographySizeLive(b,cur+delta*step);
+  const now=performance.now();
+  btnEl.classList.add('holding');
+  tbSizeHold={
+   btn:btnEl,
+   pointerId:e.pointerId,
+   delta,
+   shift:!!e.shiftKey,
+   before,
+   bubbleId:b.id,
+   startedAt:now,
+   lastTime:now,
+   accum:0,
+   curVal:nextVal??cur,
+   rafId:0
+  };
+  const tick=ts=>{
+   if(!tbSizeHold||tbSizeHold.btn!==btnEl||tbSizeHold.rafId===-1)return;
+   const elapsed=ts-tbSizeHold.startedAt;
+   const dt=Math.min(0.08,Math.max(0,(ts-tbSizeHold.lastTime)/1000));
+   tbSizeHold.lastTime=ts;
+   if(elapsed>=TB_SIZE_HOLD_DELAY_MS){
+    const heldSec=(elapsed-TB_SIZE_HOLD_DELAY_MS)/1000;
+    const baseRate=tbSizeHold.shift?40:18;
+    const maxRate=tbSizeHold.shift?120:72;
+    const rate=Math.min(maxRate,baseRate+heldSec*36);
+    tbSizeHold.accum+=rate*dt;
+    const steps=Math.floor(tbSizeHold.accum);
+    if(steps>=1){
+     tbSizeHold.accum-=steps;
+     const bCur=bubble();
+     if(!bCur||bCur.id!==tbSizeHold.bubbleId){stopTbSizeHold(true);return}
+     const updated=applyTypographySizeLive(bCur,tbSizeHold.curVal+tbSizeHold.delta*steps);
+     if(updated!==null)tbSizeHold.curVal=updated;
+    }
+   }
+   tbSizeHold.rafId=requestAnimationFrame(tick);
+  };
+  tbSizeHold.rafId=requestAnimationFrame(tick);
+ });
+ btnEl.addEventListener('pointerup',()=>stopTbSizeHold(true));
+ btnEl.addEventListener('pointercancel',()=>stopTbSizeHold(true));
+ btnEl.addEventListener('pointerleave',()=>stopTbSizeHold(true));
+ btnEl.onclick=e=>{
+  if(btnEl.dataset.pointerHandled==='1'){
+   btnEl.dataset.pointerHandled='';
+   return;
+  }
+  const b=bubble();if(!b)return;
+  const before=captureTransform(b), cur=Math.round((b.text_layer||{}).font_size||24);
+  applyTypographySize(b,cur+delta*(e.shiftKey?5:1),true,before);
+  tbSize.value=Math.round((b.text_layer||{}).font_size||24);
+ };
+}
+bindTbSizeRepeatButton(tbSizeDec,-1);
+bindTbSizeRepeatButton(tbSizeInc,1);
+window.addEventListener('pointerup',()=>stopTbSizeHold(true));
+window.addEventListener('pointercancel',()=>stopTbSizeHold(true));
 
 function scheduleMaskBar(){
  if(maskEdit&&!barFrame)barFrame=requestAnimationFrame(positionMaskBar)
@@ -824,7 +994,7 @@ async function applyTransformSnap(snap,toastMsg){
  await flush();
  if(snap.fonts){
   const res=await api(key+'/page/'+n+'/page_font',{fonts:snap.fonts});
-  pages[n]=res.page;revision++;image();inspect();sidebar();draw();info(toastMsg);return
+  pages[n]=res.page;revision++;image();inspect();sidebar();draw();syncTextBarValues();info(toastMsg);return
  }
  if(snap.style){
   const target=page().bubbles.find(b=>b.id===snap.id);
@@ -838,7 +1008,7 @@ async function applyTransformSnap(snap,toastMsg){
   Object.assign(target.text_layer,restoredStyle);
   const res=await api(key+'/page/'+n+'/edit',{id:target.id,style:restoredStyle});
   pages[n]=res.page;
-  sidebar();inspect();draw();
+  sidebar();inspect();draw();syncTextBarValues();
   info(toastMsg);
   return;
  }
@@ -859,7 +1029,7 @@ async function applyTransformSnap(snap,toastMsg){
  }
  const res=await api(key+'/page/'+n+'/edit',payload);
  pages[n]=res.page;
- sidebar();inspect();draw();
+ sidebar();inspect();draw();syncTextBarValues();
  info(toastMsg)
 }
 async function performUndo(){
@@ -2334,6 +2504,13 @@ function reflow(b,w,h){
  if(result.length<limit){let candidate=lines(Math.max(w*.5,w*result.length/limit));if(candidate.length<=limit)result=candidate}
  return result.join('\n')
 }
+const SOFT_KEEP_PX=16;
+function softClampTranslate(x,y,bw,bh,W,H){
+ const keepX=Math.min(SOFT_KEEP_PX,bw), keepY=Math.min(SOFT_KEEP_PX,bh);
+ const nx=Math.max(keepX-bw,Math.min(W-keepX,x));
+ const ny=Math.max(keepY-bh,Math.min(H-keepY,y));
+ return [nx,ny,nx+bw,ny+bh];
+}
 let drag=null;
 const point=e=>{let r=$('stage').getBoundingClientRect();return [(e.clientX-r.left)/zoom,(e.clientY-r.top)/zoom]};
 $('viewport').onpointerdown=e=>{
@@ -2452,42 +2629,34 @@ $('viewport').onpointermove=e=>{
  const W=page().width,H=page().height;
  let [x,y,r,bt]=drag.rect;
  if(drag.kind==='moveBox'){
-  if(!k){x+=dx;r+=dx;y+=dy;bt+=dy}else{
-   if(k.includes('w'))x=Math.min(r-10,x+dx);
-   if(k.includes('e'))r=Math.max(x+10,r+dx);
-   if(k.includes('n'))y=Math.min(bt-10,y+dy);
-   if(k.includes('s'))bt=Math.max(y+10,bt+dy);
+  if(!k){
+   const bw=r-x,bh=bt-y;
+   [x,y,r,bt]=softClampTranslate(x+dx,y+dy,bw,bh,W,H);
+  }else{
+   const padX=Math.max(W,1200), padY=Math.max(H,1200);
+   if(k.includes('w'))x=Math.max(-padX,Math.min(r-10,x+dx));
+   if(k.includes('e'))r=Math.min(W+padX,Math.max(x+10,r+dx));
+   if(k.includes('n'))y=Math.max(-padY,Math.min(bt-10,y+dy));
+   if(k.includes('s'))bt=Math.min(H+padY,Math.max(y+10,bt+dy));
+   const bw=r-x,bh=bt-y;
+   if(r<Math.min(SOFT_KEEP_PX,bw)||x>W-Math.min(SOFT_KEEP_PX,bw)||bt<Math.min(SOFT_KEEP_PX,bh)||y>H-Math.min(SOFT_KEEP_PX,bh)){
+    [x,y,r,bt]=softClampTranslate(x,y,bw,bh,W,H);
+   }
   }
-  const bw=r-x,bh=bt-y;
-  if(!k){x=Math.max(0,Math.min(W-bw,x));y=Math.max(0,Math.min(H-bh,y));r=x+bw;bt=y+bh}
-  else{x=Math.max(0,x);y=Math.max(0,y);r=Math.min(W,r);bt=Math.min(H,bt)}
   bubble().box=[Math.round(x),Math.round(y),Math.round(r),Math.round(bt)];
   applyLiveBubbleStyle();return
  }
  if(!k){
   const bw=r-x,bh=bt-y;
-  x=Math.max(0,Math.min(W-bw,x+dx));y=Math.max(0,Math.min(H-bh,y+dy));
-  r=x+bw;bt=y+bh
+  [x,y,r,bt]=softClampTranslate(x+dx,y+dy,bw,bh,W,H);
  }else{
   const rotDeg=layer().rotation||0,theta=rotDeg*Math.PI/180,c=Math.cos(theta),s=Math.sin(theta);
   const hx=k.includes('w')?-1:k.includes('e')?1:0,hy=k.includes('n')?-1:k.includes('s')?1:0;
   const w=r-x,h=bt-y,lx=dx*c+dy*s,ly=-dx*s+dy*c;
-  let nw=hx?Math.max(20,w+lx*hx):w, nh=hy?Math.max(20,h+ly*hy):h;
-  if(Math.abs(rotDeg)<1e-6){
-   // Clamp dragged edge to page bounds while keeping the opposite corner strictly pinned!
-   if(hx===1)nw=Math.min(nw,W-x);
-   if(hx===-1)nw=Math.min(nw,r);
-   if(hy===1)nh=Math.min(nh,H-y);
-   if(hy===-1)nh=Math.min(nh,bt);
-  }
+  const maxSpan=Math.max(Math.max(W,H)*3,2400);
+  let nw=hx?Math.max(20,Math.min(maxSpan,w+lx*hx)):w, nh=hy?Math.max(20,Math.min(maxSpan,h+ly*hy)):h;
   if(k.length===2){
-   let maxF=220/drag.size;
-   if(Math.abs(rotDeg)<1e-6){
-    if(hx===1)maxF=Math.min(maxF,(W-x)/w);
-    if(hx===-1)maxF=Math.min(maxF,r/w);
-    if(hy===1)maxF=Math.min(maxF,(H-y)/h);
-    if(hy===-1)maxF=Math.min(maxF,bt/h);
-   }
+   const maxF=Math.min(220/drag.size,maxSpan/Math.max(1,w),maxSpan/Math.max(1,h));
    const minF=Math.max(6/drag.size,20/w,20/h);
    const rawF=(nw*w+nh*h)/(w*w+h*h);
    const factor=Math.max(minF,Math.min(maxF,rawF));
@@ -2498,7 +2667,11 @@ $('viewport').onpointermove=e=>{
   }
   const shiftX=(nw-w)*hx/2,shiftY=(nh-h)*hy/2;
   const cx=(x+r)/2+shiftX*c-shiftY*s,cy=(y+bt)/2+shiftX*s+shiftY*c;
-  x=cx-nw/2;r=cx+nw/2;y=cy-nh/2;bt=cy+nh/2
+  x=cx-nw/2;r=cx+nw/2;y=cy-nh/2;bt=cy+nh/2;
+  const keepX=Math.min(SOFT_KEEP_PX,nw), keepY=Math.min(SOFT_KEEP_PX,nh);
+  if(r<keepX||x>W-keepX||bt<keepY||y>H-keepY){
+   [x,y,r,bt]=softClampTranslate(x,y,nw,nh,W,H);
+  }
  }
  let rect=[x,y,r,bt];layer().editor_box=rect;layer().box=rect;if(k.length===1)layer().text=reflow(bubble(),r-x,bt-y);applyLiveBubbleStyle()
 };
@@ -2583,8 +2756,179 @@ async function applyFontPreset(){
   view='thai';revision++;refresh();info(res.note)
  },'กำลังจัดฟอนต์ตามโปรไฟล์…')
 }
-async function openPresetEditor(isNew=false){
- const requestedProfileId=$('presetSelect')?.value||selectedPreset||'';
+const winPreviewFonts=new Map();
+let winPreviewObserver=null;
+function loadWinFontPreview(item,previewEl){
+ if(!item||!item.path||!previewEl)return;
+ const fkey=item.path+'#'+(item.font_index||0);
+ let fam=winPreviewFonts.get(fkey);
+ if(!fam){
+  fam='winprev_'+winPreviewFonts.size;
+  winPreviewFonts.set(fkey,fam);
+  const url='/api/windows-fonts/file?path='+encodeURIComponent(item.path)+'&index='+(item.font_index||0);
+  const face=new FontFace(fam,'url("'+url+'")');
+  face.load().then(loaded=>{
+   document.fonts.add(loaded);
+   document.querySelectorAll('.wf-preview[data-fkey="'+CSS.escape(fkey)+'"]').forEach(node=>{
+    node.style.fontFamily='"'+fam+'","Noto Sans Thai",sans-serif';
+   });
+  }).catch(()=>{});
+ }
+ previewEl.style.fontFamily='"'+fam+'","Noto Sans Thai",sans-serif';
+}
+async function openWindowsFontsModal(returnCtx=null){
+ let m=modal('เพิ่มฟอนต์จาก Windows',true);
+ let bar=el('div');bar.className='wf-bar';
+ let searchInput=el('input');searchInput.type='search';searchInput.id='wfSearch';searchInput.placeholder='ค้นหาชื่อฟอนต์, Family หรือ PostScript…';
+ let sampleInput=el('input');sampleInput.type='text';sampleInput.id='wfSample';sampleInput.value='สวัสดี! ตัวอย่างข้อความภาษาไทย 0123';sampleInput.placeholder='ข้อความพรีวิว…';
+ let thaiLbl=el('label');thaiLbl.className='wf-check';
+ let thaiOnly=el('input');thaiOnly.type='checkbox';thaiOnly.id='wfThaiOnly';
+ thaiLbl.append(thaiOnly,document.createTextNode('เฉพาะรองรับไทย'));
+ let refreshBtn=btn('↻ สแกนใหม่',()=>loadList(true));refreshBtn.className='mini';
+ bar.append(searchInput,sampleInput,thaiLbl,refreshBtn);
+ let metaBar=el('div');metaBar.className='wf-meta-bar';
+ let countEl=el('span','กำลังสแกนฟอนต์ที่ติดตั้งใน Windows…');countEl.id='wfCount';
+ let statusEl=el('span','');statusEl.id='wfStatus';
+ metaBar.append(countEl,statusEl);
+ let listEl=el('div');listEl.className='wf-list';listEl.id='wfList';
+ let actions=el('div');actions.className='modal-actions';
+ let closeBtn=btn(returnCtx?'← กลับไปตั้งค่าฟอนต์':'ปิด',()=>{
+  if(winPreviewObserver){winPreviewObserver.disconnect();winPreviewObserver=null}
+  if(returnCtx){openPresetEditor(returnCtx.isNew,returnCtx)}
+  else $('dialog').close();
+ });
+ closeBtn.className=returnCtx?'primary':'';
+ closeBtn.id='wfCloseBtn';
+ actions.append(closeBtn);
+ m.append(bar,metaBar,listEl,actions);
+
+ let allItems=[];
+ const renderList=()=>{
+  if(winPreviewObserver){winPreviewObserver.disconnect();winPreviewObserver=null}
+  const q=searchInput.value.trim().toLowerCase();
+  const onlyThai=thaiOnly.checked;
+  const sampleTxt=sampleInput.value||'สวัสดี! ตัวอย่างข้อความภาษาไทย 0123';
+  const filtered=allItems.filter(it=>{
+   if(onlyThai&&!it.has_thai)return false;
+   if(!q)return true;
+   const hay=(it.name+' '+(it.display_family||'')+' '+(it.family||'')+' '+(it.postscript||'')+' '+(it.subfamily||'')).toLowerCase();
+   return hay.includes(q);
+  });
+  const addedCount=allItems.filter(it=>it.added).length;
+  countEl.textContent=`แสดง ${filtered.length} / ${allItems.length} ฟอนต์ใน Windows · ใช้งานได้ในโปรแกรม ${addedCount} ฟอนต์`;
+  listEl.replaceChildren();
+  if(!filtered.length){
+   listEl.append(el('p','ไม่พบฟอนต์ที่ตรงกับคำค้นหา'));
+   return;
+  }
+  const itemByKey=new Map();
+  if(typeof IntersectionObserver!=='undefined'){
+   winPreviewObserver=new IntersectionObserver(entries=>{
+    for(const entry of entries){
+     if(!entry.isIntersecting)continue;
+     const previewNode=entry.target.querySelector('.wf-preview');
+     const fkey=previewNode?.dataset.fkey;
+     const it=fkey?itemByKey.get(fkey):null;
+     if(it&&previewNode){
+      loadWinFontPreview(it,previewNode);
+      winPreviewObserver?.unobserve(entry.target);
+     }
+    }
+   },{root:listEl,rootMargin:'120px 0px'});
+  }
+  const frag=document.createDocumentFragment();
+  for(const item of filtered){
+   const fkey=item.path+'#'+(item.font_index||0);
+   itemByKey.set(fkey,item);
+   const row=el('div');
+   row.className='wf-item'+(item.added?' added':'');
+   row.dataset.fontName=item.name;
+   row.dataset.postscript=item.postscript||'';
+   const left=el('div');left.className='wf-info';
+   const head=el('div');head.className='wf-head';
+   const nm=el('span',item.name);nm.className='wf-name';
+   head.append(nm);
+   if(item.has_thai){let b=el('span','ไทย');b.className='wf-badge';head.append(b)}
+   if(item.builtin){let b=el('span','ฟอนต์หลัก');b.className='wf-badge builtin';head.append(b)}
+   else if(item.added){let b=el('span','เพิ่มแล้ว');b.className='wf-badge custom';head.append(b)}
+   if(item.postscript){let ps=el('span',item.postscript);ps.className='wf-ps';head.append(ps)}
+   const prev=el('div',sampleTxt);prev.className='wf-preview';prev.dataset.fkey=fkey;
+   if(winPreviewFonts.has(fkey)){
+    prev.style.fontFamily='"'+winPreviewFonts.get(fkey)+'","Noto Sans Thai",sans-serif';
+   }
+   left.append(head,prev);
+   const actBtn=document.createElement('button');
+   actBtn.type='button';
+   if(item.builtin){
+    actBtn.textContent='มีอยู่แล้ว';
+    actBtn.className='mini wf-act builtin-pill';
+    actBtn.disabled=true;
+   }else if(item.added){
+    actBtn.textContent='เอาออก';
+    actBtn.className='mini wf-act remove';
+    actBtn.onclick=()=>run(async()=>{
+     actBtn.disabled=true;
+     try{
+      const res=await api('windows-fonts/remove',{name:item.installed_name||item.name,path:item.path,font_index:item.font_index||0});
+      item.added=false;item.custom=false;item.installed_name='';
+      if(Array.isArray(res.fonts)&&res.fonts.length){
+       availableFonts=[...res.fonts];fonts=[...res.fonts];
+       syncFontOptions(true);syncTextBarValues();
+      }
+      statusEl.textContent=res.note||'นำฟอนต์ออกแล้ว';
+      info(res.note||'นำฟอนต์ออกแล้ว');
+      renderList();
+     }finally{actBtn.disabled=false}
+    });
+   }else{
+    actBtn.textContent='+ เพิ่ม';
+    actBtn.className='mini primary wf-act add';
+    actBtn.onclick=()=>run(async()=>{
+     actBtn.disabled=true;
+     try{
+      const res=await api('windows-fonts/add',{path:item.path,font_index:item.font_index||0,name:item.name});
+      item.added=true;item.custom=true;item.installed_name=res.font?.name||item.name;
+      if(Array.isArray(res.fonts)&&res.fonts.length){
+       availableFonts=[...res.fonts];fonts=[...res.fonts];
+       syncFontOptions(true);syncTextBarValues();
+      }
+      statusEl.textContent=res.note||'เพิ่มฟอนต์แล้ว';
+      info(res.note||'เพิ่มฟอนต์แล้ว');
+      renderList();
+     }finally{actBtn.disabled=false}
+    });
+   }
+   row.append(left,actBtn);
+   frag.append(row);
+   if(winPreviewObserver)winPreviewObserver.observe(row);
+  }
+  listEl.append(frag);
+ };
+ const loadList=async(force=false)=>{
+  countEl.textContent='กำลังสแกนฟอนต์ที่ติดตั้งใน Windows…';
+  try{
+   const res=await api('windows-fonts'+(force?'?refresh=1':''));
+   allItems=Array.isArray(res.fonts)?res.fonts:[];
+   if(Array.isArray(res.all_fonts)&&res.all_fonts.length){
+    availableFonts=[...res.all_fonts];fonts=[...res.all_fonts];
+    syncFontOptions(true);
+   }
+   renderList();
+  }catch(err){
+   countEl.textContent='สแกนฟอนต์ไม่สำเร็จ: '+err.message;
+  }
+ };
+ searchInput.oninput=renderList;
+ thaiOnly.onchange=renderList;
+ sampleInput.oninput=()=>{
+  const txt=sampleInput.value||'สวัสดี! ตัวอย่างข้อความภาษาไทย 0123';
+  listEl.querySelectorAll('.wf-preview').forEach(p=>{p.textContent=txt});
+ };
+ searchInput.focus();
+ await loadList(false);
+}
+async function openPresetEditor(isNew=false,draftOverride=null){
+ const requestedProfileId=draftOverride?.profileId||$('presetSelect')?.value||selectedPreset||'';
  await loadPresets(true);
  const names=Object.keys(fontPresets);
  const currentId=(requestedProfileId&&Object.prototype.hasOwnProperty.call(fontPresets,requestedProfileId))
@@ -2592,7 +2936,8 @@ async function openPresetEditor(isNew=false){
   :(selectedPreset&&Object.prototype.hasOwnProperty.call(fontPresets,selectedPreset)
     ?selectedPreset
     :(names[0]||'1. มังฮวาเกาหลี'));
- const editingProfile=cloneProfileRecord(currentId,fontPresets[currentId]||{});
+ const baseFonts=draftOverride?.draftFonts?cloneProfileFonts(draftOverride.draftFonts):(fontPresets[currentId]||{});
+ const editingProfile=cloneProfileRecord(currentId,baseFonts);
  const fontList=availableFonts.length?[...availableFonts]:[...fonts];
  let m=modal(isNew?'เพิ่มโปรไฟล์ฟอนต์ใหม่':'ตั้งค่าฟอนต์ — '+editingProfile.id);
  m.dataset.profileId=editingProfile.id;
@@ -2600,8 +2945,26 @@ async function openPresetEditor(isNew=false){
  if(isNew){
   let lbl=el('label','ชื่อโปรไฟล์ใหม่');
   nameInput=el('input');nameInput.id='newPresetName';nameInput.placeholder='เช่น 3. โรแมนซ์ / แฟนตาซี';
+  if(draftOverride?.newName)nameInput.value=draftOverride.newName;
   lbl.append(nameInput);m.append(lbl)
  }
+ let headTools=el('div');headTools.className='preset-head-tools';
+ let headHint=el('small','เลือกฟอนต์ประจำประเภทบับเบิ้ลทั้ง 9 แบบ');
+ let addWinBtn=btn('+ เพิ่มฟอนต์จาก Windows',()=>{
+  const draftFonts={};
+  for(const [k,s] of Object.entries(selects))draftFonts[k]=s.value;
+  return openWindowsFontsModal({
+   isNew,
+   profileId:editingProfile.id,
+   newName:nameInput?nameInput.value:'',
+   draftFonts
+  });
+ });
+ addWinBtn.className='mini btn-win-font';
+ addWinBtn.style.width='auto';
+ addWinBtn.id='presetAddWinFontBtn';
+ headTools.append(headHint,addWinBtn);
+ m.append(headTools);
  let grid=el('div');grid.className='preset-grid';
  grid.dataset.profileId=editingProfile.id;
  const selects={};
@@ -2653,6 +3016,7 @@ const commands={
  applyPreset:['จัดฟอนต์ตามโปรไฟล์',applyFontPreset,''],
  editPreset:['ตั้งค่าฟอนต์โปรไฟล์',()=>openPresetEditor(false),''],
  newPreset:['เพิ่มโปรไฟล์ฟอนต์ใหม่',()=>openPresetEditor(true),''],
+ windowsFonts:['เพิ่มฟอนต์จาก Windows (ติดตั้งในเครื่อง)',()=>openWindowsFontsModal(),''],
  maskEdit:['แก้ Mask รายช่อง (Ctrl+Wheel ปรับขนาดพู่กัน)',()=>maskEdit?cancelMaskEdit():startMaskEdit(),'M'],
  maskUndo:['ย้อน Mask',undoMaskEdit,''],
  diffusionRepair:['วาดซ่อมด้วย BrushNet',()=>previewMaskEdit('diffusion'),''],
@@ -2962,15 +3326,16 @@ document.onkeydown=e=>{
   let before=captureTransform(bubble());
   let dx=({ArrowLeft:-1,ArrowRight:1}[code]||0)*(e.shiftKey?5:1),dy=({ArrowUp:-1,ArrowDown:1}[code]||0)*(e.shiftKey?5:1);
   if(isTextTransform(bubble())){
-   const moved=bounds(bubble()).map((v,i)=>v+(i%2?dy:dx));
+   const [x0,y0,x1,y1]=bounds(bubble()), W=page().width, H=page().height;
+   const moved=softClampTranslate(x0+dx,y0+dy,x1-x0,y1-y0,W,H);
    layer().editor_box=moved;
    layer().box=moved;
    queueEdit({box:moved});
   }else{
    let [x0,y0,x1,y1]=bubble().box;
    let W=page().width,H=page().height,bw=x1-x0,bh=y1-y0;
-   let nx=Math.max(0,Math.min(W-bw,x0+dx)),ny=Math.max(0,Math.min(H-bh,y0+dy));
-   bubble().box=[Math.round(nx),Math.round(ny),Math.round(nx+bw),Math.round(ny+bh)];
+   const [nx,ny,nr,nb]=softClampTranslate(x0+dx,y0+dy,bw,bh,W,H);
+   bubble().box=[Math.round(nx),Math.round(ny),Math.round(nr),Math.round(nb)];
    queueEdit({bubble_box:bubble().box});
   }
   pushTransformHistory(before,captureTransform(bubble()),'การปรับตำแหน่ง',true);
@@ -3049,4 +3414,4 @@ document.addEventListener('keyup',e=>{
   releaseHand(true);
  }
 });
-window.addEventListener('blur',()=>{releaseHand(false);releaseAltEyedropper();if(eyedropDrag){eyedropDrag=null;syncEyedropperUi()}});
+window.addEventListener('blur',()=>{stopTbSizeHold(true);releaseHand(false);releaseAltEyedropper();if(eyedropDrag){eyedropDrag=null;syncEyedropperUi()}});

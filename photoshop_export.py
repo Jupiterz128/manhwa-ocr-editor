@@ -271,7 +271,6 @@ def prepare_job(folder,image,page,include_text=True):
             else:
                 layer=b.text_layer
             validate_layer(layer)
-            if layer['box'][2]>image.width or layer['box'][3]>image.height:raise ValueError('ชั้นข้อความอยู่นอกภาพ')
             job['texts'].append(dict(layer,id=b.id,name=f'TEXT {index+1:03d} - {b.id}'))
     return job
 

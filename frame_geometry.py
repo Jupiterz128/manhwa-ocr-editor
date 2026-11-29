@@ -93,8 +93,16 @@ def ocr_crop(image,bubble,pad=0):
     """Return readable crop and its inverse transform to original page space."""
     if not getattr(bubble,'quad',[]):
         x0,y0,x1,y1=bubble.box
-        box=[max(0,int(x0)-pad),max(0,int(y0)-pad),
-             min(image.width,int(np.ceil(x1))+pad),min(image.height,int(np.ceil(y1))+pad)]
+        if x0>x1:x0,x1=x1,x0
+        if y0>y1:y0,y1=y1,y0
+        # Clamp raw intersection first so boxes completely outside the image don't borrow unrelated pixels via pad
+        ix0,iy0=max(0,min(image.width,int(x0))),max(0,min(image.height,int(y0)))
+        ix1,iy1=max(0,min(image.width,int(np.ceil(x1)))),max(0,min(image.height,int(np.ceil(y1))))
+        if ix1<=ix0 or iy1<=iy0:
+            return Image.new('RGB',(0,0)),translation(ix0,iy0)
+        box=[max(0,ix0-pad),max(0,iy0-pad),min(image.width,ix1+pad),min(image.height,iy1+pad)]
+        if box[2]<=box[0] or box[3]<=box[1]:
+            return Image.new('RGB',(0,0)),translation(box[0],box[1])
         return image.crop(box),translation(box[0],box[1])
     if not valid_quad(bubble.quad):raise ValueError('Invalid tilted frame')
     q=np.asarray(bubble.quad,np.float32)
