@@ -32,11 +32,11 @@ function info(txt,revealPath=''){
   box.append(openBtn,xBtn)
  }
 }
-async function run(fn){try{await fn()}catch(e){info(e.message)}}
+async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){openMissingGeminiKeyModal(e.message);return}info(e.message)}}
 async function api(path,data){
  let opts=data===undefined?{}:{method:'POST',headers:{'x-studio':'editor'},body:data};
  if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
- let r=await fetch('/api/'+path,opts);if(!r.ok){let t=await r.text();try{let j=JSON.parse(t);t=j.line?`บรรทัด ${j.line}: ${j.detail}`:j.detail}catch{}throw Error(t)}return r.json()
+ let r=await fetch('/api/'+path,opts);if(!r.ok){let t=await r.text(),code='';try{let j=JSON.parse(t);code=j.code||'';t=j.line?`บรรทัด ${j.line}: ${j.detail}`:(j.detail||t)}catch{}let err=new Error(t);if(code)err.code=code;throw err}return r.json()
 }
 function modal(title,wide=false){$('dialog').classList.toggle('wide-dialog',!!wide);$('modal').replaceChildren(el('h2',title));if(!$('dialog').open)$('dialog').showModal();return $('modal')}
 $('close').onclick=()=>$('dialog').close();
@@ -2758,7 +2758,146 @@ $('viewport').addEventListener('wheel',e=>{
   updateCursor(e);
  }
 },{passive:false});
-function side(which){let node=$(which);node.hidden=!node.hidden;document.querySelector('main').style.setProperty('--'+which,node.hidden?'0px':which==='left'?'268px':'320px')}
+const PANEL_STORAGE_PREFIX='studio-panel-collapsed-';
+const UI_SCALE_KEY='studio-ui-scale';
+const VALID_UI_SCALES=['85','90','100'];
+function setPanelCollapsed(which,collapsed,persist=true){
+ let node=$(which);if(!node)return;
+ const isHidden=!!collapsed;
+ node.hidden=isHidden;
+ const mainEl=document.querySelector('main');
+ if(mainEl){
+  if(isHidden)mainEl.style.setProperty('--'+which,'0px');
+  else mainEl.style.removeProperty('--'+which);
+ }
+ const hdrBtn=$(which==='left'?'toggleLeftBtn':'toggleRightBtn');
+ if(hdrBtn){
+  hdrBtn.setAttribute('aria-expanded',String(!isHidden));
+  hdrBtn.classList.toggle('active',isHidden);
+ }
+ const railBtn=$(which==='left'?'railToggleLeft':'railToggleRight');
+ if(railBtn){
+  railBtn.setAttribute('aria-expanded',String(!isHidden));
+  railBtn.textContent=which==='left'?(isHidden?'›':'‹'):(isHidden?'‹':'›');
+  railBtn.title=(isHidden?'กาง':'พับ')+(which==='left'?' แผงซ้าย [':' แผงขวา ]');
+ }
+ if(persist){
+  try{localStorage.setItem(PANEL_STORAGE_PREFIX+which,isHidden?'1':'0')}catch{}
+ }
+}
+function side(which){
+ let node=$(which);if(!node)return;
+ setPanelCollapsed(which,!node.hidden,true);
+}
+function restorePanels(){
+ ['left','right'].forEach(which=>{
+  let saved='0';
+  try{saved=localStorage.getItem(PANEL_STORAGE_PREFIX+which)||'0'}catch{}
+  setPanelCollapsed(which,saved==='1',false);
+ });
+}
+function applyUiScale(scaleVal,persist=true){
+ const s=VALID_UI_SCALES.includes(String(scaleVal))?String(scaleVal):'100';
+ document.documentElement.dataset.uiScale=s;
+ if(persist){
+  try{localStorage.setItem(UI_SCALE_KEY,s)}catch{}
+ }
+ document.querySelectorAll('[data-ui-scale-btn]').forEach(b=>{
+  const on=b.dataset.uiScaleBtn===s;
+  b.classList.toggle('active',on);
+  b.setAttribute('aria-pressed',String(on));
+ });
+ return s;
+}
+function openMissingGeminiKeyModal(message){
+ info('');
+ const m=modal('ยังไม่ได้ตั้งค่า Gemini API Key');
+ const warn=el('div',message||'ยังไม่ได้ตั้งค่า Gemini API Key — สามารถใช้งาน OCR, คลีน, จัดฟอนต์ และ Export PSD ได้ครบทุกอย่าง ยกเว้นปุ่ม Gemini แปลอัตโนมัติ');
+ warn.className='warn-note';
+ const actions=el('div');actions.className='modal-actions';
+ const openBtn=btn('⚙ เปิดหน้าตั้งค่า',()=>openSettingsModal(true));
+ openBtn.id='openSettingsFromGeminiWarn';
+ openBtn.className='primary';
+ const closeBtn=btn('ปิด',()=>$('dialog').close());
+ actions.append(closeBtn,openBtn);
+ m.append(warn,actions);
+}
+async function openSettingsModal(focusKey=false){
+ let status={configured:false,file_configured:false,source:'none',masked:'',key_path:''};
+ try{status=await api('settings/gemini')}catch{}
+ const m=modal('⚙ ตั้งค่า (Settings)');
+ // Section 1: Gemini API Key (Optional)
+ const gSec=el('section');gSec.className='settings-sec';
+ const gTitle=el('h3','1. Gemini API Key (ไม่บังคับ)');
+ const stRow=el('div');stRow.className='settings-status-row';
+ const stLbl=el('span','สถานะปัจจุบัน');
+ const stBadge=el('span');stBadge.id='settingsGeminiStatus';
+ function renderStatus(st){
+  const ok=!!(st&&st.configured);
+  stBadge.className='settings-badge '+(ok?'ok':'off');
+  const srcNote=st&&st.source==='env'?' (จาก Environment)':st&&st.source==='dotenv'?' (จาก .env)':'';
+  stBadge.textContent=ok?('ตั้งค่าแล้ว · '+(st.masked||'••••')+srcNote):'ยังไม่ได้ตั้งค่า';
+  if($('deleteGeminiKeyBtn'))$('deleteGeminiKeyBtn').disabled=!(st&&st.file_configured);
+ }
+ stRow.append(stLbl,stBadge);
+ const keyRow=el('div');keyRow.className='settings-key-row';
+ const keyInput=el('input');
+ keyInput.id='settingsGeminiKey';
+ keyInput.type='password';
+ keyInput.autocomplete='off';
+ keyInput.spellcheck=false;
+ keyInput.placeholder='วาง Gemini API Key ที่นี่ (เช่น AIzaSy...)';
+ const saveBtn=btn('บันทึก Key',async()=>{
+  const val=keyInput.value.trim();
+  if(!val){info('กรุณากรอก Gemini API Key ก่อนกดบันทึก');keyInput.focus();return}
+  const res=await api('settings/gemini',{api_key:val,save:true});
+  keyInput.value='';
+  renderStatus(res);
+  info(res.note||'บันทึก Gemini API Key เรียบร้อยแล้ว');
+ });
+ saveBtn.id='saveGeminiKeyBtn';
+ saveBtn.className='primary';
+ const delBtn=btn('ลบ Key',async()=>{
+  const res=await api('settings/gemini',{delete:true});
+  keyInput.value='';
+  renderStatus(res);
+  info(res.note||'ลบ Gemini API Key ที่บันทึกไว้แล้ว');
+ });
+ delBtn.id='deleteGeminiKeyBtn';
+ delBtn.className='btn-danger-soft';
+ keyRow.append(keyInput,saveBtn,delBtn);
+ const gNote=el('p','ไม่ใส่ก็ใช้ OCR, คลีน, จัดฟอนต์ และ Export PSD ได้ครบทุกอย่าง ยกเว้นปุ่ม Gemini แปลอัตโนมัติ');
+ gNote.className='settings-note';
+ gSec.append(gTitle,stRow,keyRow,gNote);
+ if(status.key_path){
+  const pTag=el('small','บันทึกที่: '+status.key_path);
+  pTag.className='settings-path';
+  gSec.append(pTag);
+ }
+ // Section 2: UI Scale
+ const sSec=el('section');sSec.className='settings-sec';
+ const sTitle=el('h3','2. ขนาด UI (UI Scale)');
+ const sGroup=el('div');sGroup.className='scale-group';
+ const curScale=document.documentElement.dataset.uiScale||'100';
+ VALID_UI_SCALES.forEach(val=>{
+  const sb=btn(val+'%',()=>{
+   const applied=applyUiScale(val,true);
+   info('ปรับขนาด UI เป็น '+applied+'% แล้ว');
+  });
+  sb.className='scale-btn'+(curScale===val?' active':'');
+  sb.dataset.uiScaleBtn=val;
+  sb.setAttribute('aria-pressed',String(curScale===val));
+  sGroup.append(sb);
+ });
+ const sNote=el('p','เหมาะสำหรับจอโน้ตบุ๊ก (1280×720 / 1366×768 / 150% DPI) ปรับขนาดแถบเครื่องมือและแผงข้างทันทีโดยไม่กระทบสเกลภาพในแคนวาส');
+ sNote.className='settings-note';
+ sSec.append(sTitle,sGroup,sNote);
+ const actions=el('div');actions.className='modal-actions';
+ actions.append(btn('ปิด',()=>$('dialog').close()));
+ m.append(gSec,sSec,actions);
+ renderStatus(status);
+ if(focusKey)setTimeout(()=>keyInput.focus(),30);
+}
 async function applyFontPreset(){
  if(!key||!pages.length){info('เปิดโปรเจกต์ก่อนจัดฟอนต์ตามโปรไฟล์');return}
  const preset=$('presetSelect')?.value||selectedPreset;
@@ -3056,8 +3195,9 @@ const commands={
  eyedropStroke:['ดูดสี Stroke จากภาพ (หรือ Alt+Click ในหน้าต่างสี)',()=>toggleButtonEyedropper('stroke'),'Alt+Click'],
  fit:['ซูมพอดีหน้า (Fit)',()=>{fit();draw()},'0'],
  compareOriginal:['เทียบภาพต้นฉบับ + Text (เปิด/ปิดตา)',toggleCompareOriginal,'Tab'],
- left:['ซ่อน/แสดงแถบซ้าย',()=>side('left'),'['],
- right:['ซ่อน/แสดง Inspector',()=>side('right'),']'],
+ left:['พับ/กาง แผงซ้าย',()=>side('left'),'['],
+ right:['พับ/กาง แผงขวา (Inspector)',()=>side('right'),']'],
+ settings:['ตั้งค่า (Gemini API Key / ขนาด UI)',()=>openSettingsModal(false),''],
  export:['ส่งออก PSD / MTP',exportModal,''],
  open:['เปิดโปรเจกต์',projectList,''],
  create:['สร้างโปรเจกต์',()=>$('files').click(),'']
@@ -3354,6 +3494,8 @@ document.onkeydown=e=>{
   draw()
  }
 };
+applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
+restorePanels();
 refresh();
 run(async()=>{await loadPresets();let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
 

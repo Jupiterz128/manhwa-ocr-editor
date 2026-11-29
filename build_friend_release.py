@@ -1,0 +1,521 @@
+"""Build a lightweight, self-installing Desktop ZIP package for friends.
+
+Output: dist/ManhwaOCREditor_Friend.zip
+Strictly whitelists only Desktop UI files and excludes secrets, runner caches,
+Git metadata, virtualenvs, and heavy AI weights.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import tempfile
+import zipfile
+
+
+REPO_ROOT = Path(__file__).resolve().parent
+DEFAULT_OUTPUT = REPO_ROOT / 'dist' / 'ManhwaOCREditor_Friend.zip'
+
+# Strict whitelist of top-level files required for the Desktop Studio app.
+DESKTOP_FILES = (
+    'app_ui.py',
+    'app_ui_legacy.py',
+    'bubble_cleaner.py',
+    'check_installation.py',
+    'clean_diagnostics.py',
+    'clean_editor.py',
+    'clean_quality.py',
+    'diffusion_cleaner.py',
+    'dismiss_photoshop_payment.ps1',
+    'frame_geometry.py',
+    'gemini_translator.py',
+    'lama_large.LICENSE',
+    'lama_large.py',
+    'manhwa_ocr.py',
+    'photopea_export.py',
+    'photoshop_export.jsx',
+    'photoshop_export.py',
+    'prepare_lama.py',
+    'prepare_manga109.py',
+    'prepare_rapid_models.py',
+    'requirements.txt',
+    'requirements_rapid.txt',
+    'requirements_text_psd.txt',
+    'sound_effects.py',
+    'text_editor.py',
+    'text_layer_fx.jsx',
+    'text_layout.py',
+    'text_style_sampler.py',
+    'web_api.py',
+    'windows_text.py',
+)
+
+# Strict whitelist of asset/UI directories.
+DESKTOP_DIRS = (
+    'web',
+    'assets',
+    'third_party',
+)
+
+SKIP_DIR_NAMES = frozenset({
+    '__pycache__',
+    '.git',
+    '.github',
+    '.venv',
+    'venv_pull',
+    'tests',
+    'runner_cache',
+    'runner_jobs',
+    'dist',
+    'diagnostics',
+    'examples',
+})
+
+FORBIDDEN_EXTENSIONS = frozenset({
+    '.pyc',
+    '.pyo',
+    '.db',
+    '.sqlite3',
+    '.ckpt',
+    '.onnx',
+    '.pt',
+    '.pth',
+    '.safetensors',
+    '.ts',
+    '.tmp',
+    '.log',
+    '.zip',
+    '.psd',
+    '.mtp',
+})
+
+FORBIDDEN_TOP_LEVEL_OR_PATTERNS = (
+    '.git/',
+    '.venv/',
+    '.github/',
+    'tests/',
+    'runner_cache/',
+    'runner_jobs/',
+    'dist/',
+    'cli_pipeline.py',
+    'gdrive_sync.py',
+    'gemini_api_key.txt',
+    '.env',
+    'client_secret',
+    'gdrive_token',
+    'credentials.json',
+    'token.json',
+)
+
+REQUIREMENTS_FRIEND_TXT = """# Manhwa OCR Editor 4.0 — Desktop Friend Edition
+# PyTorch (CUDA or CPU) is installed separately by ติดตั้งครั้งแรก.bat.
+Pillow>=10.4,<13
+numpy>=1.26,<3
+opencv-python-headless==4.11.0.86
+requests>=2.32,<3
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+python-multipart>=0.0.18
+pywebview>=5,<7
+rapidocr==3.9.2
+onnxruntime==1.24.4
+easyocr==1.7.2
+fonttools==4.60.1
+pythainlp==5.1.2
+transformers==4.57.6
+safetensors>=0.5,<1
+ultralytics==8.3.227
+playwright>=1.48,<2
+google-genai>=1.0,<2
+"""
+
+PREPARE_FRIEND_MODELS_PY = '''"""Download and verify base AI models for the Desktop Friend Edition."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+
+def _step(idx: int, total: int, title: str) -> None:
+    print(f'\\n[{idx}/{total}] {title}', flush=True)
+
+
+def main() -> int:
+    total = 4
+    warnings: list[str] = []
+
+    _step(1, total, 'เตรียมโมเดล RapidOCR (ONNX: EN / KO / ZH)...')
+    try:
+        import prepare_rapid_models
+        prepare_rapid_models.main()
+    except Exception as exc:
+        warnings.append(f'RapidOCR: {exc}')
+        print(f'[เตือน] เตรียม RapidOCR ไม่สมบูรณ์ ({exc}) — จะโหลดอัตโนมัติเมื่อกดใช้งานจริง', flush=True)
+
+    _step(2, total, 'เตรียมโมเดลคลีนภาพ LaMa Large (lama_large_512px.ckpt)...')
+    try:
+        import prepare_lama
+        rc = prepare_lama.main()
+        if rc not in (0, None):
+            warnings.append('LaMa Large check returned non-zero')
+    except Exception as exc:
+        warnings.append(f'LaMa Large: {exc}')
+        print(f'[เตือน] เตรียม LaMa Large ไม่สมบูรณ์ ({exc})', flush=True)
+
+    _step(3, total, 'เตรียมโมเดลจับทรงบอลลูน Manga109 (manga109-640.ts)...')
+    try:
+        import prepare_manga109
+        prepare_manga109.main()
+    except Exception as exc:
+        warnings.append(f'Manga109: {exc}')
+        print(f'[เตือน] เตรียม Manga109 ไม่สมบูรณ์ ({exc}) — โปรแกรมจะใช้โหมดจับกรอบสำรองอัตโนมัติ', flush=True)
+
+    _step(4, total, 'เตรียมโมเดลตรวจจับกรอบคำพูด RT-DETR (ogkalu/comic-text-and-bubble-detector)...')
+    try:
+        from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
+        from manhwa_ocr import DETECTOR_ID
+        RTDetrImageProcessor.from_pretrained(DETECTOR_ID)
+        RTDetrV2ForObjectDetection.from_pretrained(
+            DETECTOR_ID,
+            use_safetensors=True,
+            trust_remote_code=False,
+        )
+        print('โมเดลตรวจจับกรอบคำพูด RT-DETR พร้อมใช้งานแล้ว', flush=True)
+    except Exception as exc:
+        warnings.append(f'RT-DETR Detector: {exc}')
+        print(f'[เตือน] โหลด RT-DETR ล่วงหน้าไม่สำเร็จ ({exc}) — จะโหลดเมื่อกด 1 OCR ครั้งแรก', flush=True)
+
+    rf_dir = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ManhwaOCREditor' / 'seg_models' / 'bubble_type_v11'
+    if (rf_dir / 'weights.onnx').is_file():
+        print('[ข้อมูล] พบโมเดลแยกประเภทบอลลูน RF-DETR (bubble_type_v11) พร้อมใช้งานแล้ว', flush=True)
+    else:
+        print('[ข้อมูล] ใช้ตัวแยกประเภทบอลลูนอัตโนมัติในตัว (ไม่ต้องตั้งค่าเพิ่ม)', flush=True)
+
+    if warnings:
+        print('\\nเตรียมโมเดลเสร็จสิ้น (มีคำเตือนบางรายการ):', flush=True)
+        for item in warnings:
+            print('  -', item, flush=True)
+    else:
+        print('\\nเตรียมโมเดล AI พื้นฐานครบทุกรายการเรียบร้อยแล้ว!', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+'''
+
+INSTALL_FIRST_TIME_BAT = """@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+chcp 65001 >nul
+cd /d "%~dp0"
+
+echo ========================================================================
+echo   Manhwa OCR Editor 4.0 — ติดตั้งครั้งแรกอัตโนมัติ (Auto GPU / CPU)
+echo ========================================================================
+echo.
+
+set "VENV_PY=%~dp0.venv\\Scripts\\python.exe"
+set "UV_EXE=%~dp0.tools\\uv\\uv.exe"
+set "USE_UV=0"
+
+if exist "%VENV_PY%" (
+  echo [1/6] พบ .venv เดิมในโฟลเดอร์นี้แล้ว — ใช้สภาพแวดล้อมเดิมต่อ
+  goto :venv_ready
+)
+
+echo [1/6] กำลังค้นหา Python 3.10 - 3.12 (64-bit) ในเครื่อง...
+set "SYS_PY="
+for %%V in (3.11 3.12 3.10) do (
+  if not defined SYS_PY (
+    py -%%V -c "import sys, struct; assert sys.version_info[:2] in ((3,10),(3,11),(3,12)) and struct.calcsize('P')==8" >nul 2>&1
+    if not errorlevel 1 set "SYS_PY=py -%%V"
+  )
+)
+if not defined SYS_PY (
+  python -c "import sys, struct; assert sys.version_info[:2] in ((3,10),(3,11),(3,12)) and struct.calcsize('P')==8" >nul 2>&1
+  if not errorlevel 1 set "SYS_PY=python"
+)
+
+if defined SYS_PY (
+  echo พบ Python ที่รองรับ: !SYS_PY!
+  echo กำลังสร้าง Virtual Environment ^(.venv^) แยกเฉพาะในโฟลเดอร์โปรแกรม...
+  !SYS_PY! -m venv ".venv"
+  if errorlevel 1 goto :try_uv
+  goto :venv_ready
+)
+
+:try_uv
+echo ไม่พบ Python 3.10 - 3.12 ในเครื่อง — กำลังดาวน์โหลด uv แบบพกพาอัตโนมัติ ^(ไม่ต้องลง Python เอง^)...
+if not exist "%UV_EXE%" (
+  powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference='Stop'; $dir=Join-Path $PWD '.tools\\uv'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip=Join-Path $dir 'uv.zip'; Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $dir -Force; Remove-Item $zip -Force"
+  if errorlevel 1 (
+    echo [ผิดพลาด] ดาวน์โหลด uv ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่อีกครั้ง
+    pause
+    exit /b 1
+  )
+)
+echo กำลังสร้าง .venv ด้วย Python 3.11 แบบพกพา...
+"%UV_EXE%" venv --python 3.11 --seed ".venv"
+if errorlevel 1 (
+  echo [ผิดพลาด] สร้าง .venv ด้วย uv ไม่สำเร็จ
+  pause
+  exit /b 1
+)
+set "USE_UV=1"
+
+:venv_ready
+if not exist "%VENV_PY%" (
+  echo [ผิดพลาด] ไม่พบ .venv\\Scripts\\python.exe หลังสร้างสภาพแวดล้อม
+  pause
+  exit /b 1
+)
+
+echo.
+echo [2/6] กำลังตรวจจับการ์ดจอ NVIDIA อัตโนมัติ...
+set "HAS_NVIDIA=0"
+nvidia-smi >nul 2>&1
+if not errorlevel 1 (
+  set "HAS_NVIDIA=1"
+  echo พบการ์ดจอ NVIDIA — จะติดตั้ง PyTorch รุ่น CUDA 12.4 ^(เร่งความเร็วด้วย GPU^)
+) else (
+  echo ไม่พบการ์ดจอ NVIDIA — จะติดตั้ง PyTorch รุ่น CPU อัตโนมัติ
+)
+
+echo.
+echo [3/6] กำลังอัปเดต pip และติดตั้ง PyTorch...
+"%VENV_PY%" -m pip install --upgrade pip
+if "!HAS_NVIDIA!"=="1" (
+  "%VENV_PY%" -m pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+) else (
+  "%VENV_PY%" -m pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+)
+if errorlevel 1 (
+  echo [ผิดพลาด] ติดตั้ง PyTorch ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตและพื้นที่ว่างในดิสก์
+  pause
+  exit /b 1
+)
+
+echo.
+echo [4/6] กำลังติดตั้งไลบรารีพื้นฐานสำหรับ Desktop App ^(OCR / Clean / ฟอนต์ / Export PSD^)...
+"%VENV_PY%" -m pip install --no-cache-dir -r requirements_friend.txt
+if errorlevel 1 (
+  echo [ผิดพลาด] ติดตั้งไลบรารีใน requirements_friend.txt ไม่สำเร็จ
+  pause
+  exit /b 1
+)
+
+if "!HAS_NVIDIA!"=="1" (
+  "%VENV_PY%" -c "import torch; assert torch.cuda.is_available()" >nul 2>&1
+  if errorlevel 1 (
+    echo กำลังกู้คืน PyTorch รุ่น CUDA 12.4 เพื่อให้ใช้งานการ์ดจอได้เต็มประสิทธิภาพ...
+    "%VENV_PY%" -m pip install --no-cache-dir --no-deps --force-reinstall torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+  )
+)
+
+echo.
+echo [5/6] กำลังตรวจสอบ Microsoft Edge สำหรับ Export PSD ^(Photopea^)...
+set "EDGE_FOUND=0"
+if exist "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" set "EDGE_FOUND=1"
+if exist "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" set "EDGE_FOUND=1"
+if exist "%LocalAppData%\\Microsoft\\Edge\\Application\\msedge.exe" set "EDGE_FOUND=1"
+if "!EDGE_FOUND!"=="1" (
+  echo พบ Microsoft Edge ในเครื่องแล้ว — ข้ามการดาวน์โหลด Chromium ^(~300 MB^)
+) else (
+  echo ไม่พบ Microsoft Edge — กำลังดาวน์โหลด Playwright Chromium สำหรับ Export PSD...
+  "%VENV_PY%" -m playwright install chromium
+  if errorlevel 1 (
+    echo [เตือน] ดาวน์โหลด Playwright Chromium ไม่สำเร็จ สามารถติดตั้ง Microsoft Edge ภายหลังได้
+  )
+)
+
+echo.
+echo [6/6] กำลังตรวจสอบความสมบูรณ์และดาวน์โหลดโมเดล AI พื้นฐาน...
+"%VENV_PY%" check_installation.py
+if errorlevel 1 (
+  echo [ผิดพลาด] ไฟล์โปรแกรมไม่ครบ กรุณาแตกไฟล์ ZIP ใหม่ทั้งหมด
+  pause
+  exit /b 1
+)
+"%VENV_PY%" prepare_friend_models.py
+
+echo.
+echo ========================================================================
+echo   ติดตั้งเสร็จเรียบร้อยแล้ว!
+echo   ดับเบิลคลิกไฟล์ "เปิดโปรแกรม.bat" เพื่อเริ่มใช้งานได้เลย
+echo ========================================================================
+pause
+exit /b 0
+"""
+
+OPEN_APP_BAT = """@echo off
+setlocal EnableExtensions
+chcp 65001 >nul
+cd /d "%~dp0"
+
+if not exist ".venv\\Scripts\\python.exe" (
+  echo ยังไม่ได้ติดตั้งสภาพแวดล้อมของโปรแกรม
+  echo กรุณาดับเบิลคลิกไฟล์ "ติดตั้งครั้งแรก.bat" ก่อนใช้งานครั้งแรกครับ
+  pause
+  exit /b 1
+)
+
+.venv\\Scripts\\python.exe check_installation.py
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+
+.venv\\Scripts\\python.exe web_api.py
+if errorlevel 1 pause
+exit /b %ERRORLEVEL%
+"""
+
+QUICKSTART_TXT = """1. แตกไฟล์ ZIP ทั้งหมดลงโฟลเดอร์ใหม่ แล้วดับเบิลคลิก "ติดตั้งครั้งแรก.bat" (โปรแกรมจะสร้าง .venv และเลือกติดตั้งรุ่น GPU หรือ CPU ให้อัตโนมัติ ไม่ต้องลง Python เอง)
+2. เมื่อติดตั้งเสร็จ ให้ดับเบิลคลิก "เปิดโปรแกรม.bat" เพื่อเปิดหน้าต่าง Manhwa OCR Editor 4.0 แบบเต็มจอ
+3. ลากภาพการ์ตูนหรือไฟล์ .mtp/.json เข้าหน้าต่าง แล้วใช้ 1 OCR -> 2 Mask -> 3 Clean -> จัดฟอนต์ -> Export PSD ได้ครบทุกอย่างโดยไม่ต้องใส่ API Key
+4. สำหรับจอโน้ตบุ๊กขนาดเล็ก กดปุ่ม ◧ / ◨ หรือแถบ ‹ / › เพื่อพับแผงซ้าย-ขวา และกดปุ่ม ⚙ มุมบนขวาเพื่อปรับขนาด UI (85% / 90% / 100%) ได้ทันที
+5. หากต้องการใช้ปุ่ม "✧ Gemini แปลทั้งหน้า" ให้กดปุ่ม ⚙ ตั้งค่า มุมบนขวา แล้วกรอก Gemini API Key ของตัวเองและกดบันทึก
+"""
+
+
+def _write_text(path: Path, text: str, *, crlf: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = text.replace('\r\n', '\n')
+    if crlf:
+        normalized = normalized.replace('\n', '\r\n')
+    path.write_bytes(normalized.encode('utf-8'))
+
+
+def _copy_whitelisted_dir(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.is_dir():
+        return
+    for item in sorted(src_dir.rglob('*')):
+        rel = item.relative_to(src_dir)
+        if any(part in SKIP_DIR_NAMES for part in rel.parts):
+            continue
+        if item.is_dir():
+            continue
+        if item.suffix.lower() in FORBIDDEN_EXTENSIONS:
+            continue
+        target = dst_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
+
+
+def verify_release_zip(zip_path: Path) -> dict:
+    """Verify the produced ZIP contains required Desktop files and zero forbidden/secret entries."""
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        names = sorted(zf.namelist())
+
+    violations = []
+    for name in names:
+        norm = name.replace('\\', '/')
+        low = norm.lower()
+        for pat in FORBIDDEN_TOP_LEVEL_OR_PATTERNS:
+            if low == pat or low.startswith(pat) or f'/{pat}' in low:
+                violations.append(f'Forbidden entry matched "{pat}": {norm}')
+        suffix = Path(norm).suffix.lower()
+        if suffix in FORBIDDEN_EXTENSIONS:
+            violations.append(f'Forbidden file extension "{suffix}": {norm}')
+
+    required = (
+        'ติดตั้งครั้งแรก.bat',
+        'เปิดโปรแกรม.bat',
+        'วิธีใช้งานเบื้องต้น.txt',
+        'requirements_friend.txt',
+        'prepare_friend_models.py',
+        'web_api.py',
+        'manhwa_ocr.py',
+        'photopea_export.py',
+        'web/index.html',
+        'web/studio.css',
+        'web/studio.js',
+    )
+    name_set = set(names)
+    missing = [req for req in required if req not in name_set]
+
+    if violations:
+        raise RuntimeError('Release ZIP failed security verification:\n' + '\n'.join(violations))
+    if missing:
+        raise RuntimeError('Release ZIP is missing required files:\n' + '\n'.join(missing))
+
+    size_bytes = zip_path.stat().st_size
+    return {
+        'zip_path': str(zip_path),
+        'file_count': len(names),
+        'size_bytes': size_bytes,
+        'size_mb': round(size_bytes / (1024 * 1024), 3),
+        'names': names,
+    }
+
+
+def build_friend_release(
+    *,
+    source_root: Path = REPO_ROOT,
+    output_zip: Path = DEFAULT_OUTPUT,
+) -> dict:
+    """Stage Desktop-only files into a temporary folder and compress to `output_zip`."""
+    source_root = Path(source_root).resolve()
+    output_zip = Path(output_zip).resolve()
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix='manhwa-friend-stage-') as tmp:
+        stage = Path(tmp) / 'stage'
+        stage.mkdir(parents=True, exist_ok=True)
+
+        missing_sources = []
+        for rel_name in DESKTOP_FILES:
+            src = source_root / rel_name
+            if not src.is_file():
+                missing_sources.append(rel_name)
+                continue
+            shutil.copy2(src, stage / rel_name)
+        if missing_sources:
+            raise FileNotFoundError(f'Missing required desktop source files: {", ".join(missing_sources)}')
+
+        for dir_name in DESKTOP_DIRS:
+            _copy_whitelisted_dir(source_root / dir_name, stage / dir_name)
+
+        _write_text(stage / 'requirements_friend.txt', REQUIREMENTS_FRIEND_TXT, crlf=True)
+        _write_text(stage / 'prepare_friend_models.py', PREPARE_FRIEND_MODELS_PY, crlf=False)
+        _write_text(stage / 'ติดตั้งครั้งแรก.bat', INSTALL_FIRST_TIME_BAT, crlf=True)
+        _write_text(stage / 'เปิดโปรแกรม.bat', OPEN_APP_BAT, crlf=True)
+        _write_text(stage / 'วิธีใช้งานเบื้องต้น.txt', QUICKSTART_TXT, crlf=True)
+
+        tmp_zip = output_zip.with_suffix('.zip.tmp')
+        try:
+            with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for file_path in sorted(stage.rglob('*')):
+                    if not file_path.is_file():
+                        continue
+                    arcname = file_path.relative_to(stage).as_posix()
+                    zf.write(file_path, arcname=arcname)
+            report = verify_release_zip(tmp_zip)
+            tmp_zip.replace(output_zip)
+            report['zip_path'] = str(output_zip)
+            return report
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Build Manhwa OCR Editor 4.0 Friend Edition ZIP.')
+    parser.add_argument(
+        '--output',
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help='Destination ZIP path (default: dist/ManhwaOCREditor_Friend.zip)',
+    )
+    args = parser.parse_args(argv)
+    report = build_friend_release(output_zip=args.output)
+    print(
+        f"Built {report['zip_path']} ({report['file_count']} files, {report['size_mb']:.2f} MB)",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

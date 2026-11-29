@@ -1,5 +1,6 @@
 """Reusable Chromium exporter for editable Photopea PSD documents."""
 import json
+import os
 import secrets
 import shutil
 import threading
@@ -319,6 +320,33 @@ class PhotopeaSession:
         self._custom_fonts = None
         self._font_alerts=0
         self._page_errors=[]
+        self.browser_channel=None
+
+    def _launch_browser(self):
+        env_channel=(os.environ.get('MANHWA_PHOTOPEA_CHANNEL') or '').strip()
+        if env_channel.lower()=='chromium':
+            self.browser_channel='chromium'
+            return self._playwright.chromium.launch(headless=self.headless)
+        channels=[env_channel] if env_channel else ['msedge']
+        last_exc=None
+        for ch in channels:
+            try:
+                browser=self._playwright.chromium.launch(channel=ch,headless=self.headless)
+                self.browser_channel=ch
+                return browser
+            except Exception as exc:
+                last_exc=exc
+        try:
+            browser=self._playwright.chromium.launch(headless=self.headless)
+            self.browser_channel='chromium'
+            return browser
+        except Exception as exc:
+            if last_exc is not None:
+                raise RuntimeError(
+                    'ไม่พบ Microsoft Edge หรือ Playwright Chromium สำหรับส่งออก PSD ผ่าน Photopea '
+                    '(กรุณาติดตั้ง Microsoft Edge หรือรัน: .venv\\Scripts\\python.exe -m playwright install chromium)'
+                ) from exc
+            raise
 
     def start(self):
         if self._page is not None:
@@ -333,7 +361,7 @@ class PhotopeaSession:
             ) from exc
         self._playwright=sync_playwright().start()
         try:
-            self._browser=self._playwright.chromium.launch(headless=self.headless)
+            self._browser=self._launch_browser()
             self._context=self._browser.new_context(viewport={'width':1280,'height':800})
             self._page=self._context.new_page()
             self._page.on('console',self._on_console)

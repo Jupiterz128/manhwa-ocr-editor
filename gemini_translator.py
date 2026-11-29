@@ -78,6 +78,11 @@ def _read_dotenv_key(dotenv_path):
     return ''
 
 
+def gemini_key_file_path():
+    local_app = os.environ.get('LOCALAPPDATA') or str(Path.home())
+    return Path(local_app) / 'ManhwaOCREditor' / 'gemini_api_key.txt'
+
+
 def resolve_api_key(api_key=None):
     """Resolve Gemini API key from argument, env vars, local .env, or app data."""
     if api_key and str(api_key).strip():
@@ -89,16 +94,14 @@ def resolve_api_key(api_key=None):
     dotenv_val = _read_dotenv_key(Path(__file__).resolve().parent / '.env')
     if dotenv_val:
         return dotenv_val
-    local_app = os.environ.get('LOCALAPPDATA')
-    if local_app:
-        key_file = Path(local_app) / 'ManhwaOCREditor' / 'gemini_api_key.txt'
-        try:
-            if key_file.is_file():
-                val = key_file.read_text(encoding='utf-8-sig').strip()
-                if val:
-                    return val
-        except OSError:
-            pass
+    key_file = gemini_key_file_path()
+    try:
+        if key_file.is_file():
+            val = key_file.read_text(encoding='utf-8-sig').strip()
+            if val:
+                return val
+    except OSError:
+        pass
     raise RuntimeError(
         'ไม่พบ GEMINI_API_KEY สำหรับแปลภาษาไทยอัตโนมัติ '
         '(กรุณาตั้งค่า environment variable GEMINI_API_KEY หรือใส่ไว้ในไฟล์ .env / '

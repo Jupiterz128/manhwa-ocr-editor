@@ -43,3 +43,7 @@ pull_onnx.py
 client_secret*.json
 gdrive_token*.json
 gdrive_token*.tmp
+dist/
+gemini_api_key.txt
+runner_cache/
+runner_jobs/

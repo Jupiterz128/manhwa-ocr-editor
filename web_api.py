@@ -509,6 +509,98 @@ def open_txt_file(d: dict | None = None):
     return dict(cancelled=False, path=str(chosen), filename=chosen.name, text=content)
 
 
+def gemini_key_file_path():
+    from gemini_translator import gemini_key_file_path as _gt_key_path
+    return _gt_key_path()
+
+
+def _mask_secret(value: str) -> str:
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    if len(text) <= 8:
+        return '•' * len(text)
+    return f'{text[:4]}••••••{text[-4:]}'
+
+
+def _read_saved_gemini_key() -> str:
+    path = gemini_key_file_path()
+    try:
+        if path.is_file():
+            return path.read_text(encoding='utf-8-sig').strip()
+    except OSError:
+        return ''
+    return ''
+
+
+def _gemini_settings_status():
+    from gemini_translator import _read_dotenv_key
+    path = gemini_key_file_path()
+    file_key = _read_saved_gemini_key()
+    env_key = ''
+    for env_name in ('GEMINI_API_KEY', 'GOOGLE_API_KEY'):
+        val = (os.environ.get(env_name) or '').strip()
+        if val:
+            env_key = val
+            break
+    dotenv_key = _read_dotenv_key(Path(__file__).resolve().parent / '.env')
+    if file_key:
+        active_key, source = file_key, 'file'
+    elif env_key:
+        active_key, source = env_key, 'env'
+    elif dotenv_key:
+        active_key, source = dotenv_key, 'dotenv'
+    else:
+        active_key, source = '', 'none'
+    return {
+        'configured': bool(active_key),
+        'file_configured': bool(file_key),
+        'source': source,
+        'masked': _mask_secret(file_key or active_key),
+        'key_path': str(path),
+    }
+
+
+@app.get('/api/settings/gemini')
+def get_gemini_settings():
+    with lock:
+        return _gemini_settings_status()
+
+
+@app.post('/api/settings/gemini')
+def update_gemini_settings(d: dict):
+    with lock:
+        path = gemini_key_file_path()
+        want_delete = bool(d.get('delete')) or str(d.get('action') or '').strip().lower() == 'delete'
+        raw_key = str(d.get('api_key') or '').strip()
+        if want_delete or ('api_key' in d and not raw_key and not d.get('save')):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise RuntimeError(f'ลบไฟล์ Gemini API Key ไม่สำเร็จ: {exc}') from exc
+            return {**_gemini_settings_status(), 'note': 'ลบ Gemini API Key ที่บันทึกไว้แล้ว'}
+        if not raw_key:
+            raise ValueError('กรุณากรอก Gemini API Key ก่อนกดบันทึก')
+        if any(ch in raw_key for ch in ('\r', '\n')):
+            raise ValueError('Gemini API Key ต้องเป็นข้อความบรรทัดเดียว')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f'{path.name}.{uuid.uuid4().hex[:10]}.tmp')
+        try:
+            with tmp.open('w', encoding='utf-8', newline='\n') as fh:
+                fh.write(raw_key)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {**_gemini_settings_status(), 'note': 'บันทึก Gemini API Key เรียบร้อยแล้ว'}
+
+
+@app.delete('/api/settings/gemini')
+def delete_gemini_settings():
+    return update_gemini_settings({'delete': True})
+
+
 @app.get('/api/font-presets')
 def get_font_presets():
     presets = load_font_presets()
@@ -1455,11 +1547,26 @@ def action(key: str, n: int, action: str, d: dict):
                 item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
             p.clean_patches = []
         elif action == 'translate':
-            from gemini_translator import translate_pages_with_gemini
+            from gemini_translator import resolve_api_key, translate_pages_with_gemini
 
+            file_key = _read_saved_gemini_key()
+            api_key = ''
+            try:
+                api_key = resolve_api_key(file_key or None)
+            except RuntimeError:
+                return JSONResponse(
+                    {
+                        'detail': (
+                            'ยังไม่ได้ตั้งค่า Gemini API Key — ไม่ใส่ก็ใช้ OCR, คลีน, จัดฟอนต์ และ Export PSD '
+                            'ได้ครบทุกอย่าง ยกเว้นปุ่ม Gemini แปลอัตโนมัติ (ใส่ Key ได้ที่หน้าตั้งค่า ⚙)'
+                        ),
+                        'code': 'MISSING_GEMINI_KEY',
+                    },
+                    status_code=400,
+                )
             temp = core.Page(p.path, targets)
             hint = ('เกลาสำนวนคำแปลเดิม: ' + b.translation) if b else ''
-            translate_pages_with_gemini([temp], overwrite=True, translation_note=hint)
+            translate_pages_with_gemini([temp], api_key=api_key, overwrite=True, translation_note=hint)
             for item in targets:
                 if not item.manual_font and not (item.text_layer or {}).get('manual_font'):
                     item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
@@ -1712,7 +1819,14 @@ def main():
             global main_window
             import webview
 
-            main_window = webview.create_window('Manhwa OCR Editor 4.0', url, width=1440, height=900, maximized=True)
+            main_window = webview.create_window(
+                'Manhwa OCR Editor 4.0',
+                url,
+                width=1280,
+                height=720,
+                min_size=(960, 600),
+                maximized=True,
+            )
             webview.start()
         except Exception:
             main_window = None
