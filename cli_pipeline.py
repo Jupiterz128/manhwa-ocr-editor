@@ -16,8 +16,9 @@ from bubble_cleaner import auto_region, Cleaner, compose_page, encode_patch, enc
 from clean_quality import clean_checked
 from gemini_translator import DEFAULT_GEMINI_MODEL, translate_pages_with_gemini
 from photoshop_export import DEFAULT_PSD_BACKEND, PhotopeaSession, export_psd as _real_export_psd
-from text_layout import (classify_bubble_type, composite_text_crop, detect_and_parse_translations,
-                         export_source_script, layout_text, load_font_presets, resolve_font)
+from text_layout import (FONT_CHOICES, FRAME_TYPES, classify_bubble_type, composite_text_crop,
+                         detect_and_parse_translations, export_source_script, layout_text,
+                         normalize_preset_font, resolve_font)
 
 export_psd = _real_export_psd
 POLL_INTERVAL_SECONDS = 15.0
@@ -25,6 +26,91 @@ DISCORD_COLOR_INFO = 0x5865F2
 DISCORD_COLOR_SUCCESS = 0x2ECC71
 DISCORD_COLOR_WARNING = 0xF39C12
 DISCORD_COLOR_ERROR = 0xE74C3C
+
+WORKFLOW_LOCKED_FONT_PRESETS = {
+    '1. มังฮวาเกาหลี': {
+        'normal': 'TH Sarabun New Bold',
+        'shout': 'Layiji TaMaiTine1',
+        'system': 'IrisUPC Bold',
+        'thought': 'TF PHETAI',
+        'floating': 'Itim',
+        'narration': 'TF PHETAI',
+        'terrible': 'FC Muffin',
+        'happy': 'FC Muffin',
+        'phone': 'TH Baijam Bold',
+    },
+    '2. การ์ตูนต่อสู้': {
+        'normal': 'TF LANNA',
+        'shout': 'TF Phethai Italic',
+        'system': 'IrisUPC Bold',
+        'thought': 'TF MANIWIKA',
+        'floating': 'Itim',
+        'narration': 'TF PHETAI',
+        'terrible': 'MN KRASIP',
+        'happy': 'JS Toomtam',
+        'phone': 'TH Baijam Bold',
+    },
+}
+
+_SYSTEM_FONT_CASEFOLD = {name.strip().casefold(): name for name in FONT_CHOICES}
+
+
+def normalize_workflow_font_name(font_name, default=None):
+    """Match a font name case-insensitively (e.g. 'itim' -> 'Itim') to the canonical system font name."""
+    fallback = default or app.DEFAULT_FONT_CHOICE
+    if font_name is None:
+        return fallback
+    text = str(font_name).strip()
+    if not text:
+        return fallback
+    matched = _SYSTEM_FONT_CASEFOLD.get(text.casefold())
+    if matched:
+        return matched
+    return normalize_preset_font(text, default=fallback)
+
+
+def get_workflow_locked_font_presets(presets=None):
+    """Return a fresh normalized copy of WORKFLOW_LOCKED_FONT_PRESETS (never reads Desktop UI config)."""
+    source = WORKFLOW_LOCKED_FONT_PRESETS if presets is None else presets
+    out = {}
+    for preset_name, raw_mapping in source.items():
+        mapping = raw_mapping if isinstance(raw_mapping, dict) else {}
+        out[preset_name] = {
+            frame_type: normalize_workflow_font_name(
+                mapping.get(frame_type),
+                default=app.DEFAULT_FONT_CHOICE,
+            )
+            for frame_type, _ in FRAME_TYPES
+        }
+    return out
+
+
+def resolve_workflow_font_preset(preset_name=None, *, input_mode=None, presets=None):
+    """Resolve (preset_name, font_mapping) strictly from WORKFLOW_LOCKED_FONT_PRESETS."""
+    locked = get_workflow_locked_font_presets(presets)
+    raw = str(preset_name or '').strip()
+    if not raw or raw.casefold() == 'auto':
+        raw = '2. การ์ตูนต่อสู้' if input_mode == 'mtp' else '1. มังฮวาเกาหลี'
+    if raw in locked:
+        return raw, dict(locked[raw])
+    raw_cf = raw.casefold()
+    for name, mapping in locked.items():
+        if name.strip().casefold() == raw_cf:
+            return name, dict(mapping)
+    raise ValueError(f'Unknown locked workflow font preset: {preset_name!r}')
+
+
+def _select_locked_font(fonts, frame_type):
+    chosen = normalize_workflow_font_name(
+        fonts.get(frame_type) or fonts.get('normal'),
+        default=app.DEFAULT_FONT_CHOICE,
+    )
+    try:
+        resolve_font(chosen)
+        return chosen
+    except RuntimeError:
+        print(f'Font unavailable: {chosen}; using {app.DEFAULT_FONT_CHOICE}', flush=True)
+        return app.DEFAULT_FONT_CHOICE
 
 
 def boolean(value):
@@ -113,7 +199,7 @@ def options():
     p.add_argument('--translation', type=Path)
     p.add_argument('--output-dir', type=Path)
     p.add_argument('--lang', choices=['ko+en','en','zh+en','zh_tw+en'], default='ko+en')
-    p.add_argument('--preset', choices=list(load_font_presets()), default=None)
+    p.add_argument('--preset', choices=['auto', *WORKFLOW_LOCKED_FONT_PRESETS], default=None)
     p.add_argument('--smart-stitch', type=boolean, default=False)
     p.add_argument('--stitch-height', type=int, default=15000)
     p.add_argument('--stitch-width', type=int, default=720)
@@ -142,8 +228,7 @@ def options():
         args.auto_translate_gemini = True
     elif args.auto_translate_gemini and not args.translation_mode:
         args.translation_mode = 'gemini_auto'
-    if not args.preset:
-        args.preset='2. การ์ตูนต่อสู้' if args.input_mode=='mtp' else '1. มังฮวาเกาหลี'
+    args.preset, _ = resolve_workflow_font_preset(args.preset, input_mode=args.input_mode)
     return args
 
 
@@ -181,31 +266,30 @@ def _apply_translations(translation_path, pages):
     return report
 
 
+def _apply_bubble_font_and_layout(raw, work, page, bubble, fonts, gpu, auto_stroke, auto_gradient):
+    bubble.frame_type = classify_bubble_type(raw, bubble, gpu=gpu)
+    bubble.font_choice = _select_locked_font(fonts, bubble.frame_type)
+    bubble.custom_size = bubble.custom_width = 0
+    bubble.custom_rotation = None
+    bubble.text_offset = []
+    bubble.text_layer = layout_text(
+        work,
+        bubble,
+        page_bubbles=page.bubbles,
+        original=raw,
+        cleaned=work if page.clean_patches else None,
+        auto_stroke=auto_stroke,
+        auto_gradient=auto_gradient,
+    )
+
+
 def _layout_translated_pages(pages, fonts, gpu, auto_stroke, auto_gradient):
     for i, page in enumerate(pages, 1):
         raw = app.load_image(page.path)
         work = compose_page(raw, page.clean_patches)
         for b in page.bubbles:
             if b.translation.strip():
-                b.frame_type = classify_bubble_type(raw, b, gpu=gpu)
-                b.font_choice = fonts[b.frame_type]
-                try:
-                    resolve_font(b.font_choice)
-                except RuntimeError:
-                    print(f'Font unavailable: {b.font_choice}; using {app.DEFAULT_FONT_CHOICE}', flush=True)
-                    b.font_choice = app.DEFAULT_FONT_CHOICE
-                b.custom_size = b.custom_width = 0
-                b.custom_rotation = None
-                b.text_offset = []
-                b.text_layer = layout_text(
-                    work,
-                    b,
-                    page_bubbles=page.bubbles,
-                    original=raw,
-                    cleaned=work if page.clean_patches else None,
-                    auto_stroke=auto_stroke,
-                    auto_gradient=auto_gradient,
-                )
+                _apply_bubble_font_and_layout(raw, work, page, b, fonts, gpu, auto_stroke, auto_gradient)
         print(f'Layout {100*i/len(pages):.0f}%', flush=True)
 
 
@@ -598,7 +682,11 @@ def run(args):
                     output / 'stitched_pages', cancel, emit, strict=True,
                 )
 
-            fonts = load_font_presets()[args.preset]
+            args.preset, fonts = resolve_workflow_font_preset(args.preset, input_mode=args.input_mode)
+            print(
+                f'Font preset (workflow-locked): {args.preset} -> {json.dumps(fonts, ensure_ascii=False)}',
+                flush=True,
+            )
             cleaner = Cleaner()
             for i, page in enumerate(pages, 1):
                 raw = app.load_image(page.path)
@@ -646,24 +734,8 @@ def run(args):
                             stats['failures'].append(dict(page=i, bubble=b.id, error=str(exc)))
                             print(f'CLEAN failed: {i}/{b.id}: {exc}', flush=True)
                     if b.translation.strip():
-                        b.frame_type = classify_bubble_type(raw, b, gpu=gpu)
-                        b.font_choice = fonts[b.frame_type]
-                        try:
-                            resolve_font(b.font_choice)
-                        except RuntimeError:
-                            print(f'Font unavailable: {b.font_choice}; using {app.DEFAULT_FONT_CHOICE}', flush=True)
-                            b.font_choice = app.DEFAULT_FONT_CHOICE
-                        b.custom_size = b.custom_width = 0
-                        b.custom_rotation = None
-                        b.text_offset = []
-                        b.text_layer = layout_text(
-                            work,
-                            b,
-                            page_bubbles=page.bubbles,
-                            original=raw,
-                            cleaned=work if page.clean_patches else None,
-                            auto_stroke=args.auto_stroke,
-                            auto_gradient=args.auto_gradient,
+                        _apply_bubble_font_and_layout(
+                            raw, work, page, b, fonts, gpu, args.auto_stroke, args.auto_gradient
                         )
                 print(f'CLEAN / layout {100*i/len(pages):.0f}%', flush=True)
 
