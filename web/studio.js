@@ -166,7 +166,7 @@ function fillGroupedFontSelect(node,fontList,savedValue,activeProfileId,presetsM
   }
   return out;
  };
- const usedAcrossProfiles=new Set();
+ const activeFontSet=new Set();
  const nodes=[];
  if(activeId){
   const activeFonts=collectProfileFonts(activeId);
@@ -175,39 +175,40 @@ function fillGroupedFontSelect(node,fontList,savedValue,activeProfileId,presetsM
    grp.label='★ '+activeId+' (ใช้อยู่)';
    grp.dataset.profileGroup=activeId;
    grp.dataset.activeProfile='1';
-   for(const f of activeFonts){grp.append(new Option(f,f));usedAcrossProfiles.add(f)}
+   for(const f of activeFonts){grp.append(new Option(f,f));activeFontSet.add(f)}
    nodes.push(grp);
   }
  }
- for(const pid of profileIds){
-  if(pid===activeId)continue;
-  const pFonts=collectProfileFonts(pid);
-  if(pFonts.length){
-   const grp=document.createElement('optgroup');
-   grp.label=pid;
-   grp.dataset.profileGroup=pid;
-   for(const f of pFonts){grp.append(new Option(f,f));usedAcrossProfiles.add(f)}
-   nodes.push(grp);
-  }
- }
- const otherFonts=list.filter(f=>!usedAcrossProfiles.has(f));
- if(otherFonts.length){
-  if(nodes.length){
-   const grp=document.createElement('optgroup');
-   grp.label='ฟอนต์อื่นๆ ทั้งหมด';
-   grp.dataset.otherGroup='1';
-   for(const f of otherFonts)grp.append(new Option(f,f));
-   nodes.push(grp);
-  }else{
-   for(const f of otherFonts)nodes.push(new Option(f,f));
+ const seenOther=new Set(), otherFonts=[];
+ for(const f of list){
+  if(!activeFontSet.has(f)&&!seenOther.has(f)){
+   seenOther.add(f);
+   otherFonts.push(f);
   }
  }
  let resolved=resolveFontOption(savedValue,list);
  if(!resolved.value&&list.length)resolved=resolveFontOption(list[0],list);
- if(resolved.value&&resolved.missing){
-  const tempOpt=new Option(resolved.value+' (ฟอนต์เดิมในโปรไฟล์)',resolved.value);
-  tempOpt.dataset.preservedFont='1';
-  nodes.push(tempOpt);
+ const hasMissing=Boolean(resolved.value&&resolved.missing);
+ if(otherFonts.length||hasMissing){
+  if(nodes.length){
+   const grp=document.createElement('optgroup');
+   grp.label='ฟอนต์อื่นๆ';
+   grp.dataset.otherGroup='1';
+   for(const f of otherFonts)grp.append(new Option(f,f));
+   if(hasMissing){
+    const tempOpt=new Option(resolved.value+' (ฟอนต์เดิมในโปรไฟล์)',resolved.value);
+    tempOpt.dataset.preservedFont='1';
+    grp.append(tempOpt);
+   }
+   nodes.push(grp);
+  }else{
+   for(const f of otherFonts)nodes.push(new Option(f,f));
+   if(hasMissing){
+    const tempOpt=new Option(resolved.value+' (ฟอนต์เดิมในโปรไฟล์)',resolved.value);
+    tempOpt.dataset.preservedFont='1';
+    nodes.push(tempOpt);
+   }
+  }
  }
  node.replaceChildren(...nodes);
  if(resolved.value)node.value=resolved.value;
@@ -220,12 +221,23 @@ function setFontSelectValue(node,savedValue){
  const resolved=resolveFontOption(savedValue,list);
  if(!resolved.value)return '';
  for(const o of Array.from(node.options)){
-  if(o.dataset.preservedFont&&o.value!==resolved.value)o.remove();
+  if(o.dataset.preservedFont&&o.value!==resolved.value){
+   const parent=o.parentElement;
+   o.remove();
+   if(parent&&parent.tagName==='OPTGROUP'&&parent.dataset.otherGroup&&!parent.children.length)parent.remove();
+  }
  }
  if(resolved.missing&&!Array.from(node.options).some(o=>o.value===resolved.value)){
   const tempOpt=new Option(resolved.value+' (ฟอนต์เดิมในโปรไฟล์)',resolved.value);
   tempOpt.dataset.preservedFont='1';
-  node.append(tempOpt);
+  let target=node.querySelector('optgroup[data-other-group="1"]');
+  if(!target&&node.querySelector('optgroup')){
+   target=document.createElement('optgroup');
+   target.label='ฟอนต์อื่นๆ';
+   target.dataset.otherGroup='1';
+   node.append(target);
+  }
+  (target||node).append(tempOpt);
  }
  if(node.value!==resolved.value)node.value=resolved.value;
  return resolved.value;

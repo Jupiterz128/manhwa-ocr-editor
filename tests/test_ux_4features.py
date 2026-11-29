@@ -273,7 +273,9 @@ class UX4FeaturesUnitTests(unittest.TestCase):
         # Feature 2
         self.assertIn('function fillGroupedFontSelect(', js)
         self.assertIn(' (ใช้อยู่)', js)
-        self.assertIn('ฟอนต์อื่นๆ ทั้งหมด', js)
+        self.assertIn("grp.label='ฟอนต์อื่นๆ'", js)
+        self.assertNotIn('ฟอนต์อื่นๆ ทั้งหมด', js)
+        self.assertNotIn('for(const pid of profileIds)', js)
         # Feature 3
         self.assertIn('const SOFT_KEEP_PX=16;', js)
         self.assertIn('function softClampTranslate(', js)
@@ -334,6 +336,10 @@ class UX4FeaturesBrowserTests(unittest.TestCase):
             b1.text_layer = tl.layout_text(im, b1)
             b2 = Bubble(box=[430, 260, 690, 400], text='RIGHT EDGE', translation='ข้อความฝั่งขวา', score=0.96)
             b2.text_layer = tl.layout_text(im, b2)
+            b3 = Bubble(box=[180, 460, 520, 600], text='LEGACY FONT', translation='ทดสอบฟอนต์ที่ไม่อยู่ในรายการ', score=0.95)
+            b3.text_layer = tl.layout_text(im, b3)
+            b3.font_choice = 'LegacyUninstalledFont'
+            b3.text_layer['font_choice'] = 'LegacyUninstalledFont'
             img_path = root / '01.png'
             im.save(img_path)
 
@@ -342,7 +348,7 @@ class UX4FeaturesBrowserTests(unittest.TestCase):
                  patch.object(tl, 'custom_fonts_config_path', return_value=cfg_fonts), \
                  patch.object(wt, 'extracted_fonts_cache_dir', return_value=cache_dir):
                 key = 'ux4job'
-                studio.save(key, '01.png', [Page(str(img_path), [b1, b2])], {})
+                studio.save(key, '01.png', [Page(str(img_path), [b1, b2, b3])], {})
                 sock, server, thread, url = self._launch_server()
                 try:
                     with sync_playwright() as pw:
@@ -354,9 +360,9 @@ class UX4FeaturesBrowserTests(unittest.TestCase):
                         tab.add_init_script(f"localStorage.setItem('studio-project','{key}')")
                         tab.goto(url)
                         tab.locator('#bid').wait_for()
-                        tab.wait_for_function("() => document.querySelectorAll('#font optgroup').length >= 2")
+                        tab.wait_for_function("() => document.querySelectorAll('#font optgroup').length === 2")
 
-                        # === FEATURE 2: Grouped <optgroup> Dropdowns in Inspector & Task Bar ===
+                        # === FEATURE 2: Strictly 2 <optgroup> Groups in Inspector & Task Bar ===
                         tab.keyboard.press('v')
                         tab.locator('#textBar').wait_for(state='visible')
 
@@ -372,21 +378,54 @@ class UX4FeaturesBrowserTests(unittest.TestCase):
                                 sel_id,
                             )
 
-                        for sid in ('tbFont', 'font'):
+                        def assert_two_groups(sid, expected_active_profile):
                             grps = read_groups(sid)
-                            self.assertGreaterEqual(len(grps), 3, f'Expected >=3 optgroups in #{sid}: {grps}')
-                            self.assertTrue(grps[0]['label'].startswith('★ 1. มังฮวาเกาหลี (ใช้อยู่)'), grps[0])
+                            self.assertEqual(len(grps), 2, f'Expected exactly 2 optgroups in #{sid}: {grps}')
+                            self.assertEqual(grps[0]['label'], f'★ {expected_active_profile} (ใช้อยู่)', grps[0])
+                            self.assertEqual(grps[1]['label'], 'ฟอนต์อื่นๆ', grps[1])
+                            self.assertGreater(len(grps[0]['values']), 0)
+                            self.assertGreater(len(grps[1]['values']), 0)
                             self.assertEqual(len(grps[0]['values']), len(set(grps[0]['values'])), 'Duplicate fonts in active group')
-                            self.assertEqual(grps[1]['label'], '2. การ์ตูนต่อสู้')
-                            self.assertEqual(grps[-1]['label'], 'ฟอนต์อื่นๆ ทั้งหมด')
+                            self.assertEqual(len(grps[1]['values']), len(set(grps[1]['values'])), 'Duplicate fonts in other group')
+                            self.assertEqual(
+                                set(grps[0]['values']) & set(grps[1]['values']),
+                                set(),
+                                f'Overlap between active and other groups in #{sid}',
+                            )
+                            return grps
 
-                        # Switching active profile immediately moves that profile to top ★ group
+                        b1_font_before = tab.locator('#tbFont').input_value()
+                        for sid in ('tbFont', 'font'):
+                            grps = assert_two_groups(sid, '1. มังฮวาเกาหลี')
+                            self.assertNotIn('2. การ์ตูนต่อสู้', [g['label'] for g in grps])
+
+                        # Switching active profile immediately updates Group 1 & Group 2 without jumping selected font
                         tab.locator('#presetSelect').select_option('2. การ์ตูนต่อสู้')
                         tab.wait_for_timeout(120)
-                        grps_after_switch = read_groups('tbFont')
-                        self.assertTrue(grps_after_switch[0]['label'].startswith('★ 2. การ์ตูนต่อสู้ (ใช้อยู่)'), grps_after_switch[0])
+                        for sid in ('tbFont', 'font'):
+                            grps_after = assert_two_groups(sid, '2. การ์ตูนต่อสู้')
+                            self.assertNotIn('1. มังฮวาเกาหลี', [g['label'] for g in grps_after])
+                            self.assertEqual(tab.locator(f'#{sid}').input_value(), b1_font_before)
+
+                        # Select bubble 3 with an uninstalled/missing font -> preserved across profile switch
+                        tab.locator('.layer-main').nth(2).click()
+                        tab.wait_for_timeout(120)
+                        for sid in ('tbFont', 'font'):
+                            assert_two_groups(sid, '2. การ์ตูนต่อสู้')
+                            self.assertEqual(tab.locator(f'#{sid}').input_value(), 'LegacyUninstalledFont')
+
                         tab.locator('#presetSelect').select_option('1. มังฮวาเกาหลี')
                         tab.wait_for_timeout(120)
+                        for sid in ('tbFont', 'font'):
+                            assert_two_groups(sid, '1. มังฮวาเกาหลี')
+                            self.assertEqual(tab.locator(f'#{sid}').input_value(), 'LegacyUninstalledFont')
+
+                        # Switch back to bubble 1 -> preserved missing option is cleaned up
+                        tab.locator('.layer-main').nth(0).click()
+                        tab.wait_for_timeout(120)
+                        for sid in ('tbFont', 'font'):
+                            grps_clean = assert_two_groups(sid, '1. มังฮวาเกาหลี')
+                            self.assertNotIn('LegacyUninstalledFont', grps_clean[1]['values'])
 
                         # === FEATURE 1: Add Windows Font Modal (Search + Thai Preview + Instant Refresh + Persist) ===
                         tab.locator('#profilePanel [data-cmd="windowsFonts"]').click()
@@ -401,11 +440,11 @@ class UX4FeaturesBrowserTests(unittest.TestCase):
                             "(fname) => Array.from(document.getElementById('tbFont').options).some(o => o.value === fname)",
                             arg=sample_win_font['name'],
                         )
-                        # Verify added font is immediately in BOTH #tbFont and #font under ฟอนต์อื่นๆ ทั้งหมด
+                        # Verify added font is immediately in BOTH #tbFont and #font under ฟอนต์อื่นๆ
                         for sid in ('tbFont', 'font'):
-                            grps = read_groups(sid)
-                            self.assertEqual(grps[-1]['label'], 'ฟอนต์อื่นๆ ทั้งหมด')
-                            self.assertIn(sample_win_font['name'], grps[-1]['values'])
+                            grps = assert_two_groups(sid, '1. มังฮวาเกาหลี')
+                            self.assertEqual(grps[1]['label'], 'ฟอนต์อื่นๆ')
+                            self.assertIn(sample_win_font['name'], grps[1]['values'])
                         tab.locator('#wfCloseBtn').click()
 
                         # Also verify "+ เพิ่มฟอนต์จาก Windows" button exists inside ตั้งค่าฟอนต์ modal
