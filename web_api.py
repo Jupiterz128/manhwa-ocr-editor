@@ -1471,7 +1471,7 @@ def action(key: str, n: int, action: str, d: dict):
             previous.mask=reg.mask.copy()
             previous.safe=reg.safe.copy()
             sess['undo'].append(previous)
-            del sess['undo'][:-12]
+            del sess['undo'][:-50]
             _paint_on_region(reg,d['points'],d['radius'],erase=bool(d.get('erase')),source=sess['source'])
             sess['preview_patch']=None
             return dict(has_preview=False,note='ปรับมาสก์แล้ว')
@@ -1641,7 +1641,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action=='mask_rebuild' and b:
             sess=_get_or_init_mask_session(key,n,im,b,masks)
             sess['undo'].append(copy.deepcopy(sess['region']))
-            del sess['undo'][:-12]
+            del sess['undo'][:-50]
             sess['region']=prepare_region(im,b,margin=max(0,min(96,int(d['margin']))),grow=max(0,min(32,int(d['grow']))))
             sess['preview_patch']=None
             return dict(note='สร้างมาสก์ร่างใหม่แล้ว')

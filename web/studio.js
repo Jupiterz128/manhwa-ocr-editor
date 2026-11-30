@@ -403,17 +403,57 @@ function activeImageView(){
  return view
 }
 let samplingPixel=false,maskSerial=0, spaceHeld=false, cursorPoint=null, strokeWrites=Promise.resolve();
+let paintCtx=null,maskBaseBitmap=null,maskBaseKey='',maskBaseArtUrl='',maskStrokes=[],pendingPoints=[],paintRafId=0,cursorRafId=0;
+const MAX_MASK_UNDO=50;
 const cursor=el('div');cursor.id='brushCursor';document.body.append(cursor);
-function updateCursor(e){
+const cursorState={hand:false,panning:false,painting:false,hidden:true,size:-1};
+function getPaintCtx(){
+ const c=$('paint');
+ if(!c)return null;
+ if(!paintCtx||paintCtx.canvas!==c)paintCtx=c.getContext('2d');
+ return paintCtx;
+}
+function currentMaskSessionKey(){return key+':'+n+':'+id}
+function resetMaskStrokeState(){
+ if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
+ pendingPoints=[];
+ maskBaseBitmap=null;
+ maskBaseKey='';
+ maskBaseArtUrl='';
+ maskStrokes=[];
+ document.body.classList.remove('mask-painting');
+}
+function syncCursorTransform(){
+ cursorRafId=0;
+ if(cursorState.hidden||!cursorPoint)return;
+ const half=cursorState.size*0.5;
+ cursor.style.transform='translate3d('+(cursorPoint[0]-half)+'px,'+(cursorPoint[1]-half)+'px,0)';
+}
+function updateCursor(e,immediate=false){
  if(e)cursorPoint=[e.clientX,e.clientY];
  const vp=$('viewport'),pan=spaceHeld&&!!page();
- vp.classList.toggle('hand',pan);
- vp.classList.toggle('panning',pan&&drag?.kind==='pan');
- vp.classList.toggle('painting',maskEdit&&!pan&&!maskPreviewOn);
- cursor.hidden=!maskEdit||pan||maskPreviewOn||!cursorPoint;
- if(cursor.hidden)return;
+ const panning=pan&&drag?.kind==='pan';
+ const painting=maskEdit&&!pan&&!maskPreviewOn;
+ const hidden=!painting||!cursorPoint;
+ document.body.classList.toggle('mask-editing',maskEdit);
+ if(cursorState.hand!==pan){vp.classList.toggle('hand',pan);cursorState.hand=pan}
+ if(cursorState.panning!==panning){vp.classList.toggle('panning',panning);cursorState.panning=panning}
+ if(cursorState.painting!==painting){vp.classList.toggle('painting',painting);cursorState.painting=painting}
+ if(cursorState.hidden!==hidden){cursor.hidden=hidden;cursorState.hidden=hidden;if(!hidden)immediate=true}
+ if(hidden)return;
  const size=2*Number($('radius').value)*zoom;
- Object.assign(cursor.style,{left:cursorPoint[0]+'px',top:cursorPoint[1]+'px',width:size+'px',height:size+'px'})
+ if(Math.abs(cursorState.size-size)>0.01){
+  cursorState.size=size;
+  cursor.style.width=size+'px';
+  cursor.style.height=size+'px';
+  immediate=true;
+ }
+ if(immediate){
+  if(cursorRafId){cancelAnimationFrame(cursorRafId);cursorRafId=0}
+  syncCursorTransform();
+ }else if(!cursorRafId){
+  cursorRafId=requestAnimationFrame(syncCursorTransform);
+ }
 }
 function preloadOriginalImage(){
  if(!page()||!key)return;
@@ -445,31 +485,105 @@ function toggleCompareOriginal(){
  if(view!=='thai')draw();
  updateTextBarVisibility();
 }
+function drawMaskStrokePath(ctx,pts,r,remove,startPt=null){
+ if(!ctx||!pts||!pts.length)return;
+ ctx.save();
+ ctx.globalCompositeOperation=remove?'destination-out':'source-over';
+ ctx.fillStyle=ctx.strokeStyle='#8b5cf6';
+ ctx.lineWidth=2*r;
+ ctx.lineCap='round';
+ ctx.lineJoin='round';
+ ctx.beginPath();
+ const first=startPt||pts[0];
+ if(!startPt&&pts.length===1){
+  ctx.arc(first[0],first[1],r,0,Math.PI*2);
+  ctx.fill();
+ }else if(startPt&&pts.length===1&&pts[0][0]===startPt[0]&&pts[0][1]===startPt[1]){
+  ctx.arc(first[0],first[1],r,0,Math.PI*2);
+  ctx.fill();
+ }else{
+  ctx.moveTo(first[0],first[1]);
+  const fromIdx=startPt?0:1;
+  for(let i=fromIdx;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.stroke();
+ }
+ ctx.restore();
+}
+function replayMaskCanvas(){
+ const c=$('paint'),p=page();
+ if(!c||!p||!maskBaseBitmap)return false;
+ if(c.width!==p.width||c.height!==p.height){c.width=p.width;c.height=p.height}
+ const ctx=getPaintCtx();
+ if(!ctx)return false;
+ ctx.save();
+ ctx.globalCompositeOperation='source-over';
+ ctx.clearRect(0,0,c.width,c.height);
+ ctx.drawImage(maskBaseBitmap,0,0);
+ ctx.restore();
+ for(let i=0;i<maskStrokes.length;i++){
+  const s=maskStrokes[i];
+  drawMaskStrokePath(ctx,s.points,s.radius,s.erase,null);
+ }
+ c.style.opacity='.58';
+ c.dataset.ready='yes';
+ return true;
+}
+function restoreLocalMaskDraft(){
+ if(!maskEdit||!bubble()||!maskBaseBitmap||maskBaseKey!==currentMaskSessionKey())return false;
+ if(maskBaseArtUrl&&$('art').src!==maskBaseArtUrl)$('art').src=maskBaseArtUrl;
+ return replayMaskCanvas();
+}
+function flushPendingMaskPoints(targetDrag=drag){
+ if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
+ if(!targetDrag||targetDrag.kind!=='maskPaint'||!pendingPoints.length)return;
+ const ctx=getPaintCtx();
+ if(!ctx){pendingPoints=[];return}
+ const batch=pendingPoints;
+ pendingPoints=[];
+ drawMaskStrokePath(ctx,batch,targetDrag.radius,targetDrag.erase,targetDrag.lastDrawn);
+ targetDrag.lastDrawn=batch[batch.length-1];
+}
+function scheduleMaskPaintFrame(){
+ if(!paintRafId)paintRafId=requestAnimationFrame(()=>flushPendingMaskPoints());
+}
 function image(){
  if(!page())return;
  preloadOriginalImage();
  const v=activeImageView(),version=++maskSerial,c=$('paint'),draft=v==='mask_draft';
  const url='/api/'+key+'/image/'+n+'?v='+revision+'&bid='+encodeURIComponent(id)+'&view=';
- $('art').src=url+(draft?'mask_base':v);
- c.style.opacity=draft?'.58':'1';
+ const sessionKey=currentMaskSessionKey();
  if(draft){
-  const bitmap=new Image();
-  bitmap.onload=()=>{
-   if(maskSerial!==version)return;
-   c.width=page().width;c.height=page().height;
-   c.getContext('2d').drawImage(bitmap,0,0);c.dataset.ready='yes'
-  };
-  c.dataset.ready='loading';bitmap.src=url+'mask_alpha'
- }else{c.width=1;c.dataset.ready=''}
+  maskBaseArtUrl=url+'mask_base';
+  $('art').src=maskBaseArtUrl;
+  c.style.opacity='.58';
+  if(maskBaseBitmap&&maskBaseKey===sessionKey){
+   replayMaskCanvas();
+  }else{
+   const bitmap=new Image();
+   bitmap.onload=()=>{
+    if(maskSerial!==version)return;
+    maskBaseBitmap=bitmap;
+    maskBaseKey=sessionKey;
+    maskStrokes=[];
+    c.width=page().width;c.height=page().height;
+    const ctx=getPaintCtx();
+    ctx.globalCompositeOperation='source-over';
+    ctx.clearRect(0,0,c.width,c.height);
+    ctx.drawImage(bitmap,0,0);
+    c.dataset.ready='yes';
+   };
+   c.dataset.ready='loading';bitmap.src=url+'mask_alpha';
+  }
+ }else{
+  $('art').src=url+v;
+  c.style.opacity='1';
+  c.width=1;c.dataset.ready='';
+ }
  syncCompareButton();
  updateCursor()
 }
 function paintSegment(a,b,r,remove){
- const ctx=$('paint').getContext('2d');ctx.save();
- ctx.globalCompositeOperation=remove?'destination-out':'source-over';
- ctx.fillStyle=ctx.strokeStyle='#8b5cf6';ctx.lineWidth=2*r;ctx.lineCap='round';
- ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();
- ctx.beginPath();ctx.arc(b[0],b[1],r,0,2*Math.PI);ctx.fill();ctx.restore()
+ drawMaskStrokePath(getPaintCtx(),[b],r,remove,a);
 }
 function fit(){if(page()){let vp=$('viewport');zoom=Math.min(1,(vp.clientWidth-28)/page().width,(vp.clientHeight-88)/page().height);zoom=Math.max(.025,zoom)}}
 function scale(value,clientX=null,clientY=null){
@@ -2448,29 +2562,38 @@ async function startMaskEdit(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(!bubble()){info('เลือกกรอบข้อความก่อนแก้ Mask');return}
  await withBusy(async()=>{
+  resetMaskStrokeState();
   samplingPixel=false;$('maskMethod').value='lama';prevView=view;prevMove=move;compareOriginal=false;move=false;drawFrame=false;maskEdit=true;maskPreviewOn=false;hasMaskPreview=false;
+  document.body.classList.add('mask-editing');
   const res=await api(key+'/page/'+n+'/mask_start',{id});
   revision++;refresh();info(res.note)
  },'กำลังเปิดโหมดแก้ Mask…')
 }
 async function cancelMaskEdit(silent=false){
+ if(drag?.kind==='maskPaint'){drag=null}
+ resetMaskStrokeState();
  await strokeWrites.catch(()=>{});strokeWrites=Promise.resolve();
- if(!maskEdit)return;
+ if(!maskEdit){document.body.classList.remove('mask-editing');return}
  const bid=id;
  maskEdit=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
+ document.body.classList.remove('mask-editing','mask-painting');
  try{if(key&&bid)await api(key+'/page/'+n+'/mask_cancel',{id:bid})}catch{}
  revision++;refresh();if(!silent)info('ยกเลิกการแก้ Mask แล้ว')
 }
 async function applyMaskEdit(){
+ if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
  await strokeWrites;
  if(!maskEdit||!bubble())return;
  await withBusy(async()=>{
   const res=await api(key+'/page/'+n+'/mask_apply',{id,method:$('maskMethod').value,color:$('maskMethod').value==='solid'?triplet($('solidColor').value):null});
   pages[n]=res.page;maskEdit=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
+  resetMaskStrokeState();
+  document.body.classList.remove('mask-editing','mask-painting');
   revision++;refresh();info(res.note)
  },'กำลังบันทึกผล Clean…')
 }
 async function previewMaskEdit(engine="lama"){
+ if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
  await strokeWrites;
  if(!maskEdit||!bubble())return;
  const isDiff=engine==='diffusion';
@@ -2494,12 +2617,40 @@ async function previewMaskEdit(engine="lama"){
  },isDiff?'กำลังวาดซ่อม AI · ครั้งแรกอาจใช้เวลาดาวน์โหลดโมเดล…':'กำลังประมวลผล Preview…')
 }
 async function undoMaskEdit(){
+ if(!maskEdit||!bubble())return;
+ const bid=id, pageIdx=n, projKey=key;
+ const wasPreview=maskPreviewOn||hasMaskPreview;
+ if(maskStrokes.length>0&&maskBaseBitmap&&maskBaseKey===currentMaskSessionKey()){
+  maskStrokes.pop();
+  hasMaskPreview=false;maskPreviewOn=false;
+  if(wasPreview){restoreLocalMaskDraft();bars();updateCursor()}
+  else replayMaskCanvas();
+  info('ย้อน Mask แล้ว');
+  const undoReq=strokeWrites.catch(()=>{}).then(()=>api(projKey+'/page/'+pageIdx+'/mask_undo',{id:bid})).then(res=>{
+   if(maskEdit&&id===bid&&n===pageIdx&&key===projKey&&res?.note)info(res.note);
+   return res;
+  }).catch(err=>{
+   maskBaseBitmap=null;
+   if(maskEdit&&id===bid){info(err.message);revision++;image()}
+   throw err;
+  });
+  strokeWrites=undoReq.catch(()=>{});
+  return undoReq;
+ }
  await strokeWrites.catch(()=>{});strokeWrites=Promise.resolve();
  if(!maskEdit||!bubble())return;
  await withBusy(async()=>{
   const res=await api(key+'/page/'+n+'/mask_undo',{id});
   hasMaskPreview=false;maskPreviewOn=false;
-  revision++;bars();image();draw();info(res.note)
+  if(res.note==='ย้อน Mask แล้ว'){
+   maskBaseBitmap=null;maskStrokes=[];
+   revision++;bars();image();draw();
+  }else if(wasPreview&&restoreLocalMaskDraft()){
+   bars();updateCursor();
+  }else{
+   bars();
+  }
+  info(res.note)
  },'กำลังย้อน Mask…')
 }
 function reflow(b,w,h){
@@ -2556,7 +2707,25 @@ $('viewport').onpointerdown=e=>{
    return;
   }
  }
- let target=e.target.closest('.bubble'),p=point(e);
+ let target=e.target.closest('.bubble');
+ if(maskEdit&&bubble()&&!(samplingPixel&&!spaceHeld)&&!drawFrame){
+  if(e.button!==0)return;
+  if(maskPreviewOn){
+   maskPreviewOn=false;
+   if(!restoreLocalMaskDraft())image();
+   bars();
+  }
+  if($('paint').dataset.ready!=='yes')return;
+  const stRect=$('stage').getBoundingClientRect(),invZoom=1/zoom;
+  const p=[(e.clientX-stRect.left)*invZoom,(e.clientY-stRect.top)*invZoom];
+  drag={kind:'maskPaint',points:[p],radius:+$('radius').value,erase,stageLeft:stRect.left,stageTop:stRect.top,invZoom,lastDrawn:null};
+  pendingPoints=[p];
+  document.body.classList.add('mask-painting');
+  updateCursor(e,true);
+  scheduleMaskPaintFrame();
+  $('viewport').setPointerCapture(e.pointerId);return
+ }
+ let p=point(e);
  if(maskEdit&&samplingPixel&&!spaceHeld){
   samplingPixel=false;
   run(async()=>{const result=await api(key+'/page/'+n+'/pick_color',{id,point:p});$('solidColor').value=rgb(result.color);$('maskMethod').value='solid';info('เลือกสีพื้น '+rgb(result.color))});return
@@ -2564,12 +2733,6 @@ $('viewport').onpointerdown=e=>{
  if(drawFrame){
   drag={kind:'draw',start:p,end:p};
   let c=$('paint');c.width=page().width;c.height=page().height;
-  $('viewport').setPointerCapture(e.pointerId);return
- }
- if(maskEdit&&bubble()){
-  if(maskPreviewOn){maskPreviewOn=false;image();bars()}
-  if($('paint').dataset.ready!=='yes')return;
-  drag={kind:'maskPaint',points:[p],radius:+$('radius').value,erase};paintSegment(p,p,drag.radius,drag.erase);
   $('viewport').setPointerCapture(e.pointerId);return
  }
  if(target){
@@ -2593,6 +2756,25 @@ $('viewport').onpointerdown=e=>{
  $('viewport').setPointerCapture(e.pointerId)
 };
 $('viewport').onpointermove=e=>{
+ if(drag?.kind==='maskPaint'){
+  cursorPoint=[e.clientX,e.clientY];
+  if(!cursorRafId)cursorRafId=requestAnimationFrame(syncCursorTransform);
+  const coalesced=e.getCoalescedEvents?.();
+  const list=(coalesced&&coalesced.length)?coalesced:[e];
+  let prev=drag.points[drag.points.length-1];
+  for(let i=0;i<list.length;i++){
+   const ev=list[i];
+   const nx=(ev.clientX-drag.stageLeft)*drag.invZoom;
+   const ny=(ev.clientY-drag.stageTop)*drag.invZoom;
+   if(prev&&Math.hypot(nx-prev[0],ny-prev[1])<0.75)continue;
+   const pt=[nx,ny];
+   drag.points.push(pt);
+   pendingPoints.push(pt);
+   prev=pt;
+  }
+  if(pendingPoints.length)scheduleMaskPaintFrame();
+  return;
+ }
  if(eyedropDrag&&eyedropDrag.pointerId===e.pointerId){
   lastPointer={x:e.clientX,y:e.clientY};
   const sample=sampleCanvasAt(e.clientX,e.clientY,true);
@@ -2618,12 +2800,6 @@ $('viewport').onpointermove=e=>{
   let x=Math.min(drag.start[0],p[0]),y=Math.min(drag.start[1],p[1]),w=Math.abs(p[0]-drag.start[0]),h=Math.abs(p[1]-drag.start[1]);
   ctx.fillStyle='rgba(59,130,246,0.16)';ctx.fillRect(x,y,w,h);
   ctx.strokeStyle='#3B82F6';ctx.lineWidth=Math.max(2,2/zoom);ctx.setLineDash([8,4]);ctx.strokeRect(x,y,w,h);
-  return
- }
- if(drag.kind==='maskPaint'){
-  for(const ev of (e.getCoalescedEvents?.().length?e.getCoalescedEvents():[e])){
-   const next=point(ev);paintSegment(drag.points.at(-1),next,drag.radius,drag.erase);drag.points.push(next)
-  }
   return
  }
  if(textBar&&textBar.classList.contains('visible'))textBar.classList.add('dragging-hide');
@@ -2713,9 +2889,15 @@ $('viewport').onpointerup=e=>{
   return
  }
  if(d.kind==='maskPaint'){
+  flushPendingMaskPoints(d);
+  document.body.classList.remove('mask-painting');
+  maskStrokes.push({points:d.points,radius:d.radius,erase:d.erase});
+  if(maskStrokes.length>MAX_MASK_UNDO)maskStrokes.splice(0,maskStrokes.length-MAX_MASK_UNDO);
   const path=key+'/page/'+n+'/mask_paint',payload={id,points:d.points,radius:d.radius,erase:d.erase};
-  hasMaskPreview=false;maskPreviewOn=false;bars();
-  strokeWrites=strokeWrites.catch(()=>{}).then(()=>api(path,payload)).catch(err=>{info(err.message);revision++;image();throw err});
+  const hadPreview=hasMaskPreview||maskPreviewOn;
+  hasMaskPreview=false;maskPreviewOn=false;
+  if(hadPreview)bars();
+  strokeWrites=strokeWrites.catch(()=>{}).then(()=>api(path,payload)).catch(err=>{maskBaseBitmap=null;info(err.message);revision++;image();throw err});
   strokeWrites.catch(()=>{});
   return
  }
@@ -2737,7 +2919,18 @@ $('viewport').onpointerup=e=>{
   queueEdit(payload);run(flush)
  }
 };
-$('viewport').onpointercancel=()=>{if(eyedropDrag){eyedropDrag=null;syncEyedropperUi();return}drag=null;textBar?.classList.remove('dragging-hide');$('paint').width=1;run(async()=>{if(key){pages=(await api(key+'/state')).pages;refresh()}})};
+$('viewport').onpointercancel=()=>{
+ if(eyedropDrag){eyedropDrag=null;syncEyedropperUi();return}
+ if(drag?.kind==='maskPaint'){
+  if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
+  pendingPoints=[];
+  drag=null;
+  document.body.classList.remove('mask-painting');
+  replayMaskCanvas();
+  return;
+ }
+ drag=null;textBar?.classList.remove('dragging-hide');$('paint').width=1;run(async()=>{if(key){pages=(await api(key+'/state')).pages;refresh()}})
+};
 $('viewport').addEventListener('wheel',e=>{
  if(e.altKey&&!(e.ctrlKey||e.metaKey)){
   e.preventDefault();
@@ -3389,7 +3582,7 @@ const commands={
  ocrOptions:['1 OCR ทุกหน้า (เลือกภาษาและโมเดล)',openOcrModal,'1'],
  advanced:['เครื่องมือเดิม · Smart Guides, Lasso, OCR ทางเลือก',async()=>{await flush();const r=await api(key+'/legacy',{});info('เปิดเครื่องมือเดิมแล้ว บันทึก JSON แล้วเปิดกลับใน Studio · '+r.path,r.path)},''],
  stitch:['SmartStitch · รวม/แบ่งหน้าเป็นโปรเจกต์ใหม่',()=>{const m=modal('SmartStitch');m.insertAdjacentHTML('beforeend','<label>ความสูงเป้าหมาย <input id="stitchH" type="number" value="15000"></label><label>ความกว้าง <input id="stitchW" type="number" value="720"></label>');m.append(btn('สร้างโปรเจกต์',async()=>{const height=+$('stitchH').value,width=+$('stitchW').value;$('dialog').close();await flush();const r=await withBusy(()=>api(key+'/stitch',{height,width}),'กำลังรวมและแบ่งหน้า…');if(r){await project(r.key,r.name);info(r.note)}}))},''],
- rebuild:['สร้าง Mask ใหม่ตาม Margin/Grow',async()=>{if(!maskEdit)return;await strokeWrites;const r=await api(key+'/page/'+n+'/mask_rebuild',{id,margin:+$('maskMargin').value,grow:+$('maskGrow').value});hasMaskPreview=false;maskPreviewOn=false;revision++;image();bars();info(r.note)},''],
+ rebuild:['สร้าง Mask ใหม่ตาม Margin/Grow',async()=>{if(!maskEdit)return;await strokeWrites;const r=await api(key+'/page/'+n+'/mask_rebuild',{id,margin:+$('maskMargin').value,grow:+$('maskGrow').value});resetMaskStrokeState();hasMaskPreview=false;maskPreviewOn=false;revision++;image();bars();info(r.note)},''],
  pipette:['ดูดสีพื้นจากภาพ',()=>{if(maskEdit){samplingPixel=true;info('คลิกบนภาพเพื่อเลือกสีพื้นต้นฉบับ')}} ,''],
  batchMask:['2 Mask ทุกหน้า',()=>batch('mask',{},'original'),'2'],
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
@@ -3620,7 +3813,7 @@ $('percent').onclick=()=>scale(1);
 $('brush').onclick=()=>{erase=false;bars()};
 $('eraser').onclick=()=>{erase=true;bars()};
 $('radius').oninput=()=>{$('radiusValue').value=$('radius').value;updateCursor()};
-$('maskToggle').onclick=()=>{if(!hasMaskPreview)return;maskPreviewOn=!maskPreviewOn;image();bars()};
+$('maskToggle').onclick=()=>{if(!hasMaskPreview)return;maskPreviewOn=!maskPreviewOn;if(!maskPreviewOn&&restoreLocalMaskDraft()){bars();updateCursor();return}image();bars()};
 const KEY_TO_CODE={
  v:'KeyV',m:'KeyM',n:'KeyN',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
  '0':'Digit0','1':'Digit1','2':'Digit2','3':'Digit3',
@@ -3705,6 +3898,16 @@ document.onkeydown=e=>{
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
  if(code==='Delete'&&!mod&&!e.altKey){e.preventDefault();run(commands.deleteFrame[1]);return}
+ if(maskEdit&&!mod&&!e.altKey&&(code==='BracketLeft'||code==='BracketRight')){
+  e.preventDefault();
+  const r=$('radius');
+  if(r){
+   const step=(e.shiftKey?5:2)*(code==='BracketLeft'?-1:1);
+   r.value=Math.min(+r.max,Math.max(+r.min,+r.value+step));
+   r.oninput();
+  }
+  return;
+ }
  let c=SINGLE_KEY_COMMANDS[code];
  if(c&&!mod&&!e.altKey){e.preventDefault();run(commands[c][1]);return}
  if(move&&!maskEdit&&bubble()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
@@ -3785,8 +3988,12 @@ function releaseHand(resume){
   const fromPaint=!!drag.fromMaskPaint;
   drag=null;
   if(resume&&fromPaint&&maskEdit&&cursorPoint&&$('paint').dataset.ready==='yes'){
-   let p=point({clientX:cursorPoint[0],clientY:cursorPoint[1]});
-   drag={kind:'maskPaint',points:[p],radius:+$('radius').value,erase};
+   const stRect=$('stage').getBoundingClientRect(),invZoom=1/zoom;
+   const p=[(cursorPoint[0]-stRect.left)*invZoom,(cursorPoint[1]-stRect.top)*invZoom];
+   drag={kind:'maskPaint',points:[p],radius:+$('radius').value,erase,stageLeft:stRect.left,stageTop:stRect.top,invZoom,lastDrawn:null};
+   pendingPoints=[p];
+   document.body.classList.add('mask-painting');
+   scheduleMaskPaintFrame();
   }
  }
  updateCursor();

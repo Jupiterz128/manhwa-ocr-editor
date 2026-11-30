@@ -104,7 +104,7 @@ article{grid-column:2;position:relative;overflow:hidden;background:var(--bg);bac
 #viewport.crosshair{cursor:crosshair}
 #stage{position:relative;margin:0 auto;transform-origin:0 0;overflow:visible}
 #art,#artOrig,#overlay,#paint{position:absolute;inset:0;width:100%;height:100%}
-#paint{pointer-events:none}
+#paint{pointer-events:none;contain:strict}
 #art,#artOrig{user-select:none}
 #artOrig{pointer-events:none;visibility:hidden;opacity:0}
 #artOrig.visible{visibility:visible;opacity:1}
@@ -437,4 +437,4 @@ html[data-ui-scale="90"] #strokeModal,html[data-ui-scale="85"] #strokeModal{zoom
  .insp-head{padding:4px 6px;margin-bottom:4px}
  .coord-bar{padding:3px 6px;margin-bottom:5px;font-size:10.5px}
 }
-#brushCursor{position:fixed;pointer-events:none;z-index:15;border:1px solid white;box-shadow:0 0 0 1px #111;border-radius:50%;transform:translate(-50%,-50%)}#viewport.painting,#viewport.painting *{cursor:none}#viewport.hand,#viewport.hand *{cursor:grab!important}#viewport.hand:active,#viewport.hand:active *,#viewport.hand.panning,#viewport.hand.panning *{cursor:grabbing!important}.working::before{content:"";display:inline-block;width:12px;height:12px;margin-right:7px;border:2px solid #7779;border-top-color:white;border-radius:50%;animation:spinExport .7s linear infinite}@keyframes spinExport{to{transform:rotate(360deg)}}#exportStatus{display:block;color:#c1c4d0}.export-ok#exportStatus{color:#70ce9a}
+#brushCursor{position:fixed;top:0;left:0;pointer-events:none;z-index:15;border:1px solid white;box-shadow:0 0 0 1px #111;border-radius:50%;will-change:transform;contain:layout style}body.mask-editing .float,body.mask-editing #cleanPanel,body.mask-painting .float,body.mask-painting #cleanPanel{backdrop-filter:none;-webkit-backdrop-filter:none}#viewport.painting,#viewport.painting *{cursor:none}#viewport.hand,#viewport.hand *{cursor:grab!important}#viewport.hand:active,#viewport.hand:active *,#viewport.hand.panning,#viewport.hand.panning *{cursor:grabbing!important}.working::before{content:"";display:inline-block;width:12px;height:12px;margin-right:7px;border:2px solid #7779;border-top-color:white;border-radius:50%;animation:spinExport .7s linear infinite}@keyframes spinExport{to{transform:rotate(360deg)}}#exportStatus{display:block;color:#c1c4d0}.export-ok#exportStatus{color:#70ce9a}
