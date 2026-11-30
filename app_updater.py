@@ -339,51 +339,70 @@ def _build_apply_update_bat(
     script = f"""@echo off
 setlocal EnableExtensions
 chcp 65001 >nul
+title กำลังอัปเดต Manhwa OCR Editor
 
 set "APP_DIR={app_str}"
 set "STAGE_DIR={stage_str}"
 set "WAIT_PID={int(wait_pid)}"
 set "PYTHON_EXE={py_str}"
 
-rem Wait for the running app process to exit cleanly (up to ~20s)
-for /L %%I in (1,1,20) do (
-  tasklist /FI "PID eq %WAIT_PID%" 2>nul | find /I "%WAIT_PID%" >nul
+echo ============================================================
+echo   กำลังปิดโปรแกรมเดิมและติดตั้งอัปเดต...
+echo   กรุณาอย่าปิดหน้าต่างนี้ ระบบจะเปิดโปรแกรมใหม่ให้อัตโนมัติ
+echo ============================================================
+echo.
+
+if %WAIT_PID% LEQ 0 goto :apply_files
+
+rem Wait for the running app process to exit cleanly (max 5 seconds, checking every 1 second)
+echo [1/3] กำลังรอโปรแกรมเดิมปิดตัว (สูงสุด 5 วินาที)...
+for /L %%I in (1,1,5) do (
+  powershell -NoProfile -NonInteractive -Command "if (Get-Process -Id %WAIT_PID% -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 1; exit 0 }} else {{ exit 1 }}" <nul >nul 2>&1
   if errorlevel 1 goto :apply_files
-  ping -n 2 127.0.0.1 >nul
 )
 
+rem Still running after 5 seconds -> force-terminate immediately so the updater never hangs
+echo [1/3] โปรแกรมเดิมยังไม่ปิดภายใน 5 วินาที — กำลังบังคับปิดโปรแกรมเดิม...
+start "" /B taskkill /PID %WAIT_PID% /T /F <nul >nul 2>&1
+powershell -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1; if (Get-Process -Id %WAIT_PID% -ErrorAction SilentlyContinue) {{ Stop-Process -Id %WAIT_PID% -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300 }}" <nul >nul 2>&1
+
 :apply_files
+echo [2/3] กำลังคัดลอกไฟล์โค้ดอัปเดตใหม่...
 if not exist "%STAGE_DIR%" goto :cleanup
 xcopy "%STAGE_DIR%\\*" "%APP_DIR%\\" /E /Y /I /Q >nul 2>&1
+if errorlevel 1 (
+  powershell -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1" <nul >nul 2>&1
+  xcopy "%STAGE_DIR%\\*" "%APP_DIR%\\" /E /Y /I /Q >nul 2>&1
+)
 
 :cleanup
 rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 
 :restart_app
+echo [3/3] ติดตั้งอัปเดตเรียบร้อย กำลังเปิดโปรแกรมใหม่...
 cd /d "%APP_DIR%"
-if exist "%APP_DIR%\\.venv\\Scripts\\python.exe" (
+if exist "%APP_DIR%\\เปิดโปรแกรม.bat" (
+  start "" /D "%APP_DIR%" cmd.exe /c ""%APP_DIR%\\เปิดโปรแกรม.bat""
+) else if exist "%APP_DIR%\\.venv\\Scripts\\python.exe" (
   start "" /D "%APP_DIR%" "%APP_DIR%\\.venv\\Scripts\\python.exe" "%APP_DIR%\\web_api.py"
 ) else if exist "%PYTHON_EXE%" (
   start "" /D "%APP_DIR%" "%PYTHON_EXE%" "%APP_DIR%\\web_api.py"
 )
 
-del "%~f0" >nul 2>&1
-exit /b 0
+(goto) 2>nul & del /f /q "%~f0" >nul 2>&1 & exit 0
 """
     return script.replace('\r\n', '\n').replace('\n', '\r\n')
 
 
 def _launch_detached_batch(script_path: Path) -> None:
-    """Spawn `apply_update.bat` completely detached from the current Python process."""
+    """Spawn `apply_update.bat` completely detached in its own visible update console."""
     creationflags = 0
-    for flag_name in ('CREATE_NEW_PROCESS_GROUP', 'DETACHED_PROCESS', 'CREATE_NO_WINDOW'):
+    for flag_name in ('CREATE_NEW_PROCESS_GROUP', 'CREATE_NEW_CONSOLE'):
         creationflags |= int(getattr(subprocess, flag_name, 0))
     subprocess.Popen(
         ['cmd.exe', '/c', str(script_path)],
         cwd=str(script_path.parent),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
         close_fds=True,
         creationflags=creationflags,
     )

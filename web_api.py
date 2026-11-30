@@ -764,12 +764,28 @@ def delete_gemini_settings():
     return update_gemini_settings({'delete': True})
 
 
-def _schedule_graceful_shutdown_for_update(_result=None):
-    """Give the frontend a brief window to read 'restarting' status, then exit cleanly."""
+def _schedule_graceful_shutdown_for_update(
+    _result=None,
+    *,
+    window_delay: float = 0.35,
+    exit_delay: float = 0.5,
+):
+    """Give the frontend a brief window to read 'restarting' status, close pywebview, then force-exit cleanly."""
+    def _force_exit():
+        os._exit(0)
+
     def _shutdown():
         import time
 
-        time.sleep(0.9)
+        if window_delay > 0:
+            time.sleep(window_delay)
+
+        # Arm hard-exit timer before destroying pywebview/uvicorn so lingering GUI or worker threads cannot stall exit.
+        exit_timer = threading.Timer(max(0.0, float(exit_delay)), _force_exit)
+        exit_timer.daemon = True
+        exit_timer.name = 'manhwa-update-force-exit'
+        exit_timer.start()
+
         win = main_window
         if win is not None:
             try:

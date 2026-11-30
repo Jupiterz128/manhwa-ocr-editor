@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -387,9 +388,15 @@ class UpdateSecurityAndBackupTests(unittest.TestCase):
                 script_path = Path(result['script_path'])
                 self.assertTrue(script_path.is_file())
                 bat_text = script_path.read_text(encoding='utf-8')
-                self.assertIn('xcopy', bat_text.lower())
+                bat_low = bat_text.lower()
+                self.assertIn('chcp 65001', bat_low)
+                self.assertIn('กำลังปิดโปรแกรมเดิมและติดตั้งอัปเดต', bat_text)
+                self.assertIn('xcopy', bat_low)
                 self.assertIn('web_api.py', bat_text)
-                self.assertIn('tasklist', bat_text.lower())
+                self.assertIn('เปิดโปรแกรม.bat', bat_text)
+                self.assertIn('get-process -id %wait_pid%', bat_low)
+                self.assertIn('taskkill /pid %wait_pid% /t /f', bat_low)
+                self.assertNotIn('find /i', bat_low)
 
                 # Verify progress steps covered 0% -> 100%
                 states = [e.get('state') for e in events if e.get('state')]
@@ -407,6 +414,222 @@ class UpdateSecurityAndBackupTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 thread.join(5)
+
+
+class ApplyUpdateBatchExecutionTests(unittest.TestCase):
+    def test_apply_update_bat_has_thai_status_timeout_and_taskkill_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            stage_dir = root / 'stage'
+            app_dir.mkdir()
+            stage_dir.mkdir()
+
+            bat = app_updater._build_apply_update_bat(
+                app_dir=app_dir,
+                stage_dir=stage_dir,
+                wait_pid=12345,
+                python_exe=Path(sys.executable),
+            )
+            bat_low = bat.lower()
+            self.assertIn('chcp 65001', bat_low)
+            self.assertIn('กำลังปิดโปรแกรมเดิมและติดตั้งอัปเดต...', bat)
+            self.assertIn('for /l %%i in (1,1,5) do (', bat_low)
+            self.assertIn('get-process -id %wait_pid%', bat_low)
+            self.assertIn('taskkill /pid %wait_pid% /t /f', bat_low)
+            self.assertIn('stop-process -id %wait_pid% -force', bat_low)
+            self.assertIn('เปิดโปรแกรม.bat', bat)
+            self.assertNotIn('find /i', bat_low)
+            self.assertNotIn('tasklist', bat_low)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows batch execution test')
+    def test_apply_update_bat_terminates_stubborn_dummy_process_without_hanging(self):
+        with tempfile.TemporaryDirectory(prefix='manhwa-upd-stubborn-') as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            stage_dir = root / 'stage'
+            app_dir.mkdir()
+            stage_dir.mkdir()
+
+            (app_dir / 'app_version.py').write_text("APP_VERSION = '4.0.0'\n", encoding='utf-8')
+            (stage_dir / 'app_version.py').write_text("APP_VERSION = '4.0.9'\n", encoding='utf-8')
+
+            restarted_marker = app_dir / 'restarted_ok.txt'
+            (app_dir / 'เปิดโปรแกรม.bat').write_bytes(
+                (
+                    '@echo off\r\n'
+                    'chcp 65001 >nul\r\n'
+                    f'echo RESTARTED > "{restarted_marker}"\r\n'
+                    'exit /b 0\r\n'
+                ).encode('utf-8')
+            )
+
+            dummy = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(60)'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                script_path = root / 'apply_update.bat'
+                bat_content = app_updater._build_apply_update_bat(
+                    app_dir=app_dir,
+                    stage_dir=stage_dir,
+                    wait_pid=dummy.pid,
+                    python_exe=Path(sys.executable),
+                )
+                script_path.write_bytes(bat_content.encode('utf-8'))
+
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    ['cmd.exe', '/c', str(script_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=20,
+                )
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual(proc.returncode, 0, msg=f'stderr={proc.stderr!r} stdout={proc.stdout!r}')
+                self.assertIn('กำลังปิดโปรแกรมเดิมและติดตั้งอัปเดต...', proc.stdout)
+                self.assertGreaterEqual(elapsed, 4.0)
+                self.assertLess(elapsed, 18.0)
+
+                # Dummy process MUST have been force-terminated
+                dummy.wait(timeout=5)
+                self.assertIsNotNone(dummy.poll())
+
+                # Staged files copied over and stage cleaned up
+                self.assertEqual((app_dir / 'app_version.py').read_text(encoding='utf-8'), "APP_VERSION = '4.0.9'\n")
+                self.assertFalse(stage_dir.exists())
+                self.assertFalse(script_path.exists())
+
+                # เปิดโปรแกรม.bat launched automatically
+                for _ in range(40):
+                    if restarted_marker.is_file():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(restarted_marker.is_file(), 'เปิดโปรแกรม.bat was not launched after update')
+            finally:
+                if dummy.poll() is None:
+                    dummy.kill()
+                    dummy.wait(timeout=5)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows batch execution test')
+    def test_apply_update_bat_fast_path_when_dummy_process_exits_quickly(self):
+        with tempfile.TemporaryDirectory(prefix='manhwa-upd-fast-') as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            stage_dir = root / 'stage'
+            app_dir.mkdir()
+            stage_dir.mkdir()
+
+            (app_dir / 'app_version.py').write_text("APP_VERSION = '4.0.0'\n", encoding='utf-8')
+            (stage_dir / 'app_version.py').write_text("APP_VERSION = '4.0.8'\n", encoding='utf-8')
+
+            restarted_marker = app_dir / 'restarted_fast.txt'
+            (app_dir / 'เปิดโปรแกรม.bat').write_bytes(
+                (
+                    '@echo off\r\n'
+                    'chcp 65001 >nul\r\n'
+                    f'echo FAST_OK > "{restarted_marker}"\r\n'
+                    'exit /b 0\r\n'
+                ).encode('utf-8')
+            )
+
+            dummy = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(0.3)'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                script_path = root / 'apply_update.bat'
+                bat_content = app_updater._build_apply_update_bat(
+                    app_dir=app_dir,
+                    stage_dir=stage_dir,
+                    wait_pid=dummy.pid,
+                    python_exe=Path(sys.executable),
+                )
+                script_path.write_bytes(bat_content.encode('utf-8'))
+
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    ['cmd.exe', '/c', str(script_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=15,
+                )
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual(proc.returncode, 0, msg=f'stderr={proc.stderr!r} stdout={proc.stdout!r}')
+                self.assertLess(elapsed, 6.0)
+                self.assertEqual((app_dir / 'app_version.py').read_text(encoding='utf-8'), "APP_VERSION = '4.0.8'\n")
+                for _ in range(40):
+                    if restarted_marker.is_file():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(restarted_marker.is_file())
+            finally:
+                if dummy.poll() is None:
+                    dummy.kill()
+                    dummy.wait(timeout=5)
+
+    def test_web_api_schedule_graceful_shutdown_closes_window_and_calls_os_exit(self):
+        destroyed = threading.Event()
+        exited = threading.Event()
+        exit_codes = []
+
+        class _FakeWindow:
+            def destroy(self):
+                destroyed.set()
+
+        class _FakeServer:
+            should_exit = False
+
+        fake_win = _FakeWindow()
+        fake_srv = _FakeServer()
+
+        def _fake_os_exit(code):
+            exit_codes.append(code)
+            exited.set()
+
+        with patch.object(studio, 'main_window', fake_win), \
+             patch.object(studio, '_active_server', fake_srv), \
+             patch.object(studio.os, '_exit', side_effect=_fake_os_exit):
+            studio._schedule_graceful_shutdown_for_update(window_delay=0.0, exit_delay=0.05)
+            self.assertTrue(destroyed.wait(timeout=2.0), 'pywebview window.destroy() was not called')
+            self.assertTrue(exited.wait(timeout=2.0), 'os._exit(0) timer did not fire')
+            self.assertTrue(fake_srv.should_exit)
+            self.assertEqual(exit_codes, [0])
+
+    def test_web_api_schedule_graceful_shutdown_forces_exit_even_if_window_destroy_hangs(self):
+        release_destroy = threading.Event()
+        exited = threading.Event()
+        exit_codes = []
+
+        class _HungWindow:
+            def destroy(self):
+                release_destroy.wait(timeout=3.0)
+
+        def _fake_os_exit(code):
+            exit_codes.append(code)
+            exited.set()
+
+        with patch.object(studio, 'main_window', _HungWindow()), \
+             patch.object(studio, '_active_server', None), \
+             patch.object(studio.os, '_exit', side_effect=_fake_os_exit):
+            studio._schedule_graceful_shutdown_for_update(window_delay=0.0, exit_delay=0.05)
+            try:
+                self.assertTrue(exited.wait(timeout=1.5), 'os._exit(0) must still fire if win.destroy() hangs')
+                self.assertEqual(exit_codes, [0])
+            finally:
+                release_destroy.set()
 
 
 class GitRepoGuardTests(unittest.TestCase):
