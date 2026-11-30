@@ -1,4 +1,5 @@
 """Local desktop HTTP interface. Each project has its own SQLite snapshot and assets."""
+import base64
 import copy
 import io
 import json
@@ -29,7 +30,7 @@ import app_updater
 import manhwa_ocr as core
 from sound_effects import SoundEffects
 sounds=SoundEffects()
-from bubble_cleaner import auto_region, Cleaner, compose_page, prepare_region, encode_region, decode_region, encode_patch
+from bubble_cleaner import auto_region, Cleaner, CleanRegion, compose_page, prepare_region, encode_region, decode_region, encode_patch, decode_patch
 from clean_quality import clean_checked, quality_note
 from text_layout import (
     DEFAULT_FONT_PRESETS,
@@ -69,6 +70,8 @@ lock = threading.RLock()
 cancel = threading.Event()
 jobs = {}
 mask_sessions = {}
+crop_history = {}
+crop_snapshots = {}
 pipelines = {}
 pipeline = None
 ocr_cache = None
@@ -374,6 +377,7 @@ def summary(page):
     with Image.open(page.path) as im:
         width, height = im.size
     return dict(
+        id=page.id,
         name=Path(page.path).name,
         width=width,
         height=height,
@@ -1004,7 +1008,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
         im = compose_page(im, patches) if patches else im
     buf = io.BytesIO()
     im.save(buf, 'PNG', compress_level=1)
-    headers = {'Cache-Control': 'no-store'} if view != 'original' else {'Cache-Control': 'private, max-age=3600'}
+    headers = {'Cache-Control': 'no-store'}
     return Response(buf.getvalue(), media_type='image/png', headers=headers)
 
 
@@ -1264,6 +1268,254 @@ def _get_or_init_mask_session(key, n, im, b, masks):
         sess = {'region': reg, 'source':im, 'undo': [], 'preview_patch': None}
         mask_sessions[skey] = sess
     return sess
+
+
+def _shift_box(box, dx, dy, round_int=False):
+    if not isinstance(box, list) or len(box) != 4:
+        return box
+    vals = [float(box[0]) + dx, float(box[1]) + dy, float(box[2]) + dx, float(box[3]) + dy]
+    return [int(round(v)) for v in vals] if round_int else [round(v, 2) for v in vals]
+
+
+def _shift_points(pts, dx, dy):
+    if not isinstance(pts, list):
+        return pts
+    out = []
+    for pt in pts:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            out.append([round(float(pt[0]) + dx, 2), round(float(pt[1]) + dy, 2)])
+        else:
+            out.append(pt)
+    return out
+
+
+def _box_intersects(box, x1, y1, x2, y2):
+    if not isinstance(box, list) or len(box) != 4:
+        return False
+    bx0, by0, bx1, by1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    if bx0 > bx1:
+        bx0, bx1 = bx1, bx0
+    if by0 > by1:
+        by0, by1 = by1, by0
+    return min(bx1, x2) > max(bx0, x1) and min(by1, y2) > max(by0, y1)
+
+
+def _clamp_crop_rect(d, width, height, min_size=16):
+    if width < min_size or height < min_size:
+        raise ValueError(f'ภาพมีขนาดเล็กเกินกว่าจะ Crop ({width}×{height} px)')
+    if 'x1' in d and 'y1' in d and 'x2' in d and 'y2' in d:
+        raw = [float(d['x1']), float(d['y1']), float(d['x2']), float(d['y2'])]
+        if not all(map(math.isfinite, raw)):
+            raise ValueError('พิกัด Crop ไม่ถูกต้อง')
+        rx1, rx2 = sorted((raw[0], raw[2]))
+        ry1, ry2 = sorted((raw[1], raw[3]))
+    else:
+        for field in ('x', 'y', 'width', 'height'):
+            if field not in d:
+                raise ValueError('กรุณาระบุพิกัด Crop (x, y, width, height)')
+        rx1 = float(d['x'])
+        ry1 = float(d['y'])
+        rw = float(d['width'])
+        rh = float(d['height'])
+        if not all(map(math.isfinite, (rx1, ry1, rw, rh))):
+            raise ValueError('พิกัด Crop ไม่ถูกต้อง')
+        rx2 = rx1 + rw
+        ry2 = ry1 + rh
+        if rx1 > rx2:
+            rx1, rx2 = rx2, rx1
+        if ry1 > ry2:
+            ry1, ry2 = ry2, ry1
+    x1 = max(0, min(width - min_size, int(round(rx1))))
+    y1 = max(0, min(height - min_size, int(round(ry1))))
+    x2 = max(x1 + min_size, min(width, int(round(rx2))))
+    y2 = max(y1 + min_size, min(height, int(round(ry2))))
+    if x2 - x1 < min_size or y2 - y1 < min_size:
+        raise ValueError(f'พื้นที่ Crop ต้องมีขนาดอย่างน้อย {min_size}×{min_size} px')
+    return x1, y1, x2, y2
+
+
+def _capture_page_crop_snapshot(key, n, p, masks):
+    page_bids = {b.id for b in p.bubbles}
+    saved_masks = {}
+    for mk, mv in masks.items():
+        if mk in page_bids or (isinstance(mk, str) and mk.startswith('undo:') and mk[5:] in page_bids):
+            saved_masks[mk] = copy.deepcopy(mv)
+    return {
+        'key': key,
+        'n': n,
+        'path': p.path,
+        'bubbles': copy.deepcopy(p.bubbles),
+        'clean_patches': copy.deepcopy(p.clean_patches),
+        'masks': saved_masks,
+    }
+
+
+def _store_crop_snapshot(snap):
+    sid = uuid.uuid4().hex
+    crop_snapshots[sid] = snap
+    if len(crop_snapshots) > 120:
+        for old_key in list(crop_snapshots.keys())[:-80]:
+            crop_snapshots.pop(old_key, None)
+    return sid
+
+
+def _apply_page_crop_snapshot(key, n, p, masks, snap):
+    for b in p.bubbles:
+        masks.pop(b.id, None)
+        masks.pop('undo:' + b.id, None)
+    p.path = snap['path']
+    p.bubbles = copy.deepcopy(snap['bubbles'])
+    p.clean_patches = copy.deepcopy(snap['clean_patches'])
+    for mk, mv in snap['masks'].items():
+        masks[mk] = copy.deepcopy(mv)
+    for skey in [k for k in mask_sessions if k[0] == key and k[1] == n]:
+        mask_sessions.pop(skey, None)
+
+
+def _crop_page_in_place(key, n, pages, masks, d):
+    p = pages[n]
+    im = core.load_image(p.path)
+    W, H = im.size
+    x1, y1, x2, y2 = _clamp_crop_rect(d, W, H, min_size=16)
+    nw, nh = x2 - x1, y2 - y1
+    if x1 == 0 and y1 == 0 and x2 == W and y2 == H:
+        return dict(
+            page=summary(p),
+            cropped=False,
+            crop_box=[0, 0, W, H],
+            removed_bubbles=0,
+            note='กรอบ Crop เท่ากับภาพเดิม',
+        )
+
+    before_snap = _capture_page_crop_snapshot(key, n, p, masks)
+    before_id = _store_crop_snapshot(before_snap)
+
+    crop_dir = ROOT / key / '_crops'
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    crop_path = crop_dir / f'p{n}_{uuid.uuid4().hex[:8]}.png'
+    cropped_im = im.crop((x1, y1, x2, y2))
+    cropped_im.save(crop_path, format='PNG', compress_level=1)
+    p.path = str(crop_path)
+
+    # Shift bubbles inside crop; drop bubbles completely outside crop
+    kept_bubbles = []
+    removed_ids = set()
+    for b in p.bubbles:
+        layer = b.text_layer if isinstance(b.text_layer, dict) else {}
+        overlaps = (
+            _box_intersects(b.box, x1, y1, x2, y2)
+            or _box_intersects(layer.get('box'), x1, y1, x2, y2)
+            or _box_intersects(layer.get('editor_box'), x1, y1, x2, y2)
+        )
+        if not overlaps:
+            removed_ids.add(b.id)
+            continue
+        b.box = _shift_box(b.box, -x1, -y1, round_int=True)
+        if getattr(b, 'quad', None):
+            b.quad = _shift_points(b.quad, -x1, -y1)
+        if getattr(b, 'lines', None):
+            new_lines = []
+            for ln in b.lines:
+                if isinstance(ln, dict):
+                    nl = copy.deepcopy(ln)
+                    if 'box' in nl:
+                        nl['box'] = _shift_box(nl['box'], -x1, -y1, round_int=True)
+                    if 'quad' in nl:
+                        nl['quad'] = _shift_points(nl['quad'], -x1, -y1)
+                    if 'polygon' in nl:
+                        nl['polygon'] = _shift_points(nl['polygon'], -x1, -y1)
+                    new_lines.append(nl)
+                else:
+                    new_lines.append(ln)
+            b.lines = new_lines
+        if layer:
+            nl = copy.deepcopy(layer)
+            for k in ('box', 'editor_box', 'text_box'):
+                if k in nl:
+                    nl[k] = _shift_box(nl[k], -x1, -y1, round_int=False)
+            if 'bubble_box' in nl:
+                nl['bubble_box'] = list(b.box)
+            for k in ('bubble_quad', 'polygon', 'quad'):
+                if k in nl:
+                    nl[k] = _shift_points(nl[k], -x1, -y1)
+            b.text_layer = nl
+        kept_bubbles.append(b)
+    p.bubbles = kept_bubbles
+
+    # Crop clean patches to exact intersection with [x1, y1, x2, y2]
+    new_patches = []
+    for patch in p.clean_patches:
+        pb = patch.get('box')
+        if not isinstance(pb, list) or len(pb) != 4:
+            continue
+        px0, py0, px1, py1 = int(pb[0]), int(pb[1]), int(pb[2]), int(pb[3])
+        ix0, iy0 = max(px0, x1), max(py0, y1)
+        ix1, iy1 = min(px1, x2), min(py1, y2)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        rgba = decode_patch(patch)
+        sub = rgba.crop((ix0 - px0, iy0 - py0, ix1 - px0, iy1 - py0))
+        out_buf = io.BytesIO()
+        sub.save(out_buf, format='PNG', compress_level=1)
+        npatch = dict(patch)
+        npatch['box'] = [ix0 - x1, iy0 - y1, ix1 - x1, iy1 - y1]
+        npatch['png'] = base64.b64encode(out_buf.getvalue()).decode('ascii')
+        new_patches.append(npatch)
+    p.clean_patches = new_patches
+
+    # Crop masks belonging to surviving bubbles; delete masks of removed bubbles
+    for rid in removed_ids:
+        masks.pop(rid, None)
+        masks.pop('undo:' + rid, None)
+    for b in p.bubbles:
+        masks.pop('undo:' + b.id, None)
+        rec = masks.get(b.id)
+        if not (isinstance(rec, dict) and 'box' in rec and 'image' in rec):
+            continue
+        try:
+            reg = decode_region(rec)
+        except Exception:
+            masks.pop(b.id, None)
+            continue
+        mx0, my0, mx1, my1 = reg.box
+        ix0, iy0 = max(mx0, x1), max(my0, y1)
+        ix1, iy1 = min(mx1, x2), min(my1, y2)
+        if ix1 <= ix0 or iy1 <= iy0:
+            masks.pop(b.id, None)
+            continue
+        lx0, ly0, lx1, ly1 = ix0 - mx0, iy0 - my0, ix1 - mx0, iy1 - my0
+        sub_reg = CleanRegion(
+            [ix0 - x1, iy0 - y1, ix1 - x1, iy1 - y1],
+            reg.image.crop((lx0, ly0, lx1, ly1)),
+            reg.mask[ly0:ly1, lx0:lx1].copy(),
+            reg.safe[ly0:ly1, lx0:lx1].copy(),
+            reg.boundary_found,
+            reg.note,
+            reg.manual_frame,
+            reg.manual_edited,
+        )
+        masks[b.id] = encode_region(sub_reg)
+
+    for skey in [k for k in mask_sessions if k[0] == key and k[1] == n]:
+        mask_sessions.pop(skey, None)
+
+    after_snap = _capture_page_crop_snapshot(key, n, p, masks)
+    after_id = _store_crop_snapshot(after_snap)
+    hist = crop_history.setdefault((key, n), {'undo': []})
+    hist['undo'].append(before_snap)
+    del hist['undo'][:-20]
+
+    save(key, '', pages, masks)
+    removed_msg = f' · ลบ {len(removed_ids)} กรอบนอกพื้นที่' if removed_ids else ''
+    return dict(
+        page=summary(p),
+        cropped=True,
+        crop_box=[x1, y1, x2, y2],
+        before_id=before_id,
+        after_id=after_id,
+        removed_bubbles=len(removed_ids),
+        note=f'Crop ภาพเป็น {nw}×{nh} px แล้ว{removed_msg}',
+    )
 
 
 @app.get('/api/{key}/txt')
@@ -1699,6 +1951,24 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'mask_cancel' and b:
             mask_sessions.pop((key, n, b.id), None)
             return dict(page=summary(p), has_preview=False, note='ยกเลิกการแก้ Mask แล้ว (ไม่บันทึกทับ)')
+        elif action == 'crop':
+            return _crop_page_in_place(key, n, pages, masks, d)
+        elif action == 'crop_undo':
+            hist = crop_history.get((key, n), {}).get('undo', [])
+            if not hist:
+                raise ValueError('ไม่มีประวัติ Crop ให้ย้อนกลับ')
+            snap = hist.pop()
+            _apply_page_crop_snapshot(key, n, p, masks, snap)
+            save(key, '', pages, masks)
+            return dict(page=summary(p), restored=True, note='Undo: ย้อนการ Crop ภาพแล้ว')
+        elif action == 'crop_restore':
+            sid = str(d.get('snapshot_id') or '')
+            snap = crop_snapshots.get(sid)
+            if not snap or snap.get('key') != key or snap.get('n') != n:
+                raise ValueError('ไม่พบประวัติ Crop สำหรับคืนค่า')
+            _apply_page_crop_snapshot(key, n, p, masks, snap)
+            save(key, '', pages, masks)
+            return dict(page=summary(p), restored=True, note='คืนสภาพภาพสำเร็จ')
         elif action == 'clean':
             cleaner = get_cleaner()
             review = 0
@@ -1718,6 +1988,26 @@ def action(key: str, n: int, action: str, d: dict):
             raise ValueError('เลือกกรอบข้อความก่อนใช้คำสั่งนี้')
         save(key, '', pages, masks)
         return dict(page=summary(p), note=note, **extra_out)
+
+
+@app.post('/api/pages/{page_id}/crop')
+def crop_page_by_id(page_id: str, d: dict):
+    with lock:
+        candidate_keys = []
+        if d.get('key'):
+            candidate_keys.append(str(d['key']))
+        else:
+            with closing(store()) as db:
+                candidate_keys = [row[0] for row in db.execute('SELECT id FROM projects ORDER BY rowid DESC')]
+        for proj_key in candidate_keys:
+            try:
+                pages, masks = load(proj_key)
+            except Exception:
+                continue
+            for idx, pg in enumerate(pages):
+                if pg.id == page_id:
+                    return _crop_page_in_place(proj_key, idx, pages, masks, d)
+        raise HTTPException(404, 'ไม่พบหน้าที่ต้องการ Crop')
 
 
 def _unique_path(folder: Path, stem: str, suffix: str) -> Path:

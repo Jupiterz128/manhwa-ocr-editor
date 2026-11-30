@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), el=(tag,txt)=>Object.assign(document.createElement(tag),{textContent:txt??''});
 const btn=(text,fn)=>{let b=el('button',text);b.onclick=()=>run(fn);return b};
-let key='',pages=[],fonts=[],availableFonts=[],fontPresets={},presetsVersion=0,presetsLoadPromise=null,selectedPreset=localStorage.getItem('studio-preset')||'',n=0,id='',view='original',zoom=1,move=false,drawFrame=false,maskEdit=false,maskPreviewOn=false,hasMaskPreview=false,prevView='clean',prevMove=false,compareOriginal=false,origImgKey='',erase=false,revision=0,busy=false,jsonPath='';
+let key='',pages=[],fonts=[],availableFonts=[],fontPresets={},presetsVersion=0,presetsLoadPromise=null,selectedPreset=localStorage.getItem('studio-preset')||'',n=0,id='',view='original',zoom=1,move=false,drawFrame=false,maskEdit=false,maskPreviewOn=false,hasMaskPreview=false,prevView='clean',prevMove=false,compareOriginal=false,origImgKey='',origVersion=0,cropMode=false,cropRect=null,cropRafId=0,cropBarFrame=0,erase=false,revision=0,busy=false,jsonPath='';
 let ocrLang=sessionStorage.getItem('studio-ocr-lang')||'ko+en';
 let ocrEngine=sessionStorage.getItem('studio-ocr-engine')||'rapid';
 const FRAME_OPTIONS=[
@@ -295,6 +295,7 @@ async function project(k,title){
  if(strokeModalOpen)closeStrokeModal(false);
  await flush();
  if(maskEdit)await cancelMaskEdit(true);
+ if(cropMode)cancelCropMode(true);
  let st=await api(k+'/state');key=k;localStorage.setItem('studio-project',k);pages=st.pages;
  if(Array.isArray(st.fonts)&&st.fonts.length){availableFonts=[...st.fonts];fonts=[...st.fonts]}
  jsonPath=st.json_path||'';
@@ -333,6 +334,7 @@ async function selectPage(i){
  if(strokeModalOpen)closeStrokeModal(false);
  await flush();
  if(maskEdit)await cancelMaskEdit(true);
+ if(cropMode)cancelCropMode(true);
  n=i;id=page().bubbles[0]?.id||'';drawFrame=false;compareOriginal=false;fit();refresh()
 }
 function selectBubble(i){
@@ -457,12 +459,12 @@ function updateCursor(e,immediate=false){
 }
 function preloadOriginalImage(){
  if(!page()||!key)return;
- const origKey=key+':'+n;
+ const origKey=key+':'+n+':'+origVersion;
  if(origImgKey===origKey)return;
  origImgKey=origKey;
  const origEl=$('artOrig');
  if(!origEl)return;
- origEl.src='/api/'+key+'/image/'+n+'?v=orig&view=original';
+ origEl.src='/api/'+key+'/image/'+n+'?v=orig'+origVersion+'&view=original';
  origEl.decode?.().catch(()=>{});
 }
 function syncCompareButton(){
@@ -478,7 +480,7 @@ function syncCompareButton(){
  $('overlay')?.classList.toggle('compare-mode',on);
 }
 function toggleCompareOriginal(){
- if(!page()||maskEdit)return;
+ if(!page()||maskEdit||cropMode)return;
  compareOriginal=!compareOriginal;
  preloadOriginalImage();
  syncCompareButton();
@@ -632,7 +634,7 @@ function syncFontOptions(force=false){
 }
 
 function textBarShouldShow(){
- return !maskEdit&&!drawFrame&&!compareOriginal&&move&&view==='thai'&&isTextTransform(bubble());
+ return !maskEdit&&!cropMode&&!drawFrame&&!compareOriginal&&move&&view==='thai'&&isTextTransform(bubble());
 }
 
 function syncTextBarValues(){
@@ -987,17 +989,148 @@ maskGrip.onpointermove=e=>{
  scheduleMaskBar()
 };
 maskGrip.onlostpointercapture=()=>{barDrag=null;scheduleMaskBar()};
-maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar()},{passive:true});
+const cropOverlay=$('cropOverlay'), cropBox=$('cropBox'), cropBar=$('cropBar'), cropSizeEl=$('cropSize');
+const cropShadeT=cropOverlay?.querySelector('.crop-shade-t');
+const cropShadeB=cropOverlay?.querySelector('.crop-shade-b');
+const cropShadeL=cropOverlay?.querySelector('.crop-shade-l');
+const cropShadeR=cropOverlay?.querySelector('.crop-shade-r');
+const MIN_CROP_PX=16;
+
+function renderCropOverlay(){
+ cropRafId=0;
+ if(!cropOverlay||!cropBox)return;
+ const p=page();
+ if(!cropMode||!p||!cropRect){
+  cropOverlay.hidden=true;
+  return;
+ }
+ cropOverlay.hidden=false;
+ const [x1,y1,x2,y2]=cropRect;
+ const W=p.width, H=p.height;
+ const sx1=x1*zoom, sy1=y1*zoom, sw=(x2-x1)*zoom, sh=(y2-y1)*zoom;
+ const totalW=W*zoom, totalH=H*zoom;
+ cropBox.style.transform='translate3d('+sx1.toFixed(2)+'px,'+sy1.toFixed(2)+'px,0)';
+ cropBox.style.width=Math.max(1,sw).toFixed(2)+'px';
+ cropBox.style.height=Math.max(1,sh).toFixed(2)+'px';
+ if(cropShadeT){
+  cropShadeT.style.left='0px';cropShadeT.style.top='0px';
+  cropShadeT.style.width=totalW.toFixed(2)+'px';cropShadeT.style.height=Math.max(0,sy1).toFixed(2)+'px';
+ }
+ if(cropShadeB){
+  cropShadeB.style.left='0px';cropShadeB.style.top=(sy1+sh).toFixed(2)+'px';
+  cropShadeB.style.width=totalW.toFixed(2)+'px';cropShadeB.style.height=Math.max(0,totalH-(sy1+sh)).toFixed(2)+'px';
+ }
+ if(cropShadeL){
+  cropShadeL.style.left='0px';cropShadeL.style.top=sy1.toFixed(2)+'px';
+  cropShadeL.style.width=Math.max(0,sx1).toFixed(2)+'px';cropShadeL.style.height=Math.max(0,sh).toFixed(2)+'px';
+ }
+ if(cropShadeR){
+  cropShadeR.style.left=(sx1+sw).toFixed(2)+'px';cropShadeR.style.top=sy1.toFixed(2)+'px';
+  cropShadeR.style.width=Math.max(0,totalW-(sx1+sw)).toFixed(2)+'px';cropShadeR.style.height=Math.max(0,sh).toFixed(2)+'px';
+ }
+ if(cropSizeEl){
+  const cw=Math.max(1,Math.round(x2-x1)), ch=Math.max(1,Math.round(y2-y1));
+  cropSizeEl.textContent=cw+' × '+ch+' px';
+ }
+}
+function scheduleCropRender(){
+ if(cropMode&&!cropRafId)cropRafId=requestAnimationFrame(renderCropOverlay);
+}
+function scheduleCropBar(){
+ if(cropBar&&cropMode&&!cropBarFrame)cropBarFrame=requestAnimationFrame(positionCropBar);
+}
+function positionCropBar(){
+ cropBarFrame=0;
+ if(!cropBar||!cropMode)return;
+ const vp=maskViewport.getBoundingClientRect();
+ const topEl=$('topBar');
+ const topBottom=topEl?topEl.getBoundingClientRect().bottom:(vp.top+44);
+ const w=cropBar.offsetWidth||300, h=cropBar.offsetHeight||36;
+ const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
+ const x=clamp(vp.left+(vp.width-w)/2,vp.left+8,vp.right-w-8);
+ const y=clamp(topBottom+8,vp.top+8,vp.bottom-h-56);
+ cropBar.style.transform='translate3d('+Math.round(x)+'px,'+Math.round(y)+'px,0)';
+ cropBar.classList.add('visible');
+}
+async function startCropMode(){
+ if(!page()){info('เปิดภาพก่อนใช้เครื่องมือ Crop');return}
+ cancelEyedropper();
+ releaseAltEyedropper();
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ await flush();
+ if(maskEdit)await cancelMaskEdit(true);
+ drawFrame=false;
+ compareOriginal=false;
+ cropMode=true;
+ cropRect=[0,0,page().width,page().height];
+ bars();
+ draw();
+ renderCropOverlay();
+ positionCropBar();
+ info('โหมด Crop — ลากจุดดึง 8 มุมหรือลากกรอบ แล้วกด Enter เพื่อยืนยัน (Esc ยกเลิก)');
+}
+function resetCropRect(){
+ if(!cropMode||!page())return;
+ cropRect=[0,0,page().width,page().height];
+ renderCropOverlay();
+ info('รีเซ็ตกรอบ Crop เต็มภาพแล้ว');
+}
+function cancelCropMode(silent=false){
+ if(!cropMode)return;
+ if(cropRafId){cancelAnimationFrame(cropRafId);cropRafId=0}
+ if(cropBarFrame){cancelAnimationFrame(cropBarFrame);cropBarFrame=0}
+ if(drag?.kind==='crop')drag=null;
+ cropMode=false;
+ cropRect=null;
+ document.body.classList.remove('crop-dragging');
+ cropBox?.classList.remove('dragging');
+ if(cropOverlay)cropOverlay.hidden=true;
+ if(cropBar){cropBar.classList.remove('visible');cropBar.inert=true}
+ bars();
+ draw();
+ if(!silent)info('ยกเลิกการ Crop แล้ว');
+}
+async function applyCropMode(){
+ if(!cropMode||!page()||!cropRect)return;
+ const p=page();
+ const x1=Math.max(0,Math.min(p.width-MIN_CROP_PX,Math.round(cropRect[0])));
+ const y1=Math.max(0,Math.min(p.height-MIN_CROP_PX,Math.round(cropRect[1])));
+ const x2=Math.max(x1+MIN_CROP_PX,Math.min(p.width,Math.round(cropRect[2])));
+ const y2=Math.max(y1+MIN_CROP_PX,Math.min(p.height,Math.round(cropRect[3])));
+ await withBusy(async()=>{
+  const res=await api(key+'/page/'+n+'/crop',{x:x1,y:y1,width:x2-x1,height:y2-y1});
+  cancelCropMode(true);
+  if(res&&res.page){
+   pages[n]=res.page;
+   if(!page()?.bubbles.some(b=>b.id===id))id=page()?.bubbles[0]?.id||'';
+   if(res.cropped&&res.before_id&&res.after_id){
+    const h=pageHistory();
+    h.undo.push({before:{cropSnapId:res.before_id},after:{cropSnapId:res.after_id},label:'การ Crop ภาพ'});
+    if(h.undo.length>60)h.undo.shift();
+    h.redo=[];
+    lastArrowPush={time:0,id:''};
+   }
+   origVersion++;origImgKey='';revision++;
+   refresh();
+   info(res.note||'Crop ภาพสำเร็จ');
+  }
+ },'กำลัง Crop ภาพ…');
+}
+
+maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
 const maskBarResize=new ResizeObserver(entries=>{
  for(const entry of entries)if(entry.target===maskViewport){
   const w=entry.contentRect.width+'px';
   maskBar.style.setProperty('--mask-canvas-width',w);
   if(textBar)textBar.style.setProperty('--mask-canvas-width',w);
+  if(cropBar)cropBar.style.setProperty('--mask-canvas-width',w);
  }
  scheduleMaskBar();
  scheduleTextBar();
+ scheduleCropBar();
 });
-maskBarResize.observe(maskViewport);maskBarResize.observe(maskBar);if(textBar)maskBarResize.observe(textBar);
+maskBarResize.observe(maskViewport);maskBarResize.observe(maskBar);if(textBar)maskBarResize.observe(textBar);if(cropBar)maskBarResize.observe(cropBar);
 
 let barsMounted=false;
 const viewButtons=new Map();
@@ -1026,10 +1159,18 @@ function bars(){
   $('maskToggle').hidden=!hasMaskPreview;
   $('maskToggle').textContent=maskPreviewOn?'สลับไปดู Mask (แก้เพิ่ม)':'สลับไปดู Preview';
  }
- document.querySelector('[data-cmd=move]')?.classList.toggle('active',move);
+ document.querySelector('[data-cmd=move]')?.classList.toggle('active',move&&!cropMode);
  document.querySelectorAll('[data-cmd=addFrame]').forEach(x=>x.classList.toggle('active',drawFrame));
  document.querySelector('[data-cmd=maskEdit]')?.classList.toggle('active',maskEdit);
+ document.querySelector('[data-cmd=cropMode]')?.classList.toggle('active',cropMode);
  $('viewport').classList.toggle('crosshair',drawFrame||maskEdit);
+ $('viewport').classList.toggle('crop-active',cropMode);
+ if(cropBar){
+  cropBar.inert=!cropMode;
+  if(!cropMode)cropBar.classList.remove('visible');
+  else scheduleCropBar();
+ }
+ if(!cropMode&&cropOverlay)cropOverlay.hidden=true;
  $('eraser').classList.toggle('active',erase);$('brush').classList.toggle('active',!erase);
  syncCompareButton();
  updateTextBarVisibility();
@@ -1117,7 +1258,15 @@ function pushStyleHistory(before,after,label='การปรับ Layer Style'
 }
 async function applyTransformSnap(snap,toastMsg){
  if(!snap||!page())return;
+ if(cropMode)cancelCropMode(true);
  await flush();
+ if(snap.cropSnapId){
+  const res=await api(key+'/page/'+n+'/crop_restore',{snapshot_id:snap.cropSnapId});
+  pages[n]=res.page;
+  if(!page()?.bubbles.some(b=>b.id===id))id=page()?.bubbles[0]?.id||'';
+  origVersion++;origImgKey='';revision++;
+  refresh();info(toastMsg);return;
+ }
  if(snap.fonts){
   const res=await api(key+'/page/'+n+'/page_font',{fonts:snap.fonts});
   pages[n]=res.page;revision++;image();inspect();sidebar();draw();syncTextBarValues();info(toastMsg);return
@@ -1692,7 +1841,10 @@ function updateOverlaySelection(prevId,nextId){
 }
 function draw(){
  const p=page();if(!p)return;let st=$('stage'),w=p.width*zoom,h=p.height*zoom;
- st.style.width=w+'px';st.style.height=h+'px';st.style.marginTop=Math.max(0,($('viewport').clientHeight-h)/2)+'px';$('percent').textContent=Math.round(zoom*100)+'%';
+ st.style.width=w+'px';st.style.height=h+'px';
+ const padV=cropMode?172:0;
+ st.style.marginTop=Math.max(0,($('viewport').clientHeight-padV-h)/2)+'px';
+ $('percent').textContent=Math.round(zoom*100)+'%';
  let ov=$('overlay');ov.replaceChildren();
  const showText=!maskEdit&&(view==='thai'||compareOriginal);
  p.bubbles.forEach((b,idx)=>{
@@ -1730,6 +1882,7 @@ function draw(){
  syncCompareButton();
  scheduleMaskBar();
  scheduleTextBar();
+ if(cropMode){renderCropOverlay();scheduleCropBar()}
  updateCoordInfo()
 }
 function fillSelect(node,values,v){node.replaceChildren(...values.map(x=>Array.isArray(x)?new Option(x[1],x[0]):new Option(x,x)));node.value=v}
@@ -2558,6 +2711,7 @@ async function deleteBubbleById(targetId){
 async function startMaskEdit(){
  cancelEyedropper();
  releaseAltEyedropper();
+ if(cropMode)cancelCropMode(true);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(!bubble()){info('เลือกกรอบข้อความก่อนแก้ Mask');return}
@@ -2708,6 +2862,22 @@ $('viewport').onpointerdown=e=>{
   }
  }
  let target=e.target.closest('.bubble');
+ if(cropMode&&page()&&cropRect){
+  if(e.button!==0)return;
+  const ch=e.target.closest('.crop-handle')?.dataset.cropHandle||'';
+  const inside=!!e.target.closest('#cropBox');
+  if(ch||inside){
+   const stRect=$('stage').getBoundingClientRect(),invZoom=1/zoom;
+   const startPt=[(e.clientX-stRect.left)*invZoom,(e.clientY-stRect.top)*invZoom];
+   drag={kind:'crop',handle:ch,startPt,startRect:[...cropRect],stageLeft:stRect.left,stageTop:stRect.top,invZoom,W:page().width,H:page().height};
+   cropBox?.classList.add('dragging');
+   document.body.classList.add('crop-dragging');
+   e.preventDefault();
+   $('viewport').setPointerCapture(e.pointerId);return;
+  }
+  drag={kind:'pan',p:[e.clientX,e.clientY],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop};
+  $('viewport').setPointerCapture(e.pointerId);return;
+ }
  if(maskEdit&&bubble()&&!(samplingPixel&&!spaceHeld)&&!drawFrame){
   if(e.button!==0)return;
   if(maskPreviewOn){
@@ -2756,6 +2926,27 @@ $('viewport').onpointerdown=e=>{
  $('viewport').setPointerCapture(e.pointerId)
 };
 $('viewport').onpointermove=e=>{
+ if(drag?.kind==='crop'){
+  const curX=(e.clientX-drag.stageLeft)*drag.invZoom;
+  const curY=(e.clientY-drag.stageTop)*drag.invZoom;
+  const dx=curX-drag.startPt[0], dy=curY-drag.startPt[1];
+  const W=drag.W, H=drag.H, h=drag.handle;
+  let [x1,y1,x2,y2]=drag.startRect;
+  if(!h){
+   const bw=x2-x1, bh=y2-y1;
+   const nx1=Math.max(0,Math.min(W-bw,x1+dx));
+   const ny1=Math.max(0,Math.min(H-bh,y1+dy));
+   x1=nx1;y1=ny1;x2=nx1+bw;y2=ny1+bh;
+  }else{
+   if(h.includes('w'))x1=Math.max(0,Math.min(x2-MIN_CROP_PX,x1+dx));
+   if(h.includes('e'))x2=Math.min(W,Math.max(x1+MIN_CROP_PX,x2+dx));
+   if(h.includes('n'))y1=Math.max(0,Math.min(y2-MIN_CROP_PX,y1+dy));
+   if(h.includes('s'))y2=Math.min(H,Math.max(y1+MIN_CROP_PX,y2+dy));
+  }
+  cropRect=[x1,y1,x2,y2];
+  scheduleCropRender();
+  return;
+ }
  if(drag?.kind==='maskPaint'){
   cursorPoint=[e.clientX,e.clientY];
   if(!cursorRafId)cursorRafId=requestAnimationFrame(syncCursorTransform);
@@ -2875,6 +3066,13 @@ $('viewport').onpointerup=e=>{
   return;
  }
  if(!drag)return;let d=drag;drag=null;
+ if(d.kind==='crop'){
+  cropBox?.classList.remove('dragging');
+  document.body.classList.remove('crop-dragging');
+  if(cropRafId){cancelAnimationFrame(cropRafId);cropRafId=0}
+  renderCropOverlay();
+  return;
+ }
  if(d.kind==='pan'){updateCursor();return}
  if(d.kind==='draw'){
   $('paint').width=1;
@@ -2921,6 +3119,14 @@ $('viewport').onpointerup=e=>{
 };
 $('viewport').onpointercancel=()=>{
  if(eyedropDrag){eyedropDrag=null;syncEyedropperUi();return}
+ if(drag?.kind==='crop'){
+  drag=null;
+  cropBox?.classList.remove('dragging');
+  document.body.classList.remove('crop-dragging');
+  if(cropRafId){cancelAnimationFrame(cropRafId);cropRafId=0}
+  renderCropOverlay();
+  return;
+ }
  if(drag?.kind==='maskPaint'){
   if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
   pendingPoints=[];
@@ -3586,8 +3792,8 @@ const commands={
  pipette:['ดูดสีพื้นจากภาพ',()=>{if(maskEdit){samplingPixel=true;info('คลิกบนภาพเพื่อเลือกสีพื้นต้นฉบับ')}} ,''],
  batchMask:['2 Mask ทุกหน้า',()=>batch('mask',{},'original'),'2'],
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
- move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม)',async()=>{if(maskEdit)await cancelMaskEdit(true);drawFrame=false;move=!move;if(move&&bubble()?.translation?.trim()){view='thai';image()}bars();draw()},'V'],
- addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)await cancelMaskEdit(true);move=false;drawFrame=!drawFrame;bars();draw();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'')},'N'],
+ move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม)',async()=>{if(maskEdit)await cancelMaskEdit(true);if(cropMode)cancelCropMode(true);drawFrame=false;move=!move;if(move&&bubble()?.translation?.trim()){view='thai';image()}bars();draw()},'V'],
+ addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)await cancelMaskEdit(true);if(cropMode)cancelCropMode(true);move=false;drawFrame=!drawFrame;bars();draw();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'')},'N'],
  deleteFrame:['ลบกรอบที่เลือก',()=>{if(!bubble()){info('เลือกกรอบก่อนลบ');return}return deleteBubbleById(id)},'Del'],
  rapidBubble:['RapidOCR ช่องนี้',()=>{if(!bubble()){info('เลือกกรอบข้อความก่อนอ่าน RapidOCR');return}return command('ocr_bubble',false,{lang:ocrLang})},''],
  applyPreset:['จัดฟอนต์ตามโปรไฟล์',applyFontPreset,''],
@@ -3600,6 +3806,10 @@ const commands={
  maskPreview:['Preview Clean รายช่อง',()=>previewMaskEdit(),''],
  maskApply:['บันทึกผล Clean (ตกลง)',applyMaskEdit,''],
  maskCancel:['ยกเลิกแก้ Mask',()=>cancelMaskEdit(),'Esc'],
+ cropMode:['Crop ตัดขอบภาพสไตล์ Photoshop',()=>cropMode?cancelCropMode():startCropMode(),'C'],
+ cropReset:['รีเซ็ตกรอบ Crop เต็มภาพ',resetCropRect,''],
+ cropApply:['ยืนยัน Crop ภาพ',applyCropMode,'Enter'],
+ cropCancel:['ยกเลิก Crop ภาพ',()=>cancelCropMode(),'Esc'],
  txtModal:['ส่งออก / นำเข้าคำแปล TXT',openTxtModal,'T'],
  saveJson:['บันทึกโปรเจกต์ JSON',()=>saveProjectJson(false),'Ctrl+S'],
  saveJsonAs:['บันทึกโปรเจกต์ JSON เป็นไฟล์ใหม่ (Save As)',()=>saveProjectJson(true),'Ctrl+Shift+S'],
@@ -3815,7 +4025,7 @@ $('eraser').onclick=()=>{erase=true;bars()};
 $('radius').oninput=()=>{$('radiusValue').value=$('radius').value;updateCursor()};
 $('maskToggle').onclick=()=>{if(!hasMaskPreview)return;maskPreviewOn=!maskPreviewOn;if(!maskPreviewOn&&restoreLocalMaskDraft()){bars();updateCursor();return}image();bars()};
 const KEY_TO_CODE={
- v:'KeyV',m:'KeyM',n:'KeyN',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
+ v:'KeyV',m:'KeyM',n:'KeyN',c:'KeyC',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
  '0':'Digit0','1':'Digit1','2':'Digit2','3':'Digit3',
  '[':'BracketLeft',']':'BracketRight','=':'Equal','-':'Minus','+':'NumpadAdd',
  ' ':'Space',tab:'Tab',delete:'Delete',backspace:'Backspace',escape:'Escape',enter:'Enter',
@@ -3829,6 +4039,7 @@ const SINGLE_KEY_COMMANDS={
  KeyV:'move',
  KeyN:'addFrame',
  KeyM:'maskEdit',
+ KeyC:'cropMode',
  KeyT:'txtModal',
  Digit0:'fit',
  Numpad0:'fit',
@@ -3875,6 +4086,7 @@ document.onkeydown=e=>{
  if(mod&&!e.altKey&&code==='KeyS'){e.preventDefault();run(()=>saveProjectJson(e.shiftKey));return}
  if($('dialog').open)return;
  if(code==='Escape'){
+  if(cropMode){e.preventDefault();cancelCropMode();return}
   if(drawFrame){e.preventDefault();drawFrame=false;bars();draw();info('');return}
   if(maskEdit){e.preventDefault();run(()=>cancelMaskEdit());return}
  }
@@ -3883,8 +4095,11 @@ document.onkeydown=e=>{
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
  if(editing)return;
+ if(cropMode&&!mod&&!e.altKey&&(code==='Enter'||code==='NumpadEnter')){
+  e.preventDefault();run(applyCropMode);return;
+ }
  if(code==='Tab'&&!mod&&!e.altKey&&!e.shiftKey){
-  if(!gradModalOpen&&!strokeModalOpen&&page()&&!maskEdit){
+  if(!gradModalOpen&&!strokeModalOpen&&page()&&!maskEdit&&!cropMode){
    e.preventDefault();
    if(!e.repeat)toggleCompareOriginal();
    return;
@@ -3897,7 +4112,7 @@ document.onkeydown=e=>{
   if(code==='KeyZ'&&!e.shiftKey){e.preventDefault();run(maskEdit?undoMaskEdit:performUndo);return}
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
- if(code==='Delete'&&!mod&&!e.altKey){e.preventDefault();run(commands.deleteFrame[1]);return}
+ if(code==='Delete'&&!mod&&!e.altKey){if(!cropMode){e.preventDefault();run(commands.deleteFrame[1])}return}
  if(maskEdit&&!mod&&!e.altKey&&(code==='BracketLeft'||code==='BracketRight')){
   e.preventDefault();
   const r=$('radius');
@@ -3908,9 +4123,10 @@ document.onkeydown=e=>{
   }
   return;
  }
+ if(code==='KeyC'&&(strokeModalOpen||gradModalOpen))return;
  let c=SINGLE_KEY_COMMANDS[code];
  if(c&&!mod&&!e.altKey){e.preventDefault();run(commands[c][1]);return}
- if(move&&!maskEdit&&bubble()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
+ if(move&&!maskEdit&&!cropMode&&bubble()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
   e.preventDefault();
   let before=captureTransform(bubble());
   let dx=({ArrowLeft:-1,ArrowRight:1}[code]||0)*(e.shiftKey?5:1),dy=({ArrowUp:-1,ArrowDown:1}[code]||0)*(e.shiftKey?5:1);
