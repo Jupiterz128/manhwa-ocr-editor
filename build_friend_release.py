@@ -124,6 +124,7 @@ REQUIREMENTS_FRIEND_TXT = """# Manhwa OCR Editor 4.0 — Desktop Friend Edition
 # PyTorch (CUDA or CPU) is installed separately by ติดตั้งครั้งแรก.bat.
 Pillow>=10.4,<13
 numpy>=1.26,<3
+opencv-python==4.11.0.86
 opencv-python-headless==4.11.0.86
 requests>=2.32,<3
 fastapi>=0.115,<1
@@ -219,17 +220,49 @@ if __name__ == '__main__':
 '''
 
 INSTALL_FIRST_TIME_BAT = """@echo off
-setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
-cd /d "%~dp0"
+setlocal EnableExtensions
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "APP_DIR=%~dp0"
+cd /d "%APP_DIR%"
+if errorlevel 1 (
+  echo [ผิดพลาด] ไม่สามารถเข้าถึงโฟลเดอร์โปรแกรมได้
+  echo กรุณาย้ายโฟลเดอร์โปรแกรมไปไว้ในโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR แล้วลองใหม่อีกครั้ง
+  pause
+  exit /b 1
+)
 
 echo ========================================================================
 echo   Manhwa OCR Editor 4.0 — ติดตั้งครั้งแรกอัตโนมัติ (Auto GPU / CPU)
 echo ========================================================================
 echo.
 
-set "VENV_PY=%~dp0.venv\\Scripts\\python.exe"
-set "UV_EXE=%~dp0.tools\\uv\\uv.exe"
+set "HAS_NON_ASCII=0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "if ([string](Get-Location).Path -match '[^\\x00-\\x7F]') { exit 2 } else { exit 0 }" >nul 2>&1
+if errorlevel 2 set "HAS_NON_ASCII=1"
+if not "%HAS_NON_ASCII%"=="1" goto :path_ok
+echo ========================================================================
+echo   [คำเตือน] ตรวจพบอักขระที่ไม่ใช่ภาษาอังกฤษ (เช่น ภาษาไทย) ในชื่อโฟลเดอร์:
+echo   %CD%
+echo   ไลบรารี Python / OpenCV / AI บน Windows อาจติดตั้งไม่สมบูรณ์หรือทำงานผิดพลาดได้
+echo   แนะนำอย่างยิ่งให้ย้ายโฟลเดอร์โปรแกรมไปไว้ในโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR
+echo   แล้วค่อยรัน "ติดตั้งครั้งแรก.bat" ใหม่อีกครั้ง
+echo ========================================================================
+echo.
+set "CONTINUE_NON_ASCII="
+set /p "CONTINUE_NON_ASCII=ต้องการติดตั้งต่อในโฟลเดอร์นี้หรือไม่? (พิมพ์ Y แล้วกด Enter เพื่อทำต่อ, กด Enter เพื่อหยุดและย้ายโฟลเดอร์): "
+if /I not "%CONTINUE_NON_ASCII%"=="Y" (
+  echo ยกเลิกการติดตั้ง — กรุณาย้ายโฟลเดอร์ไปไว้ที่ D:\\ManhwaOCR แล้วรัน "ติดตั้งครั้งแรก.bat" ใหม่ครับ
+  pause
+  exit /b 1
+)
+echo.
+
+:path_ok
+setlocal EnableDelayedExpansion
+set "VENV_PY=.\\.venv\\Scripts\\python.exe"
+set "UV_EXE=.\\.tools\\uv\\uv.exe"
 set "USE_UV=0"
 
 if exist "%VENV_PY%" (
@@ -237,7 +270,7 @@ if exist "%VENV_PY%" (
   goto :venv_ready
 )
 
-echo [1/6] กำลังค้นหา Python 3.10 - 3.12 (64-bit) ในเครื่อง...
+echo [1/6] กำลังค้นหา Python 3.10 - 3.12 ^(64-bit^) ในเครื่อง...
 set "SYS_PY="
 for %%V in (3.11 3.12 3.10) do (
   if not defined SYS_PY (
@@ -262,7 +295,7 @@ if defined SYS_PY (
 echo ไม่พบ Python 3.10 - 3.12 ในเครื่อง — กำลังดาวน์โหลด uv แบบพกพาอัตโนมัติ ^(ไม่ต้องลง Python เอง^)...
 if not exist "%UV_EXE%" (
   powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$ErrorActionPreference='Stop'; $dir=Join-Path $PWD '.tools\\uv'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip=Join-Path $dir 'uv.zip'; Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $dir -Force; Remove-Item $zip -Force"
+    "$ErrorActionPreference='Stop'; $dir=Join-Path (Get-Location).Path '.tools\\uv'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip=Join-Path $dir 'uv.zip'; Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $dir -Force; Remove-Item $zip -Force"
   if errorlevel 1 (
     echo [ผิดพลาด] ดาวน์โหลด uv ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่อีกครั้ง
     pause
@@ -280,7 +313,7 @@ set "USE_UV=1"
 
 :venv_ready
 if not exist "%VENV_PY%" (
-  echo [ผิดพลาด] ไม่พบ .venv\\Scripts\\python.exe หลังสร้างสภาพแวดล้อม
+  echo [ผิดพลาด] ไม่พบ .\\.venv\\Scripts\\python.exe หลังสร้างสภาพแวดล้อม
   pause
   exit /b 1
 )
@@ -298,6 +331,10 @@ if not errorlevel 1 (
 
 echo.
 echo [3/6] กำลังอัปเดต pip และติดตั้ง PyTorch...
+"%VENV_PY%" -m pip --version >nul 2>&1
+if errorlevel 1 (
+  "%VENV_PY%" -m ensurepip --upgrade
+)
 "%VENV_PY%" -m pip install --upgrade pip
 if "!HAS_NVIDIA!"=="1" (
   "%VENV_PY%" -m pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
@@ -312,7 +349,7 @@ if errorlevel 1 (
 
 echo.
 echo [4/6] กำลังติดตั้งไลบรารีพื้นฐานสำหรับ Desktop App ^(OCR / Clean / ฟอนต์ / Export PSD^)...
-"%VENV_PY%" -m pip install --no-cache-dir -r requirements_friend.txt
+"%VENV_PY%" -m pip install --no-cache-dir -r "requirements_friend.txt"
 if errorlevel 1 (
   echo [ผิดพลาด] ติดตั้งไลบรารีใน requirements_friend.txt ไม่สำเร็จ
   pause
@@ -345,13 +382,24 @@ if "!EDGE_FOUND!"=="1" (
 
 echo.
 echo [6/6] กำลังตรวจสอบความสมบูรณ์และดาวน์โหลดโมเดล AI พื้นฐาน...
-"%VENV_PY%" check_installation.py
+"%VENV_PY%" "check_installation.py"
 if errorlevel 1 (
   echo [ผิดพลาด] ไฟล์โปรแกรมไม่ครบ กรุณาแตกไฟล์ ZIP ใหม่ทั้งหมด
   pause
   exit /b 1
 )
-"%VENV_PY%" prepare_friend_models.py
+"%VENV_PY%" "prepare_friend_models.py"
+
+echo.
+echo กำลังตรวจสอบไลบรารีหลัก ^(cv2, fastapi, webview^) ใน .venv...
+.\\.venv\\Scripts\\python.exe -c "import cv2, fastapi, webview"
+if errorlevel 1 (
+  echo [ผิดพลาด] ตรวจสอบไลบรารีหลักไม่ผ่าน ^(cv2 / fastapi / webview^) — การติดตั้งยังไม่สมบูรณ์
+  echo แนะนำให้ย้ายโฟลเดอร์ไปไว้ในโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR ลบโฟลเดอร์ .venv แล้วรัน "ติดตั้งครั้งแรก.bat" ใหม่อีกครั้ง
+  pause
+  exit /b 1
+)
+echo ยืนยันไลบรารีหลัก ^(cv2, fastapi, webview^) พร้อมใช้งานเรียบร้อย!
 
 echo.
 echo ========================================================================
@@ -363,29 +411,43 @@ exit /b 0
 """
 
 OPEN_APP_BAT = """@echo off
-setlocal EnableExtensions
 chcp 65001 >nul
+setlocal EnableExtensions
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
-
-if not exist ".venv\\Scripts\\python.exe" (
-  echo ยังไม่ได้ติดตั้งสภาพแวดล้อมของโปรแกรม
-  echo กรุณาดับเบิลคลิกไฟล์ "ติดตั้งครั้งแรก.bat" ก่อนใช้งานครั้งแรกครับ
+if errorlevel 1 (
+  echo [ผิดพลาด] ไม่สามารถเข้าถึงโฟลเดอร์โปรแกรมได้
+  echo กรุณาย้ายโฟลเดอร์โปรแกรมไปไว้ในโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR แล้วลองใหม่อีกครั้ง
   pause
   exit /b 1
 )
 
-.venv\\Scripts\\python.exe check_installation.py
+if not exist ".\\.venv\\Scripts\\python.exe" (
+  echo ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน
+  pause
+  exit /b 1
+)
+
+.\\.venv\\Scripts\\python.exe -c "import cv2, fastapi, webview" >nul 2>&1
+if errorlevel 1 (
+  echo ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน
+  pause
+  exit /b 1
+)
+
+.\\.venv\\Scripts\\python.exe "check_installation.py"
 if errorlevel 1 (
   pause
   exit /b 1
 )
 
-.venv\\Scripts\\python.exe web_api.py
+.\\.venv\\Scripts\\python.exe "web_api.py"
 if errorlevel 1 pause
 exit /b %ERRORLEVEL%
 """
 
-QUICKSTART_TXT = """1. แตกไฟล์ ZIP ทั้งหมดลงโฟลเดอร์ใหม่ แล้วดับเบิลคลิก "ติดตั้งครั้งแรก.bat" (โปรแกรมจะสร้าง .venv และเลือกติดตั้งรุ่น GPU หรือ CPU ให้อัตโนมัติ ไม่ต้องลง Python เอง)
+QUICKSTART_TXT = """1. แตกไฟล์ ZIP ทั้งหมดลงโฟลเดอร์ใหม่ (แนะนำโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR) แล้วดับเบิลคลิก "ติดตั้งครั้งแรก.bat" (โปรแกรมจะสร้าง .venv และเลือกติดตั้งรุ่น GPU หรือ CPU ให้อัตโนมัติ ไม่ต้องลง Python เอง)
 2. เมื่อติดตั้งเสร็จ ให้ดับเบิลคลิก "เปิดโปรแกรม.bat" เพื่อเปิดหน้าต่าง Manhwa OCR Editor 4.0 แบบเต็มจอ
 3. ลากภาพการ์ตูนหรือไฟล์ .mtp/.json เข้าหน้าต่าง แล้วใช้ 1 OCR -> 2 Mask -> 3 Clean -> จัดฟอนต์ -> Export PSD ได้ครบทุกอย่างโดยไม่ต้องใส่ API Key
 4. สำหรับจอโน้ตบุ๊กขนาดเล็ก กดปุ่ม ◧ / ◨ หรือแถบ ‹ / › เพื่อพับแผงซ้าย-ขวา และกดปุ่ม ⚙ มุมบนขวาเพื่อปรับขนาด UI (85% / 90% / 100%) ได้ทันที

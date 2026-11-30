@@ -1,7 +1,9 @@
 import json
 import os
 import py_compile
+import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -164,21 +166,100 @@ class FriendReleaseBuilderTests(unittest.TestCase):
 
             install_bat = (extracted / 'ติดตั้งครั้งแรก.bat').read_text(encoding='utf-8')
             self.assertIn('chcp 65001', install_bat)
+            self.assertIn('PYTHONUTF8=1', install_bat)
             self.assertIn('nvidia-smi', install_bat)
             self.assertIn('cu124', install_bat)
             self.assertIn('msedge.exe', install_bat)
             self.assertIn('uv', install_bat)
             self.assertIn('prepare_friend_models.py', install_bat)
-            self.assertNotIn('diffusers', (extracted / 'requirements_friend.txt').read_text(encoding='utf-8').lower())
+            self.assertIn(r'D:\ManhwaOCR', install_bat)
+            self.assertIn(r'.\.venv\Scripts\python.exe -c "import cv2, fastapi, webview"', install_bat)
+
+            req_txt = (extracted / 'requirements_friend.txt').read_text(encoding='utf-8')
+            req_low = req_txt.lower()
+            self.assertNotIn('diffusers', req_low)
+            for pkg in (
+                'opencv-python==',
+                'opencv-python-headless==',
+                'pillow',
+                'numpy',
+                'fastapi',
+                'uvicorn',
+                'python-multipart',
+                'pywebview',
+                'requests',
+                'rapidocr',
+                'onnxruntime',
+                'easyocr',
+                'fonttools',
+                'pythainlp',
+                'transformers',
+                'safetensors',
+                'ultralytics',
+                'playwright',
+                'google-genai',
+            ):
+                self.assertIn(pkg, req_low, f'Missing {pkg} in requirements_friend.txt')
 
             open_bat = (extracted / 'เปิดโปรแกรม.bat').read_text(encoding='utf-8')
             self.assertIn('chcp 65001', open_bat)
+            self.assertIn('PYTHONUTF8=1', open_bat)
             self.assertIn('web_api.py', open_bat)
+            self.assertIn(r'.\.venv\Scripts\python.exe', open_bat)
+            self.assertIn('ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน', open_bat)
+            # Must NEVER fall back to bare system `python` or `py`
+            for line in open_bat.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.lower().startswith(('echo', 'rem', '::')):
+                    continue
+                self.assertIsNone(
+                    re.match(r'^(python|py)(\.exe)?\b', stripped, flags=re.IGNORECASE),
+                    f'เปิดโปรแกรม.bat must not fall back to system python: {line}',
+                )
 
             guide = (extracted / 'วิธีใช้งานเบื้องต้น.txt').read_text(encoding='utf-8').strip().splitlines()
             self.assertEqual(len(guide), 5)
 
             py_compile.compile(str(extracted / 'prepare_friend_models.py'), doraise=True)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows batch execution test')
+    def test_batch_scripts_handle_thai_folder_and_missing_venv_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_zip = Path(tmp) / 'ManhwaOCREditor_Friend.zip'
+            bfr.build_friend_release(output_zip=out_zip)
+            thai_dir = Path(tmp) / 'ตูน_ManhwaOCR'
+            with zipfile.ZipFile(out_zip, 'r') as zf:
+                zf.extractall(thai_dir)
+
+            # 1) เปิดโปรแกรม.bat without .venv must NOT fall back to system python and must print Thai warning
+            open_bat = thai_dir / 'เปิดโปรแกรม.bat'
+            res_open = subprocess.run(
+                ['cmd.exe', '/c', str(open_bat)],
+                input='\r\n',
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=20,
+            )
+            self.assertNotEqual(res_open.returncode, 0)
+            self.assertIn('ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน', res_open.stdout)
+            self.assertNotIn('ModuleNotFoundError', res_open.stdout + res_open.stderr)
+
+            # 2) ติดตั้งครั้งแรก.bat inside Thai folder must warn and recommend D:\ManhwaOCR (pressing Enter aborts safely)
+            install_bat = thai_dir / 'ติดตั้งครั้งแรก.bat'
+            res_install = subprocess.run(
+                ['cmd.exe', '/c', str(install_bat)],
+                input='\r\n\r\n',
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=20,
+            )
+            self.assertNotEqual(res_install.returncode, 0)
+            self.assertIn('คำเตือน', res_install.stdout)
+            self.assertIn(r'D:\ManhwaOCR', res_install.stdout)
 
     def test_dist_is_gitignored_and_real_dist_zip_is_verified(self):
         gitignore = (Path(__file__).resolve().parents[1] / '.gitignore').read_text(encoding='utf-8')
