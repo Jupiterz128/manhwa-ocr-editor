@@ -130,6 +130,13 @@ _SECONDARY_PUNCT={
 }
 _THAI_UPPER=frozenset('\u0e31\u0e34\u0e35\u0e36\u0e37\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d')
 _THAI_LOWER=frozenset('\u0e38\u0e39\u0e3a')
+_STICKY_TRAILING_CHARS=frozenset('?!~….,:;ๆฯ)]}”’—-–―～〜？！：；，。、）】」』')
+_AMBIGUOUS_QUOTE_CHARS=frozenset('"\'')
+_STICKY_OPENING_CHARS=frozenset('([{“‘（【「『')
+_THAI_DEPENDENT_START=frozenset(
+    '\u0e30\u0e31\u0e32\u0e33\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e3a'
+    '\u0e45\u0e46\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d\u0e4e'
+)
 
 _SYSTEM_RE=re.compile(
     r'(?:\b(?:STATUS|STATE|LEVEL|LV\.?\s*\d|HP\s*[:/]|MP\s*[:/]|SP\s*[:/]|EXP\b|'
@@ -1898,7 +1905,8 @@ def _bubble_interior_region(image,bubble,page_bubbles=()):
         else:safe[:,:]=255
         return rbox,safe,False
     seg_out=BUBBLE_SEGMENTER.segment_bubble(image,bubble.box,margin=6)
-    if seg_out is None and getattr(bubble,'engine','')=='MTP':
+    engine_name=getattr(bubble,'engine','')
+    if seg_out is None and engine_name in ('MTP','PSD'):
         seg_out=_mtp_enclosed_body(image,bubble.box)
     if seg_out is not None:
         rbox,safe=seg_out
@@ -1907,6 +1915,13 @@ def _bubble_interior_region(image,bubble,page_bubbles=()):
     else:
         region=prepare_region(image,bubble,margin=6)
         rbox=region.box;safe=region.safe.copy();found=bool(region.boundary_found)
+        if not found and bw<image.width*0.50 and bh<image.height*0.50:
+            recovered=_mtp_enclosed_body(image,bubble.box)
+            if recovered is not None:
+                rbox,safe=recovered
+                safe=_anchor_lobe(safe,((bx0+bx1)/2-rbox[0],(by0+by1)/2-rbox[1]))
+                seg_out=recovered
+                found=True
 
     yy,xx=np.indices(safe.shape)
     gx=xx+rbox[0];gy=yy+rbox[1]
@@ -1918,14 +1933,17 @@ def _bubble_interior_region(image,bubble,page_bubbles=()):
         hull_a=max(1.0,float(cv2.contourArea(cv2.convexHull(contour))))
         solidity=c_area/hull_a
         not_touching=(x>0 and y>0 and x+cw<safe.shape[1] and y+ch<safe.shape[0])
+        max_cw=min(image.width*0.85,max(bw*3.5,420.0))
+        max_ch=min(image.height*0.85,max(bh*4.5,480.0))
         expand=bool(not_touching and solidity>=0.72 and
-                    bw*bh*0.55<=c_area<=bw*bh*2.85 and cw<=bw*1.75 and ch<=bh*1.75)
+                    bw*bh*0.55<=c_area<=bw*bh*12.0 and cw<=max_cw and ch<=max_ch)
     if not expand and seg_out is None:
         safe[(gx<bx0)|(gx>=bx1)|(gy<by0)|(gy>=by1)]=0
     if found and np.count_nonzero(safe)<bw*bh*.20:
         found=False
         safe[:]=0
-        safe[(gx>=bx0+10)&(gx<bx1-10)&(gy>=by0+10)&(gy<by1-10)]=255
+        fb_pad=min(8,max(2,int(min(bw,bh)*0.08)))
+        safe[(gx>=bx0+fb_pad)&(gx<bx1-fb_pad)&(gy>=by0+fb_pad)&(gy<by1-fb_pad)]=255
     narration=not found and bw/max(1,bh)>2.8
     if not found and not narration:
         rx=max(1.0,bw/2.0);ry=max(1.0,bh/2.0)
@@ -1964,7 +1982,7 @@ def text_box(image,bubble,alternatives=False):
     rbox,safe,found=_bubble_interior_region(image,bubble)
     boxes=[]
     for x0,y0,x1,y1 in centered_rectangle(safe,alternatives=True):
-        padx=max(3,round((x1-x0)*.06));pady=max(3,round((y1-y0)*.06))
+        padx=max(2,round((x1-x0)*.04));pady=max(2,round((y1-y0)*.04))
         box=[x0+rbox[0]+padx,y0+rbox[1]+pady,x1+rbox[0]-padx,y1+rbox[1]-pady]
         if box[2]-box[0]>=12 and box[3]-box[1]>=12:boxes.append(box)
     if not boxes:
@@ -1975,42 +1993,173 @@ def text_box(image,bubble,alternatives=False):
     return (boxes if alternatives else max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))),found
 
 
-def wrap_text(text,width,renderer):
+def _base_char_count(text):
+    import unicodedata
+    return sum(
+        1 for ch in (text or '')
+        if not ch.isspace()
+        and not unicodedata.combining(ch)
+        and unicodedata.category(ch) not in ('Mn','Mc')
+    )
+
+
+def _merge_sticky_tokens(raw_tokens):
+    """Merge Thai trailing punctuation, dependent vowels, and opening brackets/quotes
+    so punctuation is never orphaned at the start or end of a wrapped line."""
+    tokens=[t for t in raw_tokens if t]
+    merged=[]
+    pending_open=''
+    n=len(tokens)
+    for idx,tok in enumerate(tokens):
+        if tok.isspace():
+            if pending_open:
+                pending_open+=tok
+            else:
+                merged.append(tok)
+            continue
+
+        has_next_word=any(not t.isspace() for t in tokens[idx+1:])
+
+        # Strict opening brackets/quotes always glue to the following token.
+        if all(ch in _STICKY_OPENING_CHARS for ch in tok):
+            if has_next_word:
+                pending_open+=tok
+                continue
+            if merged:
+                merged[-1]+=tok
+            else:
+                merged.append(tok)
+            continue
+
+        # Ambiguous straight quotes (' or "): opening at start/after space/after open bracket,
+        # otherwise closing (sticky trailing).
+        if all(ch in _AMBIGUOUS_QUOTE_CHARS for ch in tok):
+            prev_is_boundary=(
+                not merged
+                or merged[-1].isspace()
+                or merged[-1][-1] in _STICKY_OPENING_CHARS
+            )
+            if prev_is_boundary and has_next_word:
+                pending_open+=tok
+                continue
+
+        is_all_trailing=all(ch in _STICKY_TRAILING_CHARS or ch in _AMBIGUOUS_QUOTE_CHARS for ch in tok)
+        is_trailing=(
+            is_all_trailing
+            or tok[0] in _THAI_DEPENDENT_START
+            or tok[0] in _STICKY_TRAILING_CHARS
+        )
+
+        # Leading punctuation at the very start of a paragraph (e.g. '...ไม่จริงน่า', '- ข้อหนึ่ง')
+        # glues forward so it never strands alone on line 1.
+        if is_all_trailing and not merged and not pending_open and has_next_word:
+            pending_open+=tok
+            continue
+
+        if is_trailing and not pending_open and merged:
+            if merged[-1].isspace():
+                if len(merged)>=2:
+                    ws=merged.pop()
+                    merged[-1]+=ws+tok
+                else:
+                    merged[-1]+=tok
+            else:
+                merged[-1]+=tok
+            continue
+
+        if pending_open:
+            merged.append(pending_open+tok)
+            pending_open=''
+        else:
+            merged.append(tok)
+
+    if pending_open:
+        if merged:
+            merged[-1]+=pending_open
+        else:
+            merged.append(pending_open)
+    return merged
+
+
+def _tokenize_for_wrap(paragraph,width=None,renderer=None,*,force=False):
     try:from pythainlp.tokenize import word_tokenize,subword_tokenize
     except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
+    raw=word_tokenize(paragraph,engine='newmm',keep_whitespace=True)
+    merged=_merge_sticky_tokens(raw)
+    if width is None or renderer is None:
+        return merged
+    out=[]
+    for token in merged:
+        if token.isspace() or renderer.measure(token)[0]<=width:
+            out.append(token)
+            continue
+        # Never tear short words/exclamations (e.g. 'หาาา~?') into subwords during auto-fit;
+        # returning None lets the layout solver pick an appropriate font size instead.
+        if not force and _base_char_count(token)<=10:
+            return None
+        sub=_merge_sticky_tokens(subword_tokenize(token,engine='tcc'))
+        if not force and any(s.strip() and renderer.measure(s.strip())[0]>width for s in sub):
+            return None
+        out.extend(sub)
+    return out
+
+
+def _orphan_line_penalty(line,is_last=False):
+    n=_base_char_count(line)
+    if n<=1:
+        return 4.0 if is_last else 2.5
+    if n==2:
+        return 2.0 if is_last else 1.0
+    return 0.0
+
+
+def wrap_text(text,width,renderer,*,preserve_newlines=False):
+    if preserve_newlines and '\n' in text:
+        user_lines=[ln.strip() for ln in text.split('\n')]
+        for ln in user_lines:
+            if ln and renderer.measure(ln)[0]>width:
+                return None
+        return user_lines
     lines=[]
     for paragraph in text.split('\n'):
+        if not paragraph.strip():
+            lines.append('')
+            continue
+        parts=_tokenize_for_wrap(paragraph,width,renderer,force=False)
+        if parts is None:
+            return None
         current=''
-        for token in word_tokenize(paragraph,engine='newmm',keep_whitespace=True):
-            parts=[token] if renderer.measure(token)[0]<=width else subword_tokenize(token,engine='tcc')
-            for part in parts:
-                if renderer.measure(current+part)[0]<=width:current+=part
-                else:
-                    if current.strip():lines.append(current.rstrip())
-                    current=part.lstrip()
-                    if renderer.measure(current)[0]>width:return None
+        for part in parts:
+            if not current:
+                cand=part.lstrip()
+                if not cand:continue
+                if renderer.measure(cand)[0]>width:return None
+                current=cand
+            elif renderer.measure(current+part)[0]<=width:
+                current+=part
+            else:
+                if current.strip():lines.append(current.rstrip())
+                current=part.lstrip()
+                if current and renderer.measure(current)[0]>width:return None
         lines.append(current.rstrip())
     return lines
 
 
 def _force_wrap_text(text,width,renderer):
-    try:from pythainlp.tokenize import word_tokenize,subword_tokenize
-    except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
     width=max(24,int(width))
     lines=[]
     for paragraph in text.split('\n'):
         if not paragraph.strip():continue
+        parts=_tokenize_for_wrap(paragraph,width,renderer,force=True)
         current=''
-        for token in word_tokenize(paragraph,engine='newmm',keep_whitespace=True):
-            parts=[token] if renderer.measure(token)[0]<=width else subword_tokenize(token,engine='tcc')
-            for part in parts:
-                if not current:
-                    current=part.lstrip()
-                elif renderer.measure(current+part)[0]<=width:
-                    current+=part
-                else:
-                    if current.strip():lines.append(current.rstrip())
-                    current=part.lstrip()
+        for part in parts:
+            if not current:
+                current=part.lstrip()
+            elif renderer.measure(current+part)[0]<=width:
+                current+=part
+            else:
+                if current.strip():lines.append(current.rstrip())
+                current=part.lstrip()
         if current.strip():lines.append(current.rstrip())
     return lines or [text.strip()]
 
@@ -2031,10 +2180,8 @@ def manga_line_score(widths):
 
 def manga_wrap(text,width,renderer,count):
     if '\n' in text or count<2:return wrap_text(text,width,renderer)
-    from pythainlp.tokenize import word_tokenize,subword_tokenize
-    tokens=[]
-    for token in word_tokenize(text,engine='newmm',keep_whitespace=True):
-        tokens.extend([token] if renderer.measure(token)[0]<=width else subword_tokenize(token,engine='tcc'))
+    tokens=_tokenize_for_wrap(text,width,renderer,force=False)
+    if tokens is None:return None
     if len(tokens)>120 or count>12:return wrap_text(text,width,renderer)
     if len(tokens)<count:return None
     total=max(1,renderer.measure(text)[0]);mean=total/count
@@ -2052,20 +2199,26 @@ def manga_wrap(text,width,renderer,count):
     states={0:[(0.,[],[])]}
     for row in range(count):
         following={}
+        is_last=(row==count-1)
         for start,options in states.items():
             for end in range(start+1,len(tokens)+1):
                 if len(tokens)-end<count-row-1:break
-                if row==count-1 and end!=len(tokens):continue
+                if is_last and end!=len(tokens):continue
                 segment=segments.get((start,end))
                 if segment is None:continue
                 line,size=segment
+                pen=_orphan_line_penalty(line,is_last=is_last)
                 for cost,lines,widths in options:
-                    candidate=(cost+(size/mean-profile[row])**2,lines+[line],widths+[size])
+                    candidate=(cost+(size/mean-profile[row])**2+pen,lines+[line],widths+[size])
                     following.setdefault(end,[]).append(candidate)
         states={end:sorted(options,key=lambda x:x[0])[:16] for end,options in following.items()}
         if not states:return None
     choices=states.get(len(tokens),[])
-    return min(choices,key=lambda x:manga_line_score(x[2]))[1] if choices else None
+    if not choices:return None
+    return min(
+        choices,
+        key=lambda x:manga_line_score(x[2])+sum(_orphan_line_penalty(ln,i==len(x[1])-1) for i,ln in enumerate(x[1]))
+    )[1]
 
 
 def _lines_fit_contour_chords(lines,tile,renderer,row_hw,cy,pad_ratio=0.82,v_margin_ratio=0.16,max_block_h=0):
@@ -2105,12 +2258,27 @@ def _thai_optical_dy(text,font_size,safe_mask,cx,cy,tile_w,tile_h):
     return 0
 
 
+def _tile_fits_safe_mask(tile,safe_mask,safe_origin,center_x,center_y):
+    alpha=np.asarray(tile.getchannel('A'))>=24
+    for dy in (0,-2,2,-4,4):
+        x=round(center_x-tile.width/2)-safe_origin[0]
+        y=round(center_y+dy-tile.height/2)-safe_origin[1]
+        if x>=0 and y>=0 and x+tile.width<=safe_mask.shape[1] and y+tile.height<=safe_mask.shape[0]:
+            interior=safe_mask[y:y+tile.height,x:x+tile.width]
+            if not np.any(alpha&(interior==0)):
+                return dy
+    return None
+
+
 def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,
-                *, original=None, cleaned=None, auto_stroke=False, auto_gradient=False, page_bubbles=(), interior_region=None):
+                *, original=None, cleaned=None, auto_stroke=False, auto_gradient=False, page_bubbles=(), interior_region=None, preferred_size=0):
     from text_style_sampler import effects, sample_style
     previous = getattr(bubble, 'text_layer', None) or {}
+    pref_sz = float(preferred_size or 0)
+    if pref_sz <= 0 and (previous.get('psd_imported') or getattr(bubble, 'engine', '') == 'PSD'):
+        pref_sz = float(previous.get('psd_font_size') or previous.get('font_size') or 0)
     geometry = original if original is not None else image
-    layer = _position_text(geometry,bubble,translation,font_choice,custom_size,custom_width,text_offset,custom_rotation,page_bubbles,interior_region)
+    layer = _position_text(geometry,bubble,translation,font_choice,custom_size,custom_width,text_offset,custom_rotation,page_bubbles,interior_region,preferred_size=pref_sz)
     if geometry is not image:
         layer['color'] = _sample_text_color(image,layer['box'])
     style = effects(previous)
@@ -2126,7 +2294,7 @@ def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,
     return layer
 
 
-def _position_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,page_bubbles=(),interior_region=None):
+def _position_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,page_bubbles=(),interior_region=None,preferred_size=0):
     """Fit in the frame's own axes, then carry its rotation and user offset to preview and PSD."""
     chosen=normalize_font_choice(font_choice or getattr(bubble,'font_choice',None) or FONT_NAME)
     c_size=int(getattr(bubble,'custom_size',0) if custom_size is None else custom_size)
@@ -2135,7 +2303,7 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
     c_rot=_normalize_rotation(getattr(bubble,'custom_rotation',None) if custom_rotation is None else custom_rotation)
     q=[list(p) for p in getattr(bubble,'quad',[])]
     if not valid_quad(q) or abs(quad_angle(q))<.1:
-        layer=_layout_text(image,bubble,translation,font_choice=chosen,custom_size=c_size,custom_width=c_width,page_bubbles=page_bubbles,interior_region=interior_region)
+        layer=_layout_text(image,bubble,translation,font_choice=chosen,custom_size=c_size,custom_width=c_width,page_bubbles=page_bubbles,interior_region=interior_region,preferred_size=preferred_size)
         layer['bubble_quad']=q
         if offset:
             old_b=layer['box']
@@ -2155,7 +2323,7 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
     angle=quad_angle(q);r=np.radians(angle)
     basis=np.array([[np.cos(r),-np.sin(r)],[np.sin(r),np.cos(r)]])
     mtp_shape=None
-    if getattr(bubble,'engine','')=='MTP':
+    if getattr(bubble,'engine','') in ('MTP','PSD'):
         rbox,mask,found=interior_region or _bubble_interior_region(image,bubble,page_bubbles)
         if found and np.any(mask):
             mtp_shape=(rbox,mask)
@@ -2177,7 +2345,7 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
     safe=cv2.warpPerspective(mask,transform,(width,height),flags=cv2.INTER_NEAREST)
     boxes=[]
     for x0,y0,x1,y1 in centered_rectangle(safe,alternatives=True):
-        px=max(3,round((x1-x0)*.06));py=max(3,round((y1-y0)*.06))
+        px=max(2,round((x1-x0)*.04));py=max(2,round((y1-y0)*.04))
         box=[x0+px,y0+py,x1-px,y1-py]
         if box[2]-box[0]>=12 and box[3]-box[1]>=12:boxes.append(box)
     if not boxes:
@@ -2185,7 +2353,8 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
     proxy=SimpleNamespace(box=[0,0,int(width),int(height)],translation=bubble.translation,
                           engine=getattr(bubble,"engine",""),lines=[],font_choice=chosen,custom_size=c_size,custom_width=c_width)
     layer=_layout_text(Image.fromarray(pixels),proxy,translation,(boxes,found),
-                       font_choice=chosen,custom_size=c_size,custom_width=c_width,local_safe=safe,local_origin=(0,0))
+                       font_choice=chosen,custom_size=c_size,custom_width=c_width,local_safe=safe,local_origin=(0,0),
+                       preferred_size=preferred_size,page_width_hint=image.width)
     rect=layer['box'];tw=max(8.0,float(rect[2]-rect[0]));th=max(8.0,float(rect[3]-rect[1]))
     corners=map_points(box_quad(rect),inverse)
     bounds=_shift_box_preserving_span(quad_bounds(corners),0.0,0.0,image.size,as_int=False)
@@ -2206,7 +2375,8 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
 
 
 def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0,0),
-                   w_scale=0.83,h_scale=0.66,oval_pad=0.81,oval_vmargin=0.16,max_block_w=0,max_block_h=0):
+                   w_scale=0.88,h_scale=0.78,oval_pad=0.88,oval_vmargin=0.10,max_block_w=0,max_block_h=0,
+                   single_line=False,preserve_newlines=False):
     from windows_text import TextRenderer
     best=None
     oval_center=None;row_hw=None;belly_w=0
@@ -2219,33 +2389,49 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
             if max_block_w>0 and belly_w>0:
                 belly_w=min(belly_w,int(max_block_w))
             oval_center=(scx,scy)
+    has_nl='\n' in render_text
+    one_line_text=render_text.strip() if (single_line and not has_nl) else ''
     lo,hi=low,high
     while lo<=hi:
         size=(lo+hi)//2
         fits=[]
         with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
+            one_line_w=renderer.measure(one_line_text)[0] if one_line_text else 0
             for box in boxes:
                 width=box[2]-box[0];height=box[3]-box[1];aspect=height/max(1,width)
-                max_width=int(width*(w_scale if aspect>1.35 else min(0.90,w_scale+0.03)))
-                max_height=int(height*(h_scale if aspect>1.35 else min(0.84,h_scale+0.08)))
+                max_width=int(width*(w_scale if aspect>1.35 else min(0.94,w_scale+0.03)))
+                max_height=int(height*(h_scale if aspect>1.35 else min(0.90,h_scale+0.06)))
                 if max_block_w>0:max_width=min(max_width,int(max_block_w))
                 if max_block_h>0:max_height=min(max_height,int(max_block_h))
                 if max_width<18 or max_height<14:continue
-                lines=wrap_text(render_text,max_width,renderer)
+                if one_line_text:
+                    if one_line_w>max_width:continue
+                    lines=[one_line_text]
+                else:
+                    lines=wrap_text(render_text,max_width,renderer,preserve_newlines=preserve_newlines)
+                    if lines and not has_nl and 2<=len(lines)<=8:
+                        shaped=manga_wrap(render_text,max_width,renderer,len(lines))
+                        if shaped:lines=shaped
                 tile=renderer.render(lines) if lines else None
                 if tile is not None and tile.width<=max_width and tile.height<=max_height:
                     widths=[renderer.measure(line)[0] for line in lines if line]
-                    balance=float(np.std(widths)/max(1,np.mean(widths)))
-                    fits.append((balance+len(lines)*.02,lines,tile,box,max_width,max_height))
+                    balance=float(np.std(widths)/max(1,np.mean(widths))) if widths else 0.0
+                    orphan=sum(_orphan_line_penalty(ln,i==len(lines)-1) for i,ln in enumerate(lines)) if len(lines)>1 else 0.0
+                    fits.append((balance+len(lines)*.02+orphan*.2,lines,tile,box,max_width,max_height))
             if oval_center is not None and belly_w>=24:
                 scx,scy=oval_center
-                for ratio in (0.96,0.88,0.78):
+                ratios=(0.98,) if one_line_text else (0.96,0.88,0.78)
+                for ratio in ratios:
                     cand_w=max(20,int(belly_w*ratio))
-                    lines=wrap_text(render_text,cand_w,renderer)
-                    if not lines:continue
-                    if '\n' not in render_text and 2<=len(lines)<=8:
-                        shaped=manga_wrap(render_text,cand_w,renderer,len(lines))
-                        if shaped:lines=shaped
+                    if one_line_text:
+                        if one_line_w>cand_w:continue
+                        lines=[one_line_text]
+                    else:
+                        lines=wrap_text(render_text,cand_w,renderer,preserve_newlines=preserve_newlines)
+                        if not lines:continue
+                        if not has_nl and 2<=len(lines)<=8:
+                            shaped=manga_wrap(render_text,cand_w,renderer,len(lines))
+                            if shaped:lines=shaped
                     tile=renderer.render(lines)
                     if _lines_fit_contour_chords(lines,tile,renderer,row_hw,scy,
                                                  pad_ratio=oval_pad,v_margin_ratio=oval_vmargin,max_block_h=max_block_h):
@@ -2256,7 +2442,8 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
                               int(round(gx+pad_w/2.0)),int(round(gy+pad_h/2.0))]
                         eb_h=max_block_h if max_block_h>0 else pad_h
                         widths=[renderer.measure(line)[0] for line in lines if line]
-                        score=manga_line_score(widths)+len(lines)*.018
+                        orphan=sum(_orphan_line_penalty(ln,i==len(lines)-1) for i,ln in enumerate(lines)) if len(lines)>1 else 0.0
+                        score=manga_line_score(widths)+len(lines)*.018+orphan*.2
                         fits.append((score,lines,tile,obox,cand_w,eb_h))
         if fits:
             _,lines,tile,box,max_width,max_height=min(fits,key=lambda v:v[0])
@@ -2265,7 +2452,7 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
     return best
 
 
-def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None,custom_size=0,custom_width=0,local_safe=None,local_origin=None,page_bubbles=(),interior_region=None):
+def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None,custom_size=0,custom_width=0,local_safe=None,local_origin=None,page_bubbles=(),interior_region=None,preferred_size=0,page_width_hint=0):
     from windows_text import TextRenderer
     raw_text=(bubble.translation if translation is None else translation).strip().replace('\r\n','\n').replace('\r','\n')
     if not raw_text:raise ValueError('กรอบนี้ยังไม่มีคำแปลไทย')
@@ -2281,7 +2468,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
         safe_origin=(rbox[0],rbox[1])
         boxes=[]
         for x0,y0,x1,y1 in centered_rectangle(safe_mask,alternatives=True):
-            padx=max(3,round((x1-x0)*.06));pady=max(3,round((y1-y0)*.06))
+            padx=max(2,round((x1-x0)*.04));pady=max(2,round((y1-y0)*.04))
             b_cand=[x0+rbox[0]+padx,y0+rbox[1]+pady,x1+rbox[0]-padx,y1+rbox[1]-pady]
             if b_cand[2]-b_cand[0]>=12 and b_cand[3]-b_cand[1]>=12:boxes.append(b_cand)
         if not boxes:
@@ -2322,71 +2509,157 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     else:
         bw_full=max(16.0,float(bubble.box[2]-bubble.box[0]))
         bh_full=max(16.0,float(bubble.box[3]-bubble.box[1]))
+        if found and safe_mask is not None and np.any(safe_mask):
+            _mx,_my,_mw,_mh=cv2.boundingRect(safe_mask)
+            eff_w=max(float(_mw),bw_full)
+            eff_h=max(float(_mh),bh_full)
+        else:
+            eff_w,eff_h=bw_full,bh_full
         body_ratio=_visual_body_ratio(info)
         guide=_source_layout_guide(bubble,bw_full,bh_full)
-        short=len(re.sub(r'\s','',render_text))<=12
-        narration=not found and bw_full/max(1.0,bh_full)>2.8
+        base_units=_base_char_count(render_text)
+        very_short=base_units<=3
+        short=base_units<=12
+        single_line_cand=('\n' not in render_text) and base_units<=14
+        has_nl='\n' in render_text
+        narration=not found and eff_w/max(1.0,eff_h)>2.8
         extent=max(min(b[2]-b[0],b[3]-b[1]) for b in boxes)
 
+        # Page-width-proportional comfortable minimum size (e.g. 720-800px webtoon -> readable dialogue).
+        ref_page_w=float(page_width_hint or image.width)
+        page_body_floor=float(np.clip(ref_page_w*0.017,10.0,22.0))
+        comfortable_min=max(14,int(round(page_body_floor/body_ratio)))
+        bubble_phys_limit=max(12,int(round(min(eff_w,eff_h)*0.48)))
+        comfortable_min=min(comfortable_min,bubble_phys_limit)
+
+        geom_factor=.85 if narration else (.42 if very_short else (.56 if short else .72))
+        geom_cap=int(round(extent*geom_factor))
         max_block_w=0;max_block_h=0
-        if guide is not None:
-            scale_k=0.80 if short else 0.72
-            target_body=max(8.5,min(24.0,guide['med_lh']*scale_k))
+        if guide is not None and getattr(bubble,'engine','')!='PSD':
+            scale_k=0.96 if short else 0.90
+            target_body=max(page_body_floor*1.15,min(36.0,guide['med_lh']*scale_k))
             visual_cap=int(round(target_body/body_ratio))
-            geom_cap=int(extent*(.85 if narration else (.36 if short else .62)))
-            cap=min(110,max(12,min(visual_cap,geom_cap)))
-            max_block_h=int(round(min(bh_full*0.70,max(guide['orig_h']*1.22,bh_full*0.52))))
-            max_block_w=int(round(min(bw_full*0.85,max(guide['orig_w']*1.25,bw_full*0.72))))
+            # Only apply OCR guide cap gently when bubble wasn't expanded from a tight OCR box.
+            if eff_w*eff_h<=bw_full*bh_full*1.35:
+                gentle_floor=max(comfortable_min+4,int(round(geom_cap*0.72)))
+                cap=min(120,max(gentle_floor,min(visual_cap,geom_cap)))
+            else:
+                cap=min(120,max(comfortable_min,geom_cap))
+            if not found:
+                max_block_h=int(round(min(eff_h*0.82,max(guide['orig_h']*1.35,eff_h*0.64))))
+                max_block_w=int(round(min(eff_w*0.90,max(guide['orig_w']*1.35,eff_w*0.80))))
         else:
-            # Without measured source glyphs, let the contour fit determine the size.
-            cap=min(110,max(12,round(extent*(.32 if short else .64))))
+            cap=min(120,max(comfortable_min,geom_cap))
 
         if found and safe_mask is not None:
-            # Thai tone marks share a glyph cell with their base consonant.
-            import unicodedata
-            units=sum(1 for char in render_text if not char.isspace() and not unicodedata.combining(char)
-                      and unicodedata.category(char) not in ('Mn','Mc'))
             area=float(np.count_nonzero(safe_mask))
-            fullness=min(.46,.08+.008*units)
-            density_cap=max(8,round(np.sqrt(area*fullness/max(1,units))/body_ratio))
-            if area>bw_full*bh_full*1.2 or getattr(bubble,'engine','')=='MTP':
-                cap=min(110,max(8,round(extent*(.34 if short else .65))),density_cap)
+            fullness=min(.62,.22+.012*base_units)
+            density_cap=max(comfortable_min,round(np.sqrt(area*fullness/max(1,base_units))/body_ratio))
+            if area>bw_full*bh_full*1.2 or getattr(bubble,'engine','') in ('MTP','PSD'):
+                cap=min(120,max(comfortable_min,geom_cap),density_cap)
                 max_block_w=max_block_h=0
             else:
                 cap=min(cap,density_cap)
-            if units>12:
+            if base_units>12:
                 max_block_w=max_block_h=0
 
-        comfortable_min=max(11,int(round(7.2/body_ratio)))
-        used_w_scale=0.83;used_h_scale=0.66
-        best=_try_fit_boxes(
-            render_text,boxes,info,8,max(8,cap),
-            safe_mask=safe_mask,safe_origin=safe_origin,
-            w_scale=0.83,h_scale=0.66,oval_pad=0.81,oval_vmargin=0.16,
-            max_block_w=max_block_w,max_block_h=max_block_h,
-        )
-        if best is None or best[0]<comfortable_min:
-            relaxed=_try_fit_boxes(
+        cap=min(120,max(comfortable_min,cap))
+
+        # Preserve a valid PSD original font size whenever it already fits inside the bubble.
+        pref_size=int(np.clip(round(preferred_size),8,200)) if preferred_size and preferred_size>=8 else 0
+        best=None
+        used_w_scale=0.88;used_h_scale=0.78
+        if pref_size>0:
+            pref_fit=_try_fit_boxes(
+                render_text,boxes,info,pref_size,pref_size,
+                safe_mask=safe_mask,safe_origin=safe_origin,
+                w_scale=0.93,h_scale=0.88,oval_pad=0.92,oval_vmargin=0.05,
+                max_block_w=0,max_block_h=0,
+                single_line=single_line_cand,preserve_newlines=has_nl,
+            )
+            if pref_fit is None and single_line_cand:
+                pref_fit=_try_fit_boxes(
+                    render_text,boxes,info,pref_size,pref_size,
+                    safe_mask=safe_mask,safe_origin=safe_origin,
+                    w_scale=0.93,h_scale=0.88,oval_pad=0.92,oval_vmargin=0.05,
+                    max_block_w=0,max_block_h=0,
+                    single_line=False,preserve_newlines=has_nl,
+                )
+            if pref_fit is not None:
+                p_sz,p_lines,p_tile,p_box,p_mw,p_mh=pref_fit
+                p_cx=(p_box[0]+p_box[2])/2.0;p_cy=(p_box[1]+p_box[3])/2.0
+                if not found or safe_mask is None or _tile_fits_safe_mask(p_tile,safe_mask,safe_origin,p_cx,p_cy) is not None:
+                    best=pref_fit;used_w_scale=0.93;used_h_scale=0.88;max_block_w=0;max_block_h=0
+            if best is None:
+                cap=max(cap,pref_size)
+
+        if best is None:
+            best=_try_fit_boxes(
                 render_text,boxes,info,8,max(8,cap),
                 safe_mask=safe_mask,safe_origin=safe_origin,
-                w_scale=0.91,h_scale=0.84,oval_pad=0.89,oval_vmargin=0.07,
-                max_block_w=0,max_block_h=0,
+                w_scale=0.88,h_scale=0.78,oval_pad=0.88,oval_vmargin=0.10,
+                max_block_w=max_block_w,max_block_h=max_block_h,
+                preserve_newlines=has_nl,
             )
-            if relaxed is not None and (best is None or relaxed[0]>best[0]):
-                best=relaxed;used_w_scale=0.91;used_h_scale=0.84;max_block_w=0;max_block_h=0
+            if best is None or best[0]<comfortable_min:
+                relaxed=_try_fit_boxes(
+                    render_text,boxes,info,8,max(8,cap),
+                    safe_mask=safe_mask,safe_origin=safe_origin,
+                    w_scale=0.94,h_scale=0.88,oval_pad=0.93,oval_vmargin=0.05,
+                    max_block_w=0,max_block_h=0,
+                    preserve_newlines=has_nl,
+                )
+                if relaxed is not None and (best is None or relaxed[0]>best[0]):
+                    best=relaxed;used_w_scale=0.94;used_h_scale=0.88;max_block_w=0;max_block_h=0
+            # If explicit user newlines couldn't fit intact even at size 8, allow wrapping long paragraphs.
+            if best is None and has_nl:
+                best=_try_fit_boxes(
+                    render_text,boxes,info,8,max(8,cap),
+                    safe_mask=safe_mask,safe_origin=safe_origin,
+                    w_scale=0.94,h_scale=0.88,oval_pad=0.93,oval_vmargin=0.05,
+                    max_block_w=0,max_block_h=0,
+                    preserve_newlines=False,
+                )
+                if best is not None:
+                    used_w_scale=0.94;used_h_scale=0.88;max_block_w=0;max_block_h=0
+
+        # Prefer keeping short phrases (e.g. 'มาแล้วเหรอ?', 'หาาา~?') on a single line
+        # whenever the bubble width accommodates them at a readable size.
+        if best is not None and single_line_cand and len(best[1])>1:
+            one_line=_try_fit_boxes(
+                render_text,boxes,info,8,max(8,cap),
+                safe_mask=safe_mask,safe_origin=safe_origin,
+                w_scale=0.88,h_scale=0.78,oval_pad=0.88,oval_vmargin=0.10,
+                max_block_w=max_block_w,max_block_h=max_block_h,
+                single_line=True,
+            )
+            if one_line is None or one_line[0]<comfortable_min:
+                one_relaxed=_try_fit_boxes(
+                    render_text,boxes,info,8,max(8,cap),
+                    safe_mask=safe_mask,safe_origin=safe_origin,
+                    w_scale=0.94,h_scale=0.88,oval_pad=0.93,oval_vmargin=0.05,
+                    max_block_w=0,max_block_h=0,
+                    single_line=True,
+                )
+                if one_relaxed is not None and (one_line is None or one_relaxed[0]>one_line[0]):
+                    one_line=one_relaxed
+            if one_line is not None:
+                one_sz=one_line[0];multi_sz=best[0]
+                if one_sz>=14 and (one_sz>=int(round(comfortable_min*0.85)) or one_sz>=int(round(multi_sz*0.72))):
+                    best=one_line
 
         if best is None:
             bx0,by0,bx1,by1=[int(round(v)) for v in bubble.box]
             full_box=_clamp_box_in_page([bx0+2,by0+2,max(bx0+14,bx1-2),max(by0+14,by1-2)],image.size)
             full_cap=min(cap,max(8,int(min(full_box[2]-full_box[0],full_box[3]-full_box[1])*.85)))
-            best=_try_fit_boxes(render_text,[full_box],info,8,full_cap,w_scale=0.92,h_scale=0.88)
+            best=_try_fit_boxes(render_text,[full_box],info,8,full_cap,w_scale=0.94,h_scale=0.90)
             if best is not None:
                 found=False
         if best is None:
             overflow_fallback=True;found=False
             bx0,by0,bx1,by1=[float(v) for v in bubble.box]
             span=min(max(24.0,bx1-bx0),max(24.0,by1-by0))
-            size=int(np.clip(round(min(cap,span*.30)),10,18))
+            size=int(np.clip(round(min(cap,span*.35)),12,max(18,comfortable_min)))
             wrap_w=max(40,min(image.width-12,int(round(max(bx1-bx0,80)*1.10))))
             while size>8:
                 with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
@@ -2403,15 +2676,15 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
             box=_clamp_box_in_page([cx-bw_pad/2.0,cy-bh_pad/2.0,cx+bw_pad/2.0,cy+bh_pad/2.0],image.size)
         else:
             size,lines,tile,box,fit_max_w,fit_max_h=best
-            if '\n' not in render_text and len(lines)>1:
+            if not has_nl and len(lines)>1 and (pref_size<=0 or size!=pref_size):
                 largest=size;count=len(lines);choice=None
-                for candidate_size in range(largest,max(8,int(np.ceil(largest*.85)))-1,-1):
+                for candidate_size in range(largest,max(8,int(np.ceil(largest*.88)))-1,-1):
                     with TextRenderer(candidate_size,info.path,info.family,info.weight,info.italic) as renderer:
                         for k,candidate_box in enumerate([box]+boxes):
                             width=candidate_box[2]-candidate_box[0];height=candidate_box[3]-candidate_box[1]
                             aspect=height/max(1,width)
-                            cw=int(width*(used_w_scale if aspect>1.35 else min(0.90,used_w_scale+0.03)))
-                            ch=int(height*(used_h_scale if aspect>1.35 else min(0.84,used_h_scale+0.08)))
+                            cw=int(width*(used_w_scale if aspect>1.35 else min(0.94,used_w_scale+0.03)))
+                            ch=int(height*(used_h_scale if aspect>1.35 else min(0.90,used_h_scale+0.06)))
                             if k==0:
                                 cw,ch=fit_max_w,fit_max_h
                             if max_block_w>0:cw=min(cw,int(max_block_w))
@@ -2421,7 +2694,8 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                             if not candidate or len(candidate)!=count:continue
                             candidate_tile=renderer.render(candidate)
                             if candidate_tile.width>cw or candidate_tile.height>ch:continue
-                            score=manga_line_score([renderer.measure(line)[0] for line in candidate])+.25*(largest-candidate_size)/largest
+                            orphan=sum(_orphan_line_penalty(ln,i==len(candidate)-1) for i,ln in enumerate(candidate))
+                            score=manga_line_score([renderer.measure(line)[0] for line in candidate])+orphan*.2+.25*(largest-candidate_size)/largest
                             if choice is None or score<choice[0]:choice=(score,candidate_size,candidate,candidate_tile,candidate_box)
                     if choice is not None and .25*(largest-candidate_size+1)/largest>choice[0]:break
                 if choice is not None:
@@ -2435,12 +2709,13 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
         center_x=(box[0]+box[2])/2
         center_y=(box[1]+box[3])/2
         while True:
-            x=round(center_x-tile.width/2)-safe_origin[0]
-            y=round(center_y-tile.height/2)-safe_origin[1]
-            if x>=0 and y>=0 and x+tile.width<=safe_mask.shape[1] and y+tile.height<=safe_mask.shape[0]:
-                interior=safe_mask[y:y+tile.height,x:x+tile.width]
-                if not np.any((np.asarray(tile.getchannel('A'))>0)&(interior==0)):
-                    break
+            nudge_dy=_tile_fits_safe_mask(tile,safe_mask,safe_origin,center_x,center_y)
+            if nudge_dy is not None:
+                if nudge_dy!=0:
+                    center_y+=nudge_dy
+                    box=_clamp_box_in_page([center_x-tile.width/2-3,center_y-tile.height/2-3,
+                                            center_x+tile.width/2+3,center_y+tile.height/2+3],image.size)
+                break
             if size<=8:
                 overflow_fallback=True
                 break

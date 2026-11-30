@@ -660,6 +660,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'auto_leading': True,
                 'manual_font': matched_font,
                 'psd_imported': True,
+                'psd_font_size': font_size,
                 'psd_layer_name': str(getattr(layer, 'name', '') or ''),
                 'psd_font_name': raw_font_name,
                 'stroke': fx_style['stroke'],

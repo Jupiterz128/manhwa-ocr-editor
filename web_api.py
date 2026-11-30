@@ -1012,16 +1012,30 @@ def apply_font_preset(key: str, d: dict):
                 if not candidate.frame_type_locked:
                     candidate.detected_frame_type = ftype
                 candidate.font_choice = chosen_font
+                previous = candidate.text_layer or {}
+                is_psd_bubble = (candidate.engine == 'PSD') or bool(previous.get('psd_imported'))
+                psd_pref_size = 0.0
+                if is_psd_bubble:
+                    psd_pref_size = float(
+                        previous.get('psd_font_size')
+                        or previous.get('font_size')
+                        or candidate.custom_size
+                        or 0
+                    )
                 candidate.custom_size = candidate.custom_width = 0
                 candidate.text_offset = []
-                candidate.custom_rotation = None
+                candidate.custom_rotation = previous.get('custom_rotation') if is_psd_bubble else None
                 candidate.manual_font = False
                 if candidate.translation.strip():
                     try:
-                        previous = candidate.text_layer or {}
                         layer = layout_text(work_im, candidate, original=raw_im, cleaned=work_im,
-                                            page_bubbles=anchors,interior_region=region)
+                                            page_bubbles=anchors,interior_region=region,
+                                            preferred_size=psd_pref_size)
                         layer['editor_box'] = _default_editor_box(candidate, layer, raw_im)
+                        if is_psd_bubble:
+                            layer['psd_imported'] = True
+                            if psd_pref_size > 0:
+                                layer['psd_font_size'] = psd_pref_size
                         if previous.get('manual_effects') and 'color' in previous:
                             layer['color'] = previous['color']
                         if previous.get('hidden'):
@@ -1268,13 +1282,21 @@ def text_update(im, page, b, d, font_preset=None):
     layer = previous
     if not layer or 'translation' in d:
         clean_work = _page_clean_image(page)
-        layer = layout_text(clean_work, b, original=im, cleaned=clean_work, page_bubbles=page.bubbles)
+        psd_pref = float(
+            (previous or {}).get('psd_font_size')
+            or (previous or {}).get('font_size')
+            or 0
+        ) if (previous and (previous.get('psd_imported') or getattr(b, 'engine', '') == 'PSD')) else 0.0
+        layer = layout_text(
+            clean_work, b, original=im, cleaned=clean_work,
+            page_bubbles=page.bubbles, preferred_size=psd_pref,
+        )
         if (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('editor_box'):
             if previous.get('manual_position'):
                 layer['manual_position'] = True
             if previous.get('psd_imported'):
                 layer['psd_imported'] = True
-            for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size'):
+            for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size', 'psd_font_size'):
                 if field in previous:
                     layer[field] = previous[field]
         if previous.get('manual_effects'):
@@ -1791,8 +1813,8 @@ def import_txt(key: str, d: dict):
                     b.frame_type_locked = True
                 if not was_manual_font:
                     b.font_choice, _ = resolve_preset_font(active_preset, b.frame_type or 'normal')
-                # Imported geometry is provisional until the user moves the text with V.
-                if not b.text_layer.get('manual_position'):
+                # Imported geometry is provisional until the user moves the text with V (or imported from PSD).
+                if not b.text_layer.get('manual_position') and not b.text_layer.get('psd_imported'):
                     b.text_layer = {}
                     b.custom_size = 0
                     b.custom_width = 0

@@ -3202,13 +3202,45 @@ function reflow(b,w,h){
  ctx.font=l.font_size+'px '+family(b.font_choice);
  const src=(l.text||b.translation).replace(/\r\n/g,'\n');
  const segment=new Intl.Segmenter('th',{granularity:'word'});
+ const stickyTrail=/^[?!~….,:;ๆฯ)\]\}”’—\-–―～〜？！：；，。、）】」』]+$/;
+ const stickyOpen=/^[(\[\{“‘（【「『]+$/;
+ const thaiDep=/^[\u0e30-\u0e3a\u0e45-\u0e4e]/;
+ function mergeSticky(raw){
+  const out=[];let open='';
+  for(let i=0;i<raw.length;i++){
+   const tok=raw[i];if(!tok)continue;
+   if(/^\s+$/.test(tok)){if(open)open+=tok;else out.push(tok);continue}
+   const hasNext=raw.slice(i+1).some(t=>t&&!/^\s+$/.test(t));
+   if(stickyOpen.test(tok)){if(hasNext){open+=tok;continue}if(out.length)out[out.length-1]+=tok;else out.push(tok);continue}
+   if(/^["']+$/.test(tok)){
+    const prevBound=!out.length||/^\s+$/.test(out[out.length-1])||stickyOpen.test(out[out.length-1].slice(-1));
+    if(prevBound&&hasNext){open+=tok;continue}
+   }
+   const isTrail=stickyTrail.test(tok)||/^["']+$/.test(tok)||thaiDep.test(tok)||stickyTrail.test(tok[0]);
+   if((stickyTrail.test(tok)||/^["']+$/.test(tok))&&!out.length&&!open&&hasNext){open+=tok;continue}
+   if(isTrail&&!open&&out.length){
+    if(/^\s+$/.test(out[out.length-1])&&out.length>=2){const ws=out.pop();out[out.length-1]+=ws+tok}
+    else out[out.length-1]+=tok;
+    continue
+   }
+   if(open){out.push(open+tok);open=''}else out.push(tok)
+  }
+  if(open){if(out.length)out[out.length-1]+=open;else out.push(open)}
+  return out
+ }
  function lines(max){
-  let out=[];for(let para of src.split('\n')){let line='';for(let {segment:word} of segment.segment(para)){
-   if(line && ctx.measureText(line+word).width>max){out.push(line.trimEnd());line=''}line+=word
-  }out.push(line.trimEnd())}return out
+  let out=[];for(let para of src.split('\n')){
+   const toks=mergeSticky([...segment.segment(para)].map(s=>s.segment));
+   let line='';
+   for(const word of toks){
+    if(line && ctx.measureText(line+word).width>max){out.push(line.trimEnd());line=word.trimStart()}
+    else line+=word
+   }
+   out.push(line.trimEnd())
+  }return out
  }
  let result=lines(w),limit=Math.max(1,Math.floor(h/(1.25*l.font_size)));
- if(result.length<limit){let candidate=lines(Math.max(w*.5,w*result.length/limit));if(candidate.length<=limit)result=candidate}
+ if(result.length>1&&result.length<limit){let candidate=lines(Math.max(w*.5,w*result.length/limit));if(candidate.length<=limit)result=candidate}
  return result.join('\n')
 }
 const SOFT_KEEP_PX=16;
