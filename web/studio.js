@@ -52,18 +52,54 @@ const bubbleIndex=b=>(page()?.bubbles||[]).findIndex(x=>x.id===b?.id);
 const bubbleCode=b=>{let i=bubbleIndex(b);return i>=0?'B'+String(i+1).padStart(2,'0'):(b?.id||'')};
 const rgb=color=>'#'+(color||[0,0,0]).map(x=>Number(x).toString(16).padStart(2,'0')).join('');
 const triplet=s=>[1,3,5].map(i=>parseInt(s.slice(i,i+2),16));
-function info(txt,revealPath=''){
- let box=$('notice');box.replaceChildren();
- if(!txt)return;
- let s=el('span',txt);s.title=txt;box.append(s);
+const STATUS_AUTO_HIDE_MS=10000;
+let noticeTimer=0, noticeFadeTimer=0;
+function inferNoticeState(txt){
+ const s=String(txt||'').trim();
+ if(!s)return 'success';
+ if(/^กำลัง|…$|\.\.\.$|ดาวน์โหลด|กำลังประมวลผล|กำลังโหลด/i.test(s))return 'loading';
+ if(/ไม่สำเร็จ|ไม่พบ|ผิดพลาด|ล้มเหลว|ไม่สามารถ|error|failed|http\s+\d|กรุณา|เลือกกรอบก่อน|เปิดโปรเจกต์ก่อน|เปิดภาพก่อน|ยืนยันการอ่าน|อย่างน้อย|ไม่มีรายการ|ไม่มีประวัติ/i.test(s))return 'error';
+ return 'success';
+}
+function info(txt,revealPath='',state='auto'){
+ clearTimeout(noticeTimer);noticeTimer=0;
+ clearTimeout(noticeFadeTimer);noticeFadeTimer=0;
+ let box=$('notice');
+ if(!box)return;
+ box.replaceChildren();
+ box.classList.remove('notice-loading','notice-success','notice-error','notice-fade-out','notice-visible');
+ if(!txt){
+  delete box.dataset.status;
+  delete box.dataset.autoHideMs;
+  return;
+ }
+ const resolved=(state==='loading'||state==='success'||state==='error')?state:inferNoticeState(txt);
+ let dot=el('i');dot.className='notice-dot';dot.setAttribute('aria-hidden','true');
+ let s=el('span',txt);s.title=txt;
+ box.append(dot,s);
  if(revealPath){
   let openBtn=btn('📂 เปิดโฟลเดอร์',()=>api('reveal',{path:revealPath}));
   openBtn.className='mini btn-reveal';
   let xBtn=btn('×',()=>info(''));xBtn.className='toast-close';xBtn.title='ปิดแจ้งเตือน';
-  box.append(openBtn,xBtn)
+  box.append(openBtn,xBtn);
+ }
+ box.classList.add('notice-'+resolved,'notice-visible');
+ box.dataset.status=resolved;
+ if(resolved==='loading'){
+  delete box.dataset.autoHideMs;
+ }else{
+  box.dataset.autoHideMs=String(STATUS_AUTO_HIDE_MS);
+  noticeTimer=setTimeout(()=>{
+   noticeTimer=0;
+   box.classList.add('notice-fade-out');
+   noticeFadeTimer=setTimeout(()=>{
+    noticeFadeTimer=0;
+    if(box.classList.contains('notice-fade-out'))info('');
+   },340);
+  },STATUS_AUTO_HIDE_MS);
  }
 }
-async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){openMissingGeminiKeyModal(e.message);return}info(e.message)}}
+async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){openMissingGeminiKeyModal(e.message);return}info(e.message||'เกิดข้อผิดพลาด','','error')}}
 async function api(path,data){
  let opts=data===undefined?{}:{method:'POST',headers:{'x-studio':'editor'},body:data};
  if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
@@ -367,8 +403,9 @@ async function project(k,title){
  }
  $('projectName').textContent=title;n=0;setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';clearBitmapCache();
  if(pages.some(p=>p.source_psd))view='thai';
- fit();refresh();
+ fit();refresh();centerViewport(false);
  if(page()?.source_psd)preloadOriginalImage();
+ prewarmPageCleanBitmap();
 }
 async function openPsdFiles(){
  await flush();
@@ -420,8 +457,9 @@ async function selectPage(i){
  await flush();
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
- n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';fit();refresh();
+ n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';fit();refresh();centerViewport(false);
  if(page()?.source_psd)preloadOriginalImage();
+ prewarmPageCleanBitmap();
 }
 function syncSelectionVisuals(changedIds){
  const host=$('layers'), ov=$('overlay'), p=page();
@@ -604,6 +642,34 @@ function invalidateCurrentPageMaskCache(bid=''){
   }
  }
 }
+let prewarmHandle=0, prewarmKind='';
+function cancelPrewarm(){
+ if(!prewarmHandle)return;
+ if(prewarmKind==='idle'&&typeof cancelIdleCallback==='function')cancelIdleCallback(prewarmHandle);
+ else clearTimeout(prewarmHandle);
+ prewarmHandle=0;prewarmKind='';
+}
+function prewarmPageCleanBitmap(){
+ cancelPrewarm();
+ if(!key||!page())return;
+ const snapKey=key, snapPage=n, snapRev=revision;
+ const cleanCacheKey=snapKey+':'+snapPage+':'+snapRev+':clean';
+ if(bitmapCache.get(cleanCacheKey)?.bitmap)return;
+ const runWarm=()=>{
+  prewarmHandle=0;prewarmKind='';
+  if(key!==snapKey||n!==snapPage||revision!==snapRev||!page())return;
+  if(bitmapCache.get(cleanCacheKey)?.bitmap)return;
+  const cleanUrl='/api/'+snapKey+'/image/'+snapPage+'?v='+snapRev+'&view=clean';
+  fetchCachedMedia(cleanCacheKey,cleanUrl,true).catch(()=>{});
+ };
+ if(typeof requestIdleCallback==='function'){
+  prewarmKind='idle';
+  prewarmHandle=requestIdleCallback(runWarm,{timeout:350});
+ }else{
+  prewarmKind='timeout';
+  prewarmHandle=setTimeout(runWarm,60);
+ }
+}
 const cursor=el('div');cursor.id='brushCursor';document.body.append(cursor);
 const cursorState={hand:false,panning:false,painting:false,hidden:true,size:-1};
 function getPaintCtx(){
@@ -749,7 +815,7 @@ function flushPendingMaskPoints(targetDrag=drag){
 function scheduleMaskPaintFrame(){
  if(!paintRafId)paintRafId=requestAnimationFrame(()=>flushPendingMaskPoints());
 }
-let maskStartPromise=Promise.resolve();
+let maskStartPromise=Promise.resolve(), maskSessionToken=0;
 function setArtFromCacheOrFetch(cacheKey,fetchUrl,version,wantBitmap=false){
  const artEl=$('art');
  if(!artEl)return;
@@ -835,26 +901,57 @@ function image(){
 function paintSegment(a,b,r,remove){
  drawMaskStrokePath(getPaintCtx(),[b],r,remove,a);
 }
+function updateOverscrollPadding(){
+ const vp=$('viewport');
+ if(!vp)return {padX:0,padY:0};
+ const vw=vp.clientWidth||window.innerWidth||1280;
+ const vh=vp.clientHeight||window.innerHeight||720;
+ const padX=Math.max(160,Math.round(vw*0.38));
+ const padY=Math.max(220,Math.round(vh*0.56));
+ if(vp.dataset.ox!==String(padX)){
+  vp.style.setProperty('--overscroll-x',padX+'px');
+  vp.dataset.ox=String(padX);
+ }
+ if(vp.dataset.oy!==String(padY)){
+  vp.style.setProperty('--overscroll-y',padY+'px');
+  vp.dataset.oy=String(padY);
+ }
+ return {padX,padY};
+}
+function centerViewport(alignTopIfTall=true){
+ const vp=$('viewport'), p=page();
+ if(!vp||!p)return;
+ const {padX,padY}=updateOverscrollPadding();
+ const w=p.width*zoom, h=p.height*zoom;
+ const vw=vp.clientWidth, vh=vp.clientHeight;
+ const targetLeft=Math.max(0,Math.round(padX+(w-vw)/2));
+ const targetTop=(alignTopIfTall&&h>vh-96)
+  ? Math.max(0,Math.round(padY-56))
+  : Math.max(0,Math.round(padY+(h-vh)/2));
+ vp.scrollLeft=targetLeft;
+ vp.scrollTop=targetTop;
+}
 function fit(){if(page()){let vp=$('viewport');zoom=Math.min(1,(vp.clientWidth-28)/page().width,(vp.clientHeight-88)/page().height);zoom=Math.max(.025,zoom)}}
 function scale(value,clientX=null,clientY=null){
  const p=page(), oldScale=zoom, newScale=Math.max(.025,Math.min(5,value));
  if(!p||newScale===oldScale){zoom=newScale;draw();return}
  const vp=$('viewport'), st=$('stage');
- let imgX=null, imgY=null;
- if(clientX!==null&&clientY!==null){
-  const stBefore=st.getBoundingClientRect();
-  imgX=(clientX-stBefore.left)/oldScale;
-  imgY=(clientY-stBefore.top)/oldScale;
+ let anchorX=clientX, anchorY=clientY;
+ if(anchorX===null||anchorY===null){
+  const vpRect=vp.getBoundingClientRect();
+  anchorX=vpRect.left+vpRect.width/2;
+  anchorY=vpRect.top+vpRect.height/2;
  }
+ const stBefore=st.getBoundingClientRect();
+ const imgX=(anchorX-stBefore.left)/oldScale;
+ const imgY=(anchorY-stBefore.top)/oldScale;
  zoom=newScale;
  draw();
- if(imgX!==null&&imgY!==null){
-  const stAfter=st.getBoundingClientRect();
-  vp.scrollLeft+=stAfter.left+imgX*newScale-clientX;
-  vp.scrollTop+=stAfter.top+imgY*newScale-clientY;
-  scheduleMaskBar();
-  scheduleTextBar();
- }
+ const stAfter=st.getBoundingClientRect();
+ vp.scrollLeft+=stAfter.left+imgX*newScale-anchorX;
+ vp.scrollTop+=stAfter.top+imgY*newScale-anchorY;
+ scheduleMaskBar();
+ scheduleTextBar();
 }
 const maskBar=$('cleanPanel'), maskGrip=$('maskGrip'), maskViewport=$('viewport');
 const textBar=$('textBar'), textBarGrip=$('textBarGrip'), tbFont=$('tbFont'), tbColor=$('tbColor'), tbSize=$('tbSize'), tbSizeDec=$('tbSizeDec'), tbSizeInc=$('tbSizeInc');
@@ -927,14 +1024,27 @@ function updateTextBarVisibility(){
  scheduleTextBar();
 }
 
+let vpRectCache=null, topBarBottomCache=0;
+const barSizeCache={mask:null,text:null,crop:null};
+function getViewportRect(force=false){
+ if(!force&&vpRectCache&&vpRectCache.width>0&&vpRectCache.height>0)return vpRectCache;
+ vpRectCache=maskViewport.getBoundingClientRect();
+ const topEl=$('topBar');
+ topBarBottomCache=topEl?topEl.getBoundingClientRect().bottom:(vpRectCache.top+44);
+ return vpRectCache;
+}
+function invalidateViewportRectCache(){vpRectCache=null;topBarBottomCache=0}
+window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
+
 function positionTextBar(){
  textBarFrame=0;
  if(!textBar||!textBarShouldShow())return;
  const target=JSON.stringify([key,n,id]);
  const changed=target!==textBarTarget;
  if(changed){textBarPin=null;textBarDrag=null}
- const vp=textBarDrag?.viewport||maskViewport.getBoundingClientRect();
- const width=textBarDrag?.width??textBar.offsetWidth, height=textBarDrag?.height??textBar.offsetHeight;
+ const vp=textBarDrag?.viewport||getViewportRect();
+ const width=textBarDrag?.width??barSizeCache.text?.width??textBar.offsetWidth;
+ const height=textBarDrag?.height??barSizeCache.text?.height??textBar.offsetHeight;
  const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
  let x,y;
  if(textBarPin){x=textBarPin.x;y=textBarPin.y}
@@ -1340,10 +1450,10 @@ function positionMaskBar(){
  const target=JSON.stringify([key,n,activeMaskBid()]);
  const changed=target!==barTarget;
  if(changed){barPin=null;barDrag=null}
- // Read geometry together before writing a single transform. While dragging
- // only pointer coordinates change, so reuse the bounds captured on press.
- const vp=barDrag?.viewport||maskViewport.getBoundingClientRect();
- const width=barDrag?.width??maskBar.offsetWidth,height=barDrag?.height??maskBar.offsetHeight;
+ // Read cached viewport geometry to avoid forced synchronous reflow on tool switch.
+ const vp=barDrag?.viewport||getViewportRect();
+ const width=barDrag?.width??barSizeCache.mask?.width??maskBar.offsetWidth;
+ const height=barDrag?.height??barSizeCache.mask?.height??maskBar.offsetHeight;
  const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
  let x,y;
  if(barPin){x=barPin.x;y=barPin.y}
@@ -1437,10 +1547,10 @@ function scheduleCropBar(){
 function positionCropBar(){
  cropBarFrame=0;
  if(!cropBar||!cropMode)return;
- const vp=maskViewport.getBoundingClientRect();
- const topEl=$('topBar');
- const topBottom=topEl?topEl.getBoundingClientRect().bottom:(vp.top+44);
- const w=cropBar.offsetWidth||300, h=cropBar.offsetHeight||36;
+ const vp=getViewportRect();
+ const topBottom=topBarBottomCache||(vp.top+44);
+ const w=barSizeCache.crop?.width||cropBar.offsetWidth||300;
+ const h=barSizeCache.crop?.height||cropBar.offsetHeight||36;
  const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
  const x=clamp(vp.left+(vp.width-w)/2,vp.left+8,vp.right-w-8);
  const y=clamp(topBottom+8,vp.top+8,vp.bottom-h-56);
@@ -1448,29 +1558,30 @@ function positionCropBar(){
  cropBar.classList.add('visible');
 }
 async function startCropMode(){
- if(!page()){info('เปิดภาพก่อนใช้เครื่องมือ Crop');return}
+ if(!page()){info('เปิดภาพก่อนใช้เครื่องมือ Crop','','error');return}
  cancelEyedropper();
  releaseAltEyedropper();
+ releaseAltDuplicate();
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
- await flush();
- if(maskEdit)await cancelMaskEdit(true);
+ if(maskEdit)cancelMaskEdit(true);
+ // Synchronous Frame-0 UI activation (zero blocking wait or full #overlay rebuild!)
  drawFrame=false;
  compareOriginal=false;
  cropMode=true;
  cropRect=[0,0,page().width,page().height];
  bars();
- draw();
  renderCropOverlay();
  positionCropBar();
- info('โหมด Crop — ลากจุดดึง 8 มุมหรือลากกรอบ แล้วกด Enter เพื่อยืนยัน (Esc ยกเลิก)');
+ info('โหมด Crop — ลากจุดดึง 8 มุมหรือลากกรอบ แล้วกด Enter เพื่อยืนยัน (Esc ยกเลิก)','','success');
+ if(pending||pendingBatch)flush().catch(()=>{});
 }
 function resetCropRect(){
  if(!cropMode||!page())return;
  cropRect=[0,0,page().width,page().height];
  renderCropOverlay();
- info('รีเซ็ตกรอบ Crop เต็มภาพแล้ว');
+ info('รีเซ็ตกรอบ Crop เต็มภาพแล้ว','','success');
 }
 function cancelCropMode(silent=false){
  if(!cropMode)return;
@@ -1484,8 +1595,7 @@ function cancelCropMode(silent=false){
  if(cropOverlay)cropOverlay.hidden=true;
  if(cropBar){cropBar.classList.remove('visible');cropBar.inert=true}
  bars();
- draw();
- if(!silent)info('ยกเลิกการ Crop แล้ว');
+ if(!silent)info('ยกเลิกการ Crop แล้ว','','success');
 }
 async function applyCropMode(){
  if(!cropMode||!page()||!cropRect)return;
@@ -1507,20 +1617,32 @@ async function applyCropMode(){
     h.redo=[];
     lastArrowPush={time:0,id:''};
    }
+   clearBitmapCache(key,n);
    origVersion++;origImgKey='';revision++;
    refresh();
-   info(res.note||'Crop ภาพสำเร็จ');
+   prewarmPageCleanBitmap();
+   info(res.note||'Crop ภาพสำเร็จ','','success');
   }
  },'กำลัง Crop ภาพ…');
 }
 
 maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
 const maskBarResize=new ResizeObserver(entries=>{
- for(const entry of entries)if(entry.target===maskViewport){
-  const w=entry.contentRect.width+'px';
-  maskBar.style.setProperty('--mask-canvas-width',w);
-  if(textBar)textBar.style.setProperty('--mask-canvas-width',w);
-  if(cropBar)cropBar.style.setProperty('--mask-canvas-width',w);
+ for(const entry of entries){
+  if(entry.target===maskViewport){
+   invalidateViewportRectCache();
+   updateOverscrollPadding();
+   const w=entry.contentRect.width+'px';
+   maskBar.style.setProperty('--mask-canvas-width',w);
+   if(textBar)textBar.style.setProperty('--mask-canvas-width',w);
+   if(cropBar)cropBar.style.setProperty('--mask-canvas-width',w);
+  }else if(entry.target===maskBar&&maskBar.offsetWidth>0){
+   barSizeCache.mask={width:maskBar.offsetWidth,height:maskBar.offsetHeight};
+  }else if(entry.target===textBar&&textBar.offsetWidth>0){
+   barSizeCache.text={width:textBar.offsetWidth,height:textBar.offsetHeight};
+  }else if(entry.target===cropBar&&cropBar.offsetWidth>0){
+   barSizeCache.crop={width:cropBar.offsetWidth,height:cropBar.offsetHeight};
+  }
  }
  scheduleMaskBar();
  scheduleTextBar();
@@ -1530,6 +1652,7 @@ maskBarResize.observe(maskViewport);maskBarResize.observe(maskBar);if(textBar)ma
 
 let barsMounted=false;
 const viewButtons=new Map();
+let barRefs=null;
 function mountStaticBars(){
  if(barsMounted)return;
  barsMounted=true;
@@ -1539,38 +1662,53 @@ function mountStaticBars(){
  });
  $('views').replaceChildren();
  for(let [v,label] of Object.entries({original:'ต้นฉบับ',clean:'คลีน',thai:'Text'})){
-  let b=btn(label,()=>{if(maskEdit){maskPreviewOn=false}compareOriginal=false;view=v;image();draw();bars()});
+  let b=btn(label,()=>{if(maskEdit){maskPreviewOn=false}compareOriginal=false;view=v;bars();image();draw()});
   viewButtons.set(v,b);$('views').append(b)
  }
+ barRefs={
+  maskOptions:$('maskOptions'),
+  rebuildBtn:document.querySelector('[data-cmd=rebuild]'),
+  cleanPanel:$('cleanPanel'),
+  maskTarget:$('maskTarget'),
+  maskToggle:$('maskToggle'),
+  moveBtn:document.querySelector('[data-cmd=move]'),
+  addFrameBtns:Array.from(document.querySelectorAll('[data-cmd=addFrame]')),
+  maskEditBtn:document.querySelector('[data-cmd=maskEdit]'),
+  freehandBtn:document.querySelector('[data-cmd=freehandClean]'),
+  cropModeBtn:document.querySelector('[data-cmd=cropMode]'),
+  viewport:$('viewport'),
+  eraser:$('eraser'),
+  brush:$('brush')
+ };
 }
 function bars(){
  mountStaticBars();
+ const r=barRefs;
  for(const [v,b] of viewButtons.entries())b.classList.toggle('active',!maskEdit&&view===v);
- $('maskOptions').hidden=!maskEdit;
- const rebuildBtn=document.querySelector('[data-cmd=rebuild]');
- if(rebuildBtn)rebuildBtn.hidden=maskFreehand;
- $('cleanPanel').inert=!maskEdit;
- if(!maskEdit)$('cleanPanel').classList.remove('visible');
+ r.maskOptions.hidden=!maskEdit;
+ if(r.rebuildBtn)r.rebuildBtn.hidden=maskFreehand;
+ r.cleanPanel.inert=!maskEdit;
+ if(!maskEdit)r.cleanPanel.classList.remove('visible');
  scheduleMaskBar();
  if(maskEdit){
-  $('maskTarget').textContent=maskFreehand?'คลีนอิสระ (Remove Tool)':bubbleCode(bubble());
-  $('maskToggle').hidden=!hasMaskPreview;
-  $('maskToggle').textContent=maskPreviewOn?'สลับไปดู Mask (แก้เพิ่ม)':'สลับไปดู Preview';
+  r.maskTarget.textContent=maskFreehand?'คลีนอิสระ (Remove Tool)':bubbleCode(bubble());
+  r.maskToggle.hidden=!hasMaskPreview;
+  r.maskToggle.textContent=maskPreviewOn?'สลับไปดู Mask (แก้เพิ่ม)':'สลับไปดู Preview';
  }
- document.querySelector('[data-cmd=move]')?.classList.toggle('active',move&&!cropMode);
- document.querySelectorAll('[data-cmd=addFrame]').forEach(x=>x.classList.toggle('active',drawFrame));
- document.querySelector('[data-cmd=maskEdit]')?.classList.toggle('active',maskEdit&&!maskFreehand);
- document.querySelector('[data-cmd=freehandClean]')?.classList.toggle('active',maskEdit&&maskFreehand);
- document.querySelector('[data-cmd=cropMode]')?.classList.toggle('active',cropMode);
- $('viewport').classList.toggle('crosshair',drawFrame||maskEdit);
- $('viewport').classList.toggle('crop-active',cropMode);
+ r.moveBtn?.classList.toggle('active',move&&!cropMode);
+ for(let i=0;i<r.addFrameBtns.length;i++)r.addFrameBtns[i].classList.toggle('active',drawFrame);
+ r.maskEditBtn?.classList.toggle('active',maskEdit&&!maskFreehand);
+ r.freehandBtn?.classList.toggle('active',maskEdit&&maskFreehand);
+ r.cropModeBtn?.classList.toggle('active',cropMode);
+ r.viewport.classList.toggle('crosshair',drawFrame||maskEdit);
+ r.viewport.classList.toggle('crop-active',cropMode);
  if(cropBar){
   cropBar.inert=!cropMode;
   if(!cropMode)cropBar.classList.remove('visible');
   else scheduleCropBar();
  }
  if(!cropMode&&cropOverlay)cropOverlay.hidden=true;
- $('eraser').classList.toggle('active',erase);$('brush').classList.toggle('active',!erase);
+ r.eraser.classList.toggle('active',erase);r.brush.classList.toggle('active',!erase);
  syncCompareButton();
  updateTextBarVisibility();
  syncAltDuplicateUi();
@@ -2424,6 +2562,32 @@ function attachSelectionHandles(div,b){
   }
  }
 }
+function syncSelectionHandlesOnly(){
+ const ov=$('overlay');if(!ov)return;
+ ov.querySelectorAll('.handle,.rot-zone').forEach(x=>x.remove());
+ if(move&&!maskEdit&&selectedIds.size===1){
+  const b=bubble();
+  if(b){
+   const div=ov.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
+   if(div)attachSelectionHandles(div,b);
+  }
+ }
+}
+function syncOverlayMaskClasses(){
+ const ov=$('overlay'), p=page();
+ if(!ov||!p)return false;
+ const nodes=ov.children;
+ if(nodes.length!==p.bubbles.length)return false;
+ ov.querySelectorAll('.handle,.rot-zone').forEach(x=>x.remove());
+ for(let i=0;i<nodes.length;i++){
+  const div=nodes[i];
+  const bid=div.dataset.id;
+  div.classList.remove('mask-active','mask-dim');
+  if(maskEdit)div.classList.add((!maskFreehand&&bid===id)?'mask-active':'mask-dim');
+ }
+ syncCompareButton();
+ return true;
+}
 function updateOverlaySelection(prevId,nextId){
  syncSelectionVisuals([prevId,nextId]);
 }
@@ -2461,8 +2625,7 @@ function draw(){
  const p=page();if(!p)return;let st=$('stage'),w=p.width*zoom,h=p.height*zoom;
  pruneSelection();
  st.style.width=w+'px';st.style.height=h+'px';
- const padV=cropMode?172:0;
- st.style.marginTop=Math.max(0,($('viewport').clientHeight-padV-h)/2)+'px';
+ updateOverscrollPadding();
  $('percent').textContent=Math.round(zoom*100)+'%';
  let ov=$('overlay');ov.replaceChildren();
  const showText=!maskEdit&&(view==='thai'||compareOriginal);
@@ -3742,8 +3905,8 @@ async function withBusy(fn,msg='กำลังประมวลผล…'){
  if(!page()||busy)return;
  await flush();busy=true;
  document.querySelector('main').inert=true;document.querySelector('header').inert=true;
- info(msg);
- try{return await fn()}finally{busy=false;document.querySelector('main').inert=false;document.querySelector('header').inert=false}
+ info(msg,'','loading');
+ try{return await fn()}catch(e){if(!e||e.code!=='MISSING_GEMINI_KEY')info(e?.message||'เกิดข้อผิดพลาด','','error');throw e}finally{busy=false;document.querySelector('main').inert=false;document.querySelector('header').inert=false}
 }
 async function command(action,all=false,extra={}){
  return withBusy(async()=>{
@@ -3755,7 +3918,7 @@ async function command(action,all=false,extra={}){
    if(!bubble())setSingleSelection(page().bubbles[0]?.id||'');
   }
   if(action==='clean'||action==='ocr'||action==='mask_apply')clearBitmapCache(key,n);
-  revision++;refresh();info(result.note||'บันทึกแล้ว');
+  revision++;refresh();prewarmPageCleanBitmap();info(result.note||'บันทึกแล้ว','','success');
   return result
  })
 }
@@ -3768,7 +3931,7 @@ async function batch(action,extra={},targetView=null){
   if(!bubble())setSingleSelection(page()?.bubbles[0]?.id||'');
   if(targetView)view=targetView;
   clearBitmapCache(key);
-  revision++;refresh();info(result.note||'เสร็จสิ้น');
+  revision++;refresh();prewarmPageCleanBitmap();info(result.note||'เสร็จสิ้น','','success');
   return result
  })
 }
@@ -3795,6 +3958,11 @@ async function deleteBubbleById(targetId){
  if(!page()||!targetId)return;
  await deleteBubblesByIds([targetId]);
 }
+function buildMaskPayload(isFreehand,bid,extra={}){
+ return isFreehand
+  ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:maskSessionToken,...extra}
+  : {id:bid,bubble_id:bid,freehand:false,session_token:maskSessionToken,...extra};
+}
 function enterMaskModeInstant(freehand=false){
  cancelEyedropper();
  releaseAltEyedropper();
@@ -3803,55 +3971,70 @@ function enterMaskModeInstant(freehand=false){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
- if(!page()){info('เปิดโปรเจกต์ก่อนใช้งาน');return}
- if(!freehand&&!bubble()){info('เลือกกรอบข้อความก่อนแก้ Mask');return}
+ if(!page()){info('เปิดโปรเจกต์ก่อนใช้งาน','','error');return}
+ if(!freehand&&!bubble()){info('เลือกกรอบข้อความก่อนแก้ Mask','','error');return}
  if(maskEdit&&maskFreehand===freehand){
   cancelMaskEdit();
   return;
  }
- if(maskEdit&&maskFreehand!==freehand){
-  const oldBid=activeMaskBid();
-  if(key&&oldBid){
-   api(key+'/page/'+n+'/mask_cancel',{id:oldBid}).catch(()=>{});
-  }
- }
+ const prevTok=maskSessionToken;
+ const prevWasMask=maskEdit;
+ const prevWasFreehand=maskFreehand;
+ const prevCompare=compareOriginal;
+ const prevBid=activeMaskBid();
+ const tok=++maskSessionToken;
  const projKey=key, pageIdx=n;
- const wasMask=maskEdit;
  resetMaskStrokeState();
  samplingPixel=false;
  erase=false;
  $('maskMethod').value='lama';
- if(!wasMask){prevView=view;prevMove=move}
+ if(!prevWasMask){prevView=view;prevMove=move}
  compareOriginal=false;
  move=false;
  drawFrame=false;
  maskEdit=true;
- maskFreehand=freehand;
+ maskFreehand=!!freehand;
  maskPreviewOn=false;
  hasMaskPreview=false;
  document.body.classList.add('mask-editing');
- const bid=activeMaskBid();
+ const isFh=maskFreehand;
+ const bid=isFh?FREEHAND_MASK_ID:id;
  const prevWrites=strokeWrites;
+ const startPayload=isFh
+  ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok}
+  : {id:bid,bubble_id:bid,freehand:false,session_token:tok};
  // Fire mask_start asynchronously in background so UI opens in <16ms with zero blocking wait!
  const startReq=(pending||pendingBatch?flush():Promise.resolve())
   .then(()=>prevWrites.catch(()=>{}))
-  .then(()=>api(projKey+'/page/'+pageIdx+'/mask_start',{id:bid,freehand}))
+  .then(()=>{
+   if(prevWasMask&&projKey&&prevBid&&prevWasFreehand!==isFh){
+    const cancelPayload=prevWasFreehand
+     ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:prevTok}
+     : {id:prevBid,bubble_id:prevBid,freehand:false,session_token:prevTok};
+    return api(projKey+'/page/'+pageIdx+'/mask_cancel',cancelPayload).catch(()=>{});
+   }
+  })
+  .then(()=>{
+   if(tok!==maskSessionToken)return null;
+   return api(projKey+'/page/'+pageIdx+'/mask_start',startPayload);
+  })
   .then(res=>{
-   if(maskEdit&&key===projKey&&n===pageIdx&&activeMaskBid()===bid&&res?.note)info(res.note);
+   if(res&&tok===maskSessionToken&&maskEdit&&key===projKey&&n===pageIdx&&activeMaskBid()===bid&&res.note)info(res.note,'','success');
    return res;
   }).catch(err=>{
-   if(maskEdit&&key===projKey&&n===pageIdx)info(err.message);
+   if(tok===maskSessionToken&&maskEdit&&key===projKey&&n===pageIdx)info(err.message,'','error');
    throw err;
   });
  maskStartPromise=startReq.catch(()=>{});
  strokeWrites=maskStartPromise;
  // Synchronous frame-0 UI update: task bar, brush cursor, overlay, cached canvas!
+ const hadTextOverlay=!prevWasMask&&(prevView==='thai'||prevCompare);
  bars();
  positionMaskBar();
  image();
- draw();
+ if(hadTextOverlay||!syncOverlayMaskClasses())draw();
  updateCursor(null,true);
- info(freehand?'โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกดตกลงได้เลย':'โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview เพื่อดูผลก่อนบันทึก');
+ info(isFh?'โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกด Enter หรือ ตกลง ได้เลย':'โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview หรือ Enter เพื่อบันทึก','','success');
  return maskStartPromise;
 }
 function startMaskEdit(){
@@ -3865,6 +4048,7 @@ async function cancelMaskEdit(silent=false){
  const wasMask=maskEdit;
  const wasFreehand=maskFreehand;
  const bid=activeMaskBid();
+ const cancelTok=maskSessionToken;
  const projKey=key, pageIdx=n;
  resetMaskStrokeState();
  if(!wasMask){document.body.classList.remove('mask-editing','mask-painting');return}
@@ -3872,39 +4056,52 @@ async function cancelMaskEdit(silent=false){
  document.body.classList.remove('mask-editing','mask-painting');
  // Instant local UI restore (<16ms) using cached clean image without bumping revision!
  bars();image();draw();updateCursor();
- if(!silent)info(wasFreehand?'ยกเลิกโหมดคลีนอิสระแล้ว':'ยกเลิกการแก้ Mask แล้ว');
+ if(!silent)info(wasFreehand?'ยกเลิกโหมดคลีนอิสระแล้ว':'ยกเลิกการแก้ Mask แล้ว','','success');
  const prevWrites=strokeWrites;
+ const cancelPayload=wasFreehand
+  ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:cancelTok}
+  : {id:bid,bubble_id:bid,freehand:false,session_token:cancelTok};
  const cancelReq=prevWrites.catch(()=>{}).then(()=>{
-  if(projKey&&bid)return api(projKey+'/page/'+pageIdx+'/mask_cancel',{id:bid}).catch(()=>{});
+  // Never let a stale mask_cancel wipe out a newer mask session!
+  if(cancelTok!==maskSessionToken)return;
+  if(projKey&&(wasFreehand||bid))return api(projKey+'/page/'+pageIdx+'/mask_cancel',cancelPayload).catch(()=>{});
  });
  strokeWrites=cancelReq.catch(()=>{});
 }
 async function applyMaskEdit(){
  if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
+ await maskStartPromise.catch(()=>{});
  await strokeWrites.catch(()=>{});
- if(!maskEdit||!hasMaskTarget())return;
- const bid=activeMaskBid(), isFreehand=maskFreehand;
+ if(!maskEdit)return;
+ const isFreehand=!!maskFreehand;
+ if(!isFreehand&&!bubble())return;
+ const bid=isFreehand?FREEHAND_MASK_ID:id;
+ const tok=maskSessionToken;
  await withBusy(async()=>{
-  const res=await api(key+'/page/'+n+'/mask_apply',{
-   id:bid,
-   freehand:isFreehand,
-   method:$('maskMethod').value,
-   color:$('maskMethod').value==='solid'?triplet($('solidColor').value):null
-  });
+  const methodVal=$('maskMethod').value;
+  const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
+  const payload=isFreehand
+   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal}
+   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal};
+  const res=await api(key+'/page/'+n+'/mask_apply',payload);
   pages[n]=res.page;
   maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
   resetMaskStrokeState();
   invalidateCurrentPageMaskCache(bid);
   clearBitmapCache(key,n);
   document.body.classList.remove('mask-editing','mask-painting');
-  revision++;refresh();info(res.note)
+  revision++;refresh();prewarmPageCleanBitmap();info(res.note,'','success')
  },isFreehand?'กำลังคลีนอิสระด้วย LaMa…':'กำลังบันทึกผล Clean…')
 }
 async function previewMaskEdit(engine="lama"){
  if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
+ await maskStartPromise.catch(()=>{});
  await strokeWrites.catch(()=>{});
- if(!maskEdit||!hasMaskTarget())return;
- const bid=activeMaskBid(), isFreehand=maskFreehand;
+ if(!maskEdit)return;
+ const isFreehand=!!maskFreehand;
+ if(!isFreehand&&!bubble())return;
+ const bid=isFreehand?FREEHAND_MASK_ID:id;
+ const tok=maskSessionToken;
  const isDiff=engine==='diffusion';
  await withBusy(async()=>{
   const button=document.querySelector(isDiff?'[data-cmd="diffusionRepair"]':'[data-cmd="maskPreview"]');
@@ -3915,15 +4112,14 @@ async function previewMaskEdit(engine="lama"){
    button.classList.add('working');
   }
   try{
-   const res=await api(key+'/page/'+n+'/mask_preview',{
-    id:bid,
-    freehand:isFreehand,
-    engine,
-    method:$('maskMethod').value,
-    color:$('maskMethod').value==='solid'?triplet($('solidColor').value):null
-   });
+   const methodVal=$('maskMethod').value;
+   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
+   const payload=isFreehand
+    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal}
+    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
+   const res=await api(key+'/page/'+n+'/mask_preview',payload);
    hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
-   bars();image();draw();info(res.note)
+   bars();image();draw();info(res.note,'','success')
   }finally{
    if(button){
     button.textContent=label;button.removeAttribute('aria-busy');button.classList.remove('working');
@@ -3931,31 +4127,42 @@ async function previewMaskEdit(engine="lama"){
   }
  },isDiff?'กำลังวาดซ่อม AI · ครั้งแรกอาจใช้เวลาดาวน์โหลดโมเดล…':'กำลังประมวลผล Preview…')
 }
+function previewMask(){return previewMaskEdit('lama')}
+function aiInpaintMask(){return previewMaskEdit('diffusion')}
 async function undoMaskEdit(){
- if(!maskEdit||!hasMaskTarget())return;
- const bid=activeMaskBid(), isFreehand=maskFreehand, pageIdx=n, projKey=key;
+ if(!maskEdit)return;
+ const isFreehand=!!maskFreehand;
+ if(!isFreehand&&!bubble())return;
+ const bid=isFreehand?FREEHAND_MASK_ID:id, pageIdx=n, projKey=key, tok=maskSessionToken;
+ const undoPayload=isFreehand
+  ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok}
+  : {id:bid,bubble_id:bid,freehand:false,session_token:tok};
  const wasPreview=maskPreviewOn||hasMaskPreview;
  if(maskStrokes.length>0&&maskBaseKey===currentMaskSessionKey()){
   maskStrokes.pop();
   hasMaskPreview=false;maskPreviewOn=false;
   if(wasPreview){restoreLocalMaskDraft();bars();updateCursor()}
   else replayMaskCanvas();
-  info('ย้อน Mask แล้ว');
-  const undoReq=strokeWrites.catch(()=>{}).then(()=>api(projKey+'/page/'+pageIdx+'/mask_undo',{id:bid,freehand:isFreehand})).then(res=>{
-   if(maskEdit&&activeMaskBid()===bid&&n===pageIdx&&key===projKey&&res?.note)info(res.note);
+  info('ย้อน Mask แล้ว','','success');
+  const undoReq=strokeWrites.catch(()=>{}).then(()=>maskStartPromise.catch(()=>{})).then(()=>{
+   if(tok!==maskSessionToken)return null;
+   return api(projKey+'/page/'+pageIdx+'/mask_undo',undoPayload);
+  }).then(res=>{
+   if(res&&tok===maskSessionToken&&maskEdit&&activeMaskBid()===bid&&n===pageIdx&&key===projKey&&res.note)info(res.note,'','success');
    return res;
   }).catch(err=>{
    maskBaseBitmap=null;
-   if(maskEdit&&activeMaskBid()===bid){info(err.message);invalidateCurrentPageMaskCache(bid);image()}
+   if(tok===maskSessionToken&&maskEdit&&activeMaskBid()===bid){info(err.message,'','error');invalidateCurrentPageMaskCache(bid);image()}
    throw err;
   });
   strokeWrites=undoReq.catch(()=>{});
   return undoReq;
  }
+ await maskStartPromise.catch(()=>{});
  await strokeWrites.catch(()=>{});strokeWrites=Promise.resolve();
- if(!maskEdit||!hasMaskTarget())return;
+ if(!maskEdit||(!isFreehand&&!bubble()))return;
  await withBusy(async()=>{
-  const res=await api(key+'/page/'+n+'/mask_undo',{id:bid,freehand:isFreehand});
+  const res=await api(key+'/page/'+n+'/mask_undo',undoPayload);
   hasMaskPreview=false;maskPreviewOn=false;
   if(res.note==='ย้อน Mask แล้ว'){
    maskBaseBitmap=null;maskStrokes=[];
@@ -3966,7 +4173,7 @@ async function undoMaskEdit(){
   }else{
    bars();
   }
-  info(res.note)
+  info(res.note,'','success')
  },'กำลังย้อน Mask…')
 }
 function reflow(b,w,h){
@@ -4104,8 +4311,9 @@ $('viewport').onpointerdown=e=>{
  let p=point(e);
  if(maskEdit&&samplingPixel&&!spaceHeld){
   samplingPixel=false;
-  const bid=activeMaskBid(), isFh=maskFreehand;
-  run(async()=>{const result=await api(key+'/page/'+n+'/pick_color',{id:bid,freehand:isFh,point:p});$('solidColor').value=rgb(result.color);$('maskMethod').value='solid';info('เลือกสีพื้น '+rgb(result.color))});return
+  const isFh=!!maskFreehand, bid=isFh?FREEHAND_MASK_ID:id;
+  const pickPayload=isFh?{id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,point:p}:{id:bid,bubble_id:bid,freehand:false,point:p};
+  run(async()=>{const result=await api(key+'/page/'+n+'/pick_color',pickPayload);$('solidColor').value=rgb(result.color);$('maskMethod').value='solid';info('เลือกสีพื้น '+rgb(result.color),'','success')});return
  }
  if(drawFrame){
   drag={kind:'draw',start:p,end:p};
@@ -4388,12 +4596,18 @@ $('viewport').onpointerup=e=>{
   document.body.classList.remove('mask-painting');
   maskStrokes.push({points:d.points,radius:d.radius,erase:d.erase});
   if(maskStrokes.length>MAX_MASK_UNDO)maskStrokes.splice(0,maskStrokes.length-MAX_MASK_UNDO);
-  const bid=activeMaskBid(), isFh=maskFreehand;
-  const path=key+'/page/'+n+'/mask_paint',payload={id:bid,freehand:isFh,points:d.points,radius:d.radius,erase:d.erase};
+  const isFh=!!maskFreehand, bid=isFh?FREEHAND_MASK_ID:id, strokeTok=maskSessionToken;
+  const path=key+'/page/'+n+'/mask_paint';
+  const payload=isFh
+   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:strokeTok,points:d.points,radius:d.radius,erase:d.erase}
+   : {id:bid,bubble_id:bid,freehand:false,session_token:strokeTok,points:d.points,radius:d.radius,erase:d.erase};
   const hadPreview=hasMaskPreview||maskPreviewOn;
   hasMaskPreview=false;maskPreviewOn=false;
   if(hadPreview)bars();
-  strokeWrites=strokeWrites.catch(()=>{}).then(()=>api(path,payload)).catch(err=>{maskBaseBitmap=null;info(err.message);invalidateCurrentPageMaskCache(bid);image();throw err});
+  strokeWrites=strokeWrites.catch(()=>{}).then(()=>maskStartPromise.catch(()=>{})).then(()=>{
+   if(strokeTok!==maskSessionToken)return;
+   return api(path,payload);
+  }).catch(err=>{maskBaseBitmap=null;if(strokeTok===maskSessionToken){info(err.message,'','error');invalidateCurrentPageMaskCache(bid);image()}throw err});
   strokeWrites.catch(()=>{});
   return
  }
@@ -4534,6 +4748,7 @@ function setPanelCollapsed(which,collapsed,persist=true){
  if(persist){
   try{localStorage.setItem(PANEL_STORAGE_PREFIX+which,isHidden?'1':'0')}catch{}
  }
+ invalidateViewportRectCache();
 }
 function side(which){
  let node=$(which);if(!node)return;
@@ -5143,8 +5358,8 @@ const commands={
  pipette:['ดูดสีพื้นจากภาพ',()=>{if(maskEdit){samplingPixel=true;info('คลิกบนภาพเพื่อเลือกสีพื้นต้นฉบับ')}} ,''],
  batchMask:['2 Mask ทุกหน้า',()=>batch('mask',{},'original'),'2'],
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
- move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);drawFrame=false;move=!move;if(move&&bubble()?.translation?.trim()&&view!=='thai'){view='thai';image()}bars();draw()},'V'],
- addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);move=false;drawFrame=!drawFrame;bars();draw();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'')},'N'],
+ move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly()}},'V'],
+ addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);const hadMove=move;move=false;drawFrame=!drawFrame;bars();if(hadMove)syncSelectionHandlesOnly();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'','','success')},'N'],
  deleteFrame:['ลบกรอบที่เลือก (รองรับ Multi-Select)',()=>{const ids=getSelectedIds();if(!ids.length){info('เลือกกรอบก่อนลบ');return}return deleteBubblesByIds(ids)},'Del'],
  rapidBubble:['RapidOCR ช่องนี้',()=>{if(!bubble()){info('เลือกกรอบข้อความก่อนอ่าน RapidOCR');return}return command('ocr_bubble',false,{lang:ocrLang})},''],
  applyPreset:['จัดฟอนต์ตามโปรไฟล์',applyFontPreset,''],
@@ -5154,9 +5369,9 @@ const commands={
  maskEdit:['แก้ Mask รายช่อง (Ctrl+Wheel ปรับขนาดพู่กัน)',()=>(maskEdit&&!maskFreehand)?cancelMaskEdit():startMaskEdit(),'M'],
  freehandClean:['คลีนอิสระ Remove Tool (ระบายจุดไหนก็ได้ไม่ต้องสร้างกรอบ)',()=>(maskEdit&&maskFreehand)?cancelMaskEdit():startFreehandClean(),'J'],
  maskUndo:['ย้อน Mask',undoMaskEdit,''],
- diffusionRepair:['วาดซ่อมด้วย BrushNet',()=>previewMaskEdit('diffusion'),''],
- maskPreview:['Preview Clean รายช่อง',()=>previewMaskEdit(),''],
- maskApply:['บันทึกผล Clean (ตกลง)',applyMaskEdit,''],
+ diffusionRepair:['วาดซ่อมด้วย BrushNet',aiInpaintMask,''],
+ maskPreview:['Preview Clean รายช่อง',previewMask,''],
+ maskApply:['บันทึกผล Clean (ตกลง)',applyMaskEdit,'Enter'],
  maskCancel:['ยกเลิกแก้ Mask',()=>cancelMaskEdit(),'Esc'],
  cropMode:['Crop ตัดขอบภาพสไตล์ Photoshop',()=>cropMode?cancelCropMode():startCropMode(),'C'],
  cropReset:['รีเซ็ตกรอบ Crop เต็มภาพ',resetCropRect,''],
@@ -5194,7 +5409,7 @@ const commands={
  panHand:['แพน / เลื่อนภาพ (Hand Tool · ใช้ได้ทุกโหมด)',()=>info('กด Spacebar ค้าง + คลิกซ้ายค้างลากเพื่อแพนภาพได้ในทุกโหมด'),'Space+Drag'],
  eyedropText:['ดูดสีข้อความจากภาพ (Eyedropper)',()=>toggleButtonEyedropper('text'),''],
  eyedropStroke:['ดูดสี Stroke จากภาพ (หรือ Alt+Click ในหน้าต่างสี)',()=>toggleButtonEyedropper('stroke'),'Alt+Click'],
- fit:['ซูมพอดีหน้า (Fit)',()=>{fit();draw()},'0'],
+ fit:['ซูมพอดีหน้า (Fit)',()=>{fit();draw();centerViewport(false)},'0'],
  compareOriginal:['เทียบภาพต้นฉบับ + Text (เปิด/ปิดตา)',toggleCompareOriginal,'Tab'],
  left:['พับ/กาง แผงซ้าย',()=>side('left'),'['],
  right:['พับ/กาง แผงขวา (Inspector)',()=>side('right'),']'],
@@ -5386,7 +5601,7 @@ document.onclick=e=>{
  if(c)run(c==='palette'?palette:commands[c][1]);
  let z=e.target.closest('[data-zoom]');if(z)scale(zoom*+z.dataset.zoom)
 };
-$('percent').onclick=()=>scale(1);
+$('percent').onclick=()=>{scale(1);centerViewport(true)};
 $('brush').onclick=()=>{erase=false;bars()};
 $('eraser').onclick=()=>{erase=true;bars()};
 $('radius').oninput=()=>{$('radiusValue').value=$('radius').value;updateCursor()};
@@ -5467,7 +5682,10 @@ document.onkeydown=e=>{
  }
  if(editing)return;
  if(cropMode&&!mod&&!e.altKey&&(code==='Enter'||code==='NumpadEnter')){
-  e.preventDefault();run(applyCropMode);return;
+  e.preventDefault();if(!e.repeat)run(applyCropMode);return;
+ }
+ if(maskEdit&&!mod&&!e.altKey&&!gradModalOpen&&!strokeModalOpen&&!outerGlowModalOpen&&(code==='Enter'||code==='NumpadEnter')){
+  e.preventDefault();if(!e.repeat)run(applyMaskEdit);return;
  }
  if(code==='Tab'&&!mod&&!e.altKey&&!e.shiftKey){
   if(!gradModalOpen&&!strokeModalOpen&&!outerGlowModalOpen&&page()&&!maskEdit&&!cropMode){
@@ -5477,7 +5695,7 @@ document.onkeydown=e=>{
   }
  }
  if(mod&&!e.altKey){
-  if(code==='Digit0'||code==='Numpad0'){e.preventDefault();fit();draw();return}
+  if(code==='Digit0'||code==='Numpad0'){e.preventDefault();fit();draw();centerViewport(false);return}
   if(code==='Equal'||code==='NumpadAdd'){e.preventDefault();scale(zoom*1.2);return}
   if(code==='Minus'||code==='NumpadSubtract'){e.preventDefault();scale(zoom*.83);return}
   if(code==='KeyZ'&&!e.shiftKey){e.preventDefault();run(maskEdit?undoMaskEdit:performUndo);return}

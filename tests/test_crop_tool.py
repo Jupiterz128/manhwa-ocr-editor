@@ -325,7 +325,7 @@ class CropToolBrowserTests(unittest.TestCase):
                         # 4) English 'c' enters Crop mode -> drag SE handle -> Esc cancels without changing image
                         tab.keyboard.press('c')
                         tab.locator('#cropBar').wait_for(state='visible')
-                        tab.evaluate("document.getElementById('viewport').scrollTop = 400")
+                        tab.evaluate("document.getElementById('viewport').scrollTop = document.getElementById('viewport').scrollHeight")
                         tab.wait_for_timeout(40)
                         se = tab.locator('.crop-handle.ch-se').bounding_box()
                         tab.mouse.move(se['x'] + se['width'] / 2, se['y'] + se['height'] / 2)
@@ -362,7 +362,7 @@ class CropToolBrowserTests(unittest.TestCase):
                         tab.mouse.move(nw['x'] + nw['width'] / 2 + 100, nw['y'] + nw['height'] / 2 + 120, steps=6)
                         tab.mouse.up()
 
-                        tab.evaluate("document.getElementById('viewport').scrollTop = 400")
+                        tab.evaluate("document.getElementById('viewport').scrollTop = document.getElementById('viewport').scrollHeight")
                         tab.wait_for_timeout(40)
                         se = tab.locator('.crop-handle.ch-se').bounding_box()
                         tab.mouse.move(se['x'] + se['width'] / 2, se['y'] + se['height'] / 2)

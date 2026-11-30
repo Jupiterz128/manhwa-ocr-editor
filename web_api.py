@@ -1266,7 +1266,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
             if reg is None:
                 continue
             im.paste((109, 85, 240), reg.box, Image.fromarray((reg.mask * 0.55).astype('uint8')))
-    elif view in ('mask_base','mask_alpha','mask_draft') and bid == FREEHAND_MASK_ID:
+    elif view in ('mask_base','mask_alpha','mask_draft') and bid in (FREEHAND_MASK_ID, ''):
         base = _page_clean_image(page).copy()
         sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
         if view == 'mask_alpha':
@@ -1283,7 +1283,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
             im = base
         else:
             im = base
-    elif view == 'mask_preview' and bid == FREEHAND_MASK_ID:
+    elif view == 'mask_preview' and bid in (FREEHAND_MASK_ID, ''):
         base = _page_clean_image(page)
         sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
         preview_patch = sess.get('preview_patch') if sess else None
@@ -2056,18 +2056,41 @@ def batch_action(key: str, action: str, d: dict):
         return dict(pages=[summary(p) for p in pages], note=note)
 
 
+MASK_ACTIONS = {
+    'mask_start',
+    'mask_paint',
+    'mask_stroke',
+    'mask_undo',
+    'mask_preview',
+    'mask_inpaint',
+    'mask_apply',
+    'mask_cancel',
+    'mask_rebuild',
+}
+
+
 @app.post('/api/{key}/page/{n}/{action}')
 def action(key: str, n: int, action: str, d: dict):
     with lock:
-        is_freehand = (d.get('id') == FREEHAND_MASK_ID) or bool(d.get('freehand'))
-        if action=='mask_paint':
-            target_id = FREEHAND_MASK_ID if is_freehand else d.get('id')
+        raw_id = d.get('id')
+        raw_bubble_id = d.get('bubble_id')
+        effective_bid = raw_id if raw_id not in (None, '') else raw_bubble_id
+        is_freehand = (
+            bool(d.get('freehand'))
+            or raw_id == FREEHAND_MASK_ID
+            or raw_bubble_id == FREEHAND_MASK_ID
+            or (action in MASK_ACTIONS and (effective_bid is None or str(effective_bid).strip() == ''))
+        )
+        if action in ('mask_paint', 'mask_stroke'):
+            target_id = FREEHAND_MASK_ID if is_freehand else effective_bid
             sess=mask_sessions.get((key,n,target_id))
             if not sess:
                 if is_freehand:
                     pages_tmp, _ = load(key)
                     p_tmp, _ = find(pages_tmp, n, None)
                     sess = _get_or_init_freehand_session(key, n, _page_clean_image(p_tmp))
+                    if 'session_token' in d:
+                        sess['session_token'] = d.get('session_token')
                 else:
                     raise ValueError('เปิดโหมดแก้ Mask ก่อนระบาย')
             reg=sess['region']
@@ -2085,7 +2108,8 @@ def action(key: str, n: int, action: str, d: dict):
             sess['preview_patch']=None
             return dict(has_preview=False,note='ปรับมาสก์แล้ว')
         pages, masks = load(key)
-        p, b = find(pages, n, None if is_freehand else d.get('id'))
+        lookup_bid = None if (is_freehand or action == 'mask_cancel') else effective_bid
+        p, b = find(pages, n, lookup_bid)
         targets = [b] if b else p.bubbles
         im = _page_original_image(p)
         clean_src = _page_clean_base_image(p)
@@ -2393,12 +2417,14 @@ def action(key: str, n: int, action: str, d: dict):
                     masks.pop(b.id, None)
         elif action == 'mask_start' and is_freehand:
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
-            _get_or_init_freehand_session(key, n, _page_clean_image(p))
+            sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
+            if 'session_token' in d:
+                sess['session_token'] = d.get('session_token')
             return dict(
                 page=summary(p),
                 has_preview=False,
                 freehand=True,
-                note='โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกดตกลงได้เลย',
+                note='โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกด Enter หรือ ตกลง ได้เลย',
             )
         elif action == 'mask_undo' and is_freehand:
             sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
@@ -2414,19 +2440,19 @@ def action(key: str, n: int, action: str, d: dict):
             else:
                 note = 'ไม่มีประวัติ Mask ให้ย้อน'
             return dict(page=summary(p), has_preview=False, note=note)
-        elif action == 'mask_preview' and is_freehand:
+        elif action in ('mask_preview', 'mask_inpaint') and is_freehand:
             mask_src = _page_clean_image(p)
             sess = _get_or_init_freehand_session(key, n, mask_src)
             reg = sess['region']
             if not sess.get('has_strokes') or not np.any(reg.mask):
                 return dict(page=summary(p), has_preview=False, note='กรุณาระบายบริเวณที่ต้องการคลีนก่อน')
             cleaner = get_cleaner()
-            if d.get('engine') == 'diffusion':
+            if action == 'mask_inpaint' or d.get('engine') == 'diffusion':
                 from diffusion_cleaner import repair
                 repaired, mask = repair(reg, cleaner, sess['source'])
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', '')
                 return dict(page=summary(p), has_preview=True, method='diffusion',
-                            note='AI วาดซ่อมเสร็จแล้ว กดตกลงเพื่อบันทึก')
+                            note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
             repaired, mask, method, quality = clean_checked(
                 cleaner, reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel, reader=None
             )
@@ -2461,17 +2487,29 @@ def action(key: str, n: int, action: str, d: dict):
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
             note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
         elif action == 'mask_cancel' and is_freehand:
-            mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+            skey = (key, n, FREEHAND_MASK_ID)
+            existing = mask_sessions.get(skey)
+            req_tok = d.get('session_token')
+            if (
+                existing is not None
+                and req_tok is not None
+                and existing.get('session_token') is not None
+                and existing.get('session_token') != req_tok
+            ):
+                return dict(page=summary(p), has_preview=False, ignored=True, note='')
+            mask_sessions.pop(skey, None)
             return dict(page=summary(p), has_preview=False, note='ยกเลิกโหมดคลีนอิสระแล้ว')
         elif action == 'mask_start' and b:
             mask_sessions.pop((key, n, b.id), None)
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
             mask_src = compose_page(clean_src, other) if other else clean_src
-            _get_or_init_mask_session(key, n, mask_src, b, masks)
+            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
+            if 'session_token' in d:
+                sess['session_token'] = d.get('session_token')
             return dict(
                 page=summary(p),
                 has_preview=False,
-                note='โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview เพื่อดูผลก่อนบันทึก',
+                note='โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview หรือ Enter เพื่อบันทึก',
             )
         elif action=='mask_rebuild' and b:
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
@@ -2496,18 +2534,18 @@ def action(key: str, n: int, action: str, d: dict):
             else:
                 note = 'ไม่มีประวัติ Mask ให้ย้อน'
             return dict(page=summary(p), has_preview=False, note=note)
-        elif action == 'mask_preview' and b:
+        elif action in ('mask_preview', 'mask_inpaint') and b:
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
             mask_src = compose_page(clean_src, other) if other else clean_src
             sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             reg = sess['region']
             cleaner = get_cleaner()
-            if d.get('engine') == 'diffusion':
+            if action == 'mask_inpaint' or d.get('engine') == 'diffusion':
                 from diffusion_cleaner import repair
                 repaired, mask = repair(reg, cleaner, mask_src)
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', b.id)
                 return dict(page=summary(p), has_preview=True, method='diffusion',
-                            note='AI วาดซ่อมเสร็จแล้ว กดตกลงเพื่อบันทึก')
+                            note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
             verify = None if reg.manual_edited else _make_verifier(reg)
             repaired, mask, method, quality = clean_checked(
                 cleaner, reg, method=d.get('method', 'auto'), color=d.get('color'), cancel=cancel, reader=verify
@@ -2539,8 +2577,20 @@ def action(key: str, n: int, action: str, d: dict):
             p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') != b.id] + [patch]
             mask_sessions.pop((key, n, b.id), None)
             note = 'บันทึกผล Clean ของกรอบนี้แล้ว'
-        elif action == 'mask_cancel' and b:
-            mask_sessions.pop((key, n, b.id), None)
+        elif action == 'mask_cancel':
+            cancel_bid = effective_bid or (b.id if b else '')
+            if cancel_bid:
+                skey = (key, n, cancel_bid)
+                existing = mask_sessions.get(skey)
+                req_tok = d.get('session_token')
+                if (
+                    existing is not None
+                    and req_tok is not None
+                    and existing.get('session_token') is not None
+                    and existing.get('session_token') != req_tok
+                ):
+                    return dict(page=summary(p), has_preview=False, ignored=True, note='')
+                mask_sessions.pop(skey, None)
             return dict(page=summary(p), has_preview=False, note='ยกเลิกการแก้ Mask แล้ว (ไม่บันทึกทับ)')
         elif action == 'crop':
             return _crop_page_in_place(key, n, pages, masks, d)
