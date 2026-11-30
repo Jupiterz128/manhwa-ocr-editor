@@ -1,7 +1,7 @@
 """Unit and Chromium browser tests for the 5 Manhwa OCR Editor 4.0 upgrades:
 1. Freehand J tool race-condition fix (0 bubbles, slow mask_start, M->Esc->J, no 'ไม่พบกรอบ')
 2. Enter / NumpadEnter confirm in M and J mask modes (+ 'ตกลง Enter' label)
-3. Animated GPU gradient wave status pill (loading yellow / success green / error red, 10s auto-hide, pointer-events:none)
+3. Soft Neon Glow Pulse status pill (GPU-accelerated LED dot + outer glow, loading yellow 1.35s / success green 1.6s / error red 1.05s, 6s auto-hide, anti-stacking, never stuck loading, pointer-events:none)
 4. Photoshop-style Free Pan / Overscroll unlocking top & bottom edges past viewport center across 1280x720 / 1366x768 / 1920x1080
 5. Zero-perceived-delay tool switching (<30ms for V/M/J/C/N/Tab) + idle ImageBitmap clean cache pre-warming
 """
@@ -62,15 +62,23 @@ class FiveUpgradesBackendTests(unittest.TestCase):
         self.assertIn('data-cmd="maskApply"', html)
         self.assertIn('ตกลง <kbd>Enter</kbd>', html)
 
-        # 3. Animated gradient wave status pill + pointer-events: none + 3 states
+        # 3. Soft Neon Glow Pulse status pill + LED dot + pointer-events: none + 3 states
         for css_token in (
             'pointer-events:none',
             '#notice button,#notice a{pointer-events:auto',
+            'border-radius:9999px',
             '#notice.notice-loading',
             '#notice.notice-success',
             '#notice.notice-error',
             '#notice.notice-fade-out',
-            '@keyframes noticeWaveSlide',
+            '@keyframes noticeGlowPulse',
+            '@keyframes noticeLedPulse',
+            'animation-duration:1.35s',
+            'animation-duration:1.6s',
+            'animation-duration:1.05s',
+            '#fde68a',
+            '#a7f3d0',
+            '#fecaca',
             '--overscroll-x',
             '--overscroll-y',
         ):
@@ -83,7 +91,9 @@ class FiveUpgradesBackendTests(unittest.TestCase):
             "bubble_id:''",
             'function previewMask(',
             'function aiInpaintMask(',
-            'STATUS_AUTO_HIDE_MS=10000',
+            'STATUS_AUTO_HIDE_MS=6000',
+            'function clearLoadingNotice(',
+            'clearTimeout(noticeTimer)',
             'updateOverscrollPadding',
             'centerViewport',
             'prewarmPageCleanBitmap',
@@ -309,6 +319,7 @@ class FiveUpgradesBrowserTests(unittest.TestCase):
 
                     notice_after_j = tab.locator('#notice').inner_text()
                     self.assertNotIn('ไม่พบกรอบ', notice_after_j)
+                    self.assertEqual(tab.locator('#notice').get_attribute('data-status'), 'success')
                     self.assertEqual(len(apply_payloads), 1)
                     self.assertTrue(apply_payloads[0].get('freehand'))
                     self.assertEqual(apply_payloads[0].get('bubble_id'), '')
@@ -382,78 +393,182 @@ class FiveUpgradesBrowserTests(unittest.TestCase):
                     tab.locator('#cleanPanel').wait_for(state='hidden')
 
                     # =====================================================================
-                    # TEST 3: Animated Gradient Wave Status Pill (loading -> success / error) + 10s Auto-Hide
+                    # TEST 3: Soft Neon Glow Pulse + LED dot + 6s Auto-Hide + Anti-Stacking + Never-Stuck Loading
                     # =====================================================================
-                    pill_check = tab.evaluate("""() => {
+                    pill_check = tab.evaluate("""async () => {
                       const origSetTimeout = window.setTimeout;
+                      const origClearTimeout = window.clearTimeout;
                       const capturedTimers = [];
+                      const clearedIds = [];
+                      let fakeId = 90000;
                       window.setTimeout = (fn, delay, ...args) => {
-                        capturedTimers.push({ delay, fn });
-                        return origSetTimeout(fn, delay, ...args);
+                        const tid = ++fakeId;
+                        capturedTimers.push({ id: tid, delay, fn });
+                        return tid;
+                      };
+                      window.clearTimeout = (tid) => {
+                        if (tid) clearedIds.push(tid);
+                        return origClearTimeout(tid);
                       };
                       try {
                         const n = document.getElementById('notice');
                         info('กำลังคลีนอิสระด้วย LaMa…', '', 'loading');
+                        const loadingDot = n.querySelector('.notice-dot');
                         const loadingState = {
+                          autoHideConst: STATUS_AUTO_HIDE_MS,
                           cls: n.className,
                           status: n.dataset.status,
                           autoHide: n.dataset.autoHideMs || null,
                           pe: getComputedStyle(n).pointerEvents,
-                          waveAnim: getComputedStyle(n, '::before').animationName,
+                          radius: getComputedStyle(n).borderRadius,
+                          glowAnim: getComputedStyle(n, '::before').animationName,
+                          glowDur: getComputedStyle(n, '::before').animationDuration,
+                          ledAnim: loadingDot ? getComputedStyle(loadingDot).animationName : null,
+                          ledDur: loadingDot ? getComputedStyle(loadingDot).animationDuration : null,
                           timersAfterLoading: capturedTimers.length
                         };
 
                         info('คลีนอิสระเรียบร้อย', 'D:/ManhwaOCR', 'success');
+                        const successDot = n.querySelector('.notice-dot');
                         const successBtn = n.querySelector('.btn-reveal');
+                        const successTimer = capturedTimers[capturedTimers.length - 1];
                         const successState = {
                           cls: n.className,
                           status: n.dataset.status,
                           autoHide: n.dataset.autoHideMs || null,
                           pe: getComputedStyle(n).pointerEvents,
                           btnPe: successBtn ? getComputedStyle(successBtn).pointerEvents : null,
-                          delay: capturedTimers[capturedTimers.length - 1]?.delay
+                          glowAnim: getComputedStyle(n, '::before').animationName,
+                          glowDur: getComputedStyle(n, '::before').animationDuration,
+                          ledAnim: successDot ? getComputedStyle(successDot).animationName : null,
+                          ledDur: successDot ? getComputedStyle(successDot).animationDuration : null,
+                          delay: successTimer?.delay
                         };
 
+                        // Replace with error immediately: must cancel previous timer & never stack DOM nodes
                         info('เกิดข้อผิดพลาดจำลอง', '', 'error');
+                        const errorDot = n.querySelector('.notice-dot');
                         const errorTimer = capturedTimers[capturedTimers.length - 1];
+                        const prevTimerCleared = clearedIds.includes(successTimer.id);
+                        // Even if a stale timer callback fires late, it must not clear the newer notice
+                        successTimer.fn();
                         const errorState = {
                           cls: n.className,
                           status: n.dataset.status,
                           autoHide: n.dataset.autoHideMs || null,
-                          delay: errorTimer?.delay
+                          glowAnim: getComputedStyle(n, '::before').animationName,
+                          glowDur: getComputedStyle(n, '::before').animationDuration,
+                          ledAnim: errorDot ? getComputedStyle(errorDot).animationName : null,
+                          ledDur: errorDot ? getComputedStyle(errorDot).animationDuration : null,
+                          delay: errorTimer?.delay,
+                          prevTimerCleared,
+                          noticeCount: document.querySelectorAll('#notice').length,
+                          dotCount: n.querySelectorAll('.notice-dot').length,
+                          spanCount: n.querySelectorAll('span').length,
+                          text: n.textContent
                         };
 
-                        // Trigger the 10s auto-hide callback immediately to verify fade-out & clear!
+                        // Trigger the 6s auto-hide callback immediately to verify fade-out & clear!
                         errorTimer.fn();
                         const fadingCls = n.className;
                         const fadeTimer = capturedTimers[capturedTimers.length - 1];
                         fadeTimer.fn();
                         const clearedText = n.textContent;
-                        return { loadingState, successState, errorState, fadingCls, clearedText };
+
+                        // Verify withBusy NEVER leaves loading stuck when:
+                        // (a) job finishes silently without calling info()
+                        await withBusy(async () => { return 'silent-done'; }, 'กำลังประมวลผลเงียบ…');
+                        const afterSilentBusy = {
+                          status: n.dataset.status || null,
+                          text: n.textContent,
+                          busy
+                        };
+
+                        // (b) job throws a regular error
+                        await withBusy(async () => { throw new Error('จำลองล้มเหลว'); }, 'กำลังทดสอบ Error…').catch(() => {});
+                        const afterErrBusy = {
+                          status: n.dataset.status || null,
+                          autoHide: n.dataset.autoHideMs || null,
+                          text: n.textContent,
+                          busy
+                        };
+
+                        // (c) job throws MISSING_GEMINI_KEY
+                        await withBusy(async () => {
+                          const err = new Error('missing gemini key');
+                          err.code = 'MISSING_GEMINI_KEY';
+                          throw err;
+                        }, 'กำลังแปลภาษา…').catch(() => {});
+                        const afterMissingKeyBusy = {
+                          status: n.dataset.status || null,
+                          text: n.textContent,
+                          busy
+                        };
+
+                        return {
+                          loadingState,
+                          successState,
+                          errorState,
+                          fadingCls,
+                          clearedText,
+                          afterSilentBusy,
+                          afterErrBusy,
+                          afterMissingKeyBusy
+                        };
                       } finally {
                         window.setTimeout = origSetTimeout;
+                        window.clearTimeout = origClearTimeout;
                       }
                     }""")
+                    self.assertEqual(pill_check['loadingState']['autoHideConst'], 6000)
                     self.assertIn('notice-loading', pill_check['loadingState']['cls'])
                     self.assertEqual(pill_check['loadingState']['status'], 'loading')
                     self.assertIsNone(pill_check['loadingState']['autoHide'])
                     self.assertEqual(pill_check['loadingState']['pe'], 'none')
-                    self.assertEqual(pill_check['loadingState']['waveAnim'], 'noticeWaveSlide')
+                    self.assertEqual(pill_check['loadingState']['radius'], '9999px')
+                    self.assertEqual(pill_check['loadingState']['glowAnim'], 'noticeGlowPulse')
+                    self.assertEqual(pill_check['loadingState']['glowDur'], '1.35s')
+                    self.assertEqual(pill_check['loadingState']['ledAnim'], 'noticeLedPulse')
+                    self.assertEqual(pill_check['loadingState']['ledDur'], '1.35s')
                     self.assertEqual(pill_check['loadingState']['timersAfterLoading'], 0)
 
                     self.assertIn('notice-success', pill_check['successState']['cls'])
                     self.assertEqual(pill_check['successState']['status'], 'success')
-                    self.assertEqual(pill_check['successState']['autoHide'], '10000')
+                    self.assertEqual(pill_check['successState']['autoHide'], '6000')
                     self.assertEqual(pill_check['successState']['pe'], 'none')
                     self.assertEqual(pill_check['successState']['btnPe'], 'auto')
-                    self.assertEqual(pill_check['successState']['delay'], 10000)
+                    self.assertEqual(pill_check['successState']['glowAnim'], 'noticeGlowPulse')
+                    self.assertEqual(pill_check['successState']['glowDur'], '1.6s')
+                    self.assertEqual(pill_check['successState']['ledAnim'], 'noticeLedPulse')
+                    self.assertEqual(pill_check['successState']['ledDur'], '1.6s')
+                    self.assertEqual(pill_check['successState']['delay'], 6000)
 
                     self.assertIn('notice-error', pill_check['errorState']['cls'])
                     self.assertEqual(pill_check['errorState']['status'], 'error')
-                    self.assertEqual(pill_check['errorState']['autoHide'], '10000')
-                    self.assertEqual(pill_check['errorState']['delay'], 10000)
+                    self.assertEqual(pill_check['errorState']['autoHide'], '6000')
+                    self.assertEqual(pill_check['errorState']['glowAnim'], 'noticeGlowPulse')
+                    self.assertEqual(pill_check['errorState']['glowDur'], '1.05s')
+                    self.assertEqual(pill_check['errorState']['ledAnim'], 'noticeLedPulse')
+                    self.assertEqual(pill_check['errorState']['ledDur'], '1.05s')
+                    self.assertEqual(pill_check['errorState']['delay'], 6000)
+                    self.assertTrue(pill_check['errorState']['prevTimerCleared'])
+                    self.assertEqual(pill_check['errorState']['noticeCount'], 1)
+                    self.assertEqual(pill_check['errorState']['dotCount'], 1)
+                    self.assertEqual(pill_check['errorState']['spanCount'], 1)
+                    self.assertEqual(pill_check['errorState']['text'], 'เกิดข้อผิดพลาดจำลอง')
+                    self.assertNotIn('คลีนอิสระเรียบร้อย', pill_check['errorState']['text'])
                     self.assertIn('notice-fade-out', pill_check['fadingCls'])
                     self.assertEqual(pill_check['clearedText'], '')
+
+                    self.assertIsNone(pill_check['afterSilentBusy']['status'])
+                    self.assertEqual(pill_check['afterSilentBusy']['text'], '')
+                    self.assertFalse(pill_check['afterSilentBusy']['busy'])
+                    self.assertEqual(pill_check['afterErrBusy']['status'], 'error')
+                    self.assertEqual(pill_check['afterErrBusy']['autoHide'], '6000')
+                    self.assertFalse(pill_check['afterErrBusy']['busy'])
+                    self.assertIsNone(pill_check['afterMissingKeyBusy']['status'])
+                    self.assertEqual(pill_check['afterMissingKeyBusy']['text'], '')
+                    self.assertFalse(pill_check['afterMissingKeyBusy']['busy'])
 
                     # =====================================================================
                     # TEST 4: Photoshop-Style Overscroll Pan across 1280x720, 1366x768, 1920x1080

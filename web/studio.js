@@ -52,26 +52,34 @@ const bubbleIndex=b=>(page()?.bubbles||[]).findIndex(x=>x.id===b?.id);
 const bubbleCode=b=>{let i=bubbleIndex(b);return i>=0?'B'+String(i+1).padStart(2,'0'):(b?.id||'')};
 const rgb=color=>'#'+(color||[0,0,0]).map(x=>Number(x).toString(16).padStart(2,'0')).join('');
 const triplet=s=>[1,3,5].map(i=>parseInt(s.slice(i,i+2),16));
-const STATUS_AUTO_HIDE_MS=10000;
-let noticeTimer=0, noticeFadeTimer=0;
+const STATUS_AUTO_HIDE_MS=6000;
+let noticeTimer=0, noticeFadeTimer=0, noticeSeq=0;
 function inferNoticeState(txt){
  const s=String(txt||'').trim();
  if(!s)return 'success';
- if(/^กำลัง|…$|\.\.\.$|ดาวน์โหลด|กำลังประมวลผล|กำลังโหลด/i.test(s))return 'loading';
  if(/ไม่สำเร็จ|ไม่พบ|ผิดพลาด|ล้มเหลว|ไม่สามารถ|error|failed|http\s+\d|กรุณา|เลือกกรอบก่อน|เปิดโปรเจกต์ก่อน|เปิดภาพก่อน|ยืนยันการอ่าน|อย่างน้อย|ไม่มีรายการ|ไม่มีประวัติ/i.test(s))return 'error';
+ if(/^กำลัง|…$|\.\.\.$|กำลังดาวน์โหลด|กำลังประมวลผล|กำลังโหลด/i.test(s))return 'loading';
  return 'success';
+}
+function clearLoadingNotice(expectedSeq=0){
+ const box=$('notice');
+ if(!box||box.dataset.status!=='loading')return;
+ if(expectedSeq&&Number(box.dataset.seq||0)!==expectedSeq)return;
+ info('');
 }
 function info(txt,revealPath='',state='auto'){
  clearTimeout(noticeTimer);noticeTimer=0;
  clearTimeout(noticeFadeTimer);noticeFadeTimer=0;
  let box=$('notice');
- if(!box)return;
+ if(!box)return 0;
+ const mySeq=++noticeSeq;
+ box.dataset.seq=String(mySeq);
  box.replaceChildren();
  box.classList.remove('notice-loading','notice-success','notice-error','notice-fade-out','notice-visible');
  if(!txt){
   delete box.dataset.status;
   delete box.dataset.autoHideMs;
-  return;
+  return mySeq;
  }
  const resolved=(state==='loading'||state==='success'||state==='error')?state:inferNoticeState(txt);
  let dot=el('i');dot.className='notice-dot';dot.setAttribute('aria-hidden','true');
@@ -91,15 +99,17 @@ function info(txt,revealPath='',state='auto'){
   box.dataset.autoHideMs=String(STATUS_AUTO_HIDE_MS);
   noticeTimer=setTimeout(()=>{
    noticeTimer=0;
+   if(Number(box.dataset.seq||0)!==mySeq)return;
    box.classList.add('notice-fade-out');
    noticeFadeTimer=setTimeout(()=>{
     noticeFadeTimer=0;
-    if(box.classList.contains('notice-fade-out'))info('');
+    if(Number(box.dataset.seq||0)===mySeq&&box.classList.contains('notice-fade-out'))info('');
    },340);
   },STATUS_AUTO_HIDE_MS);
  }
+ return mySeq;
 }
-async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){openMissingGeminiKeyModal(e.message);return}info(e.message||'เกิดข้อผิดพลาด','','error')}}
+async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){clearLoadingNotice();openMissingGeminiKeyModal(e.message);return}info(e?.message||'เกิดข้อผิดพลาด','','error')}}
 async function api(path,data){
  let opts=data===undefined?{}:{method:'POST',headers:{'x-studio':'editor'},body:data};
  if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
@@ -409,23 +419,37 @@ async function project(k,title){
 }
 async function openPsdFiles(){
  await flush();
- info('กำลังเปิดไฟล์ .psd…');
- const res=await api('open-psd',{});
- if(res&&!res.cancelled){
-  if($('dialog').open)$('dialog').close();
-  await project(res.key,res.name);
-  info('เปิดไฟล์ PSD แล้ว ('+res.count+' หน้า) · กด Tab เทียบภาพต้นฉบับได้ทันที',res.paths?.[0]||'')
- }else{info('')}
+ const loadSeq=info('กำลังเปิดไฟล์ .psd…','','loading');
+ try{
+  const res=await api('open-psd',{});
+  if(res&&!res.cancelled){
+   if($('dialog').open)$('dialog').close();
+   await project(res.key,res.name);
+   info('เปิดไฟล์ PSD แล้ว ('+res.count+' หน้า) · กด Tab เทียบภาพต้นฉบับได้ทันที',res.paths?.[0]||'','success');
+  }else{clearLoadingNotice(loadSeq)}
+ }catch(e){
+  info(e?.message||'เปิดไฟล์ PSD ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
+  clearLoadingNotice(loadSeq);
+ }
 }
 async function openPsdFolder(){
  await flush();
- info('กำลังเปิดโฟลเดอร์ .psd…');
- const res=await api('open-psd-folder',{});
- if(res&&!res.cancelled){
-  if($('dialog').open)$('dialog').close();
-  await project(res.key,res.name);
-  info('เปิดโฟลเดอร์ PSD แล้ว ('+res.count+' หน้า) · กด Tab เทียบภาพต้นฉบับได้ทันที',res.folder||'')
- }else{info('')}
+ const loadSeq=info('กำลังเปิดโฟลเดอร์ .psd…','','loading');
+ try{
+  const res=await api('open-psd-folder',{});
+  if(res&&!res.cancelled){
+   if($('dialog').open)$('dialog').close();
+   await project(res.key,res.name);
+   info('เปิดโฟลเดอร์ PSD แล้ว ('+res.count+' หน้า) · กด Tab เทียบภาพต้นฉบับได้ทันที',res.folder||'','success');
+  }else{clearLoadingNotice(loadSeq)}
+ }catch(e){
+  info(e?.message||'เปิดโฟลเดอร์ PSD ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
+  clearLoadingNotice(loadSeq);
+ }
 }
 async function projectList(){
  let m=modal('เปิดโปรเจกต์');
@@ -448,7 +472,25 @@ async function saveProjectJson(saveAs=false){
  info(res.note,res.path)
 }
 $('open').onclick=()=>run(projectList);$('create').onclick=$('pick').onclick=()=>$('files').click();
-$('files').onchange=()=>run(async()=>{if(!$('files').files.length)return;await flush();let form=new FormData();for(let f of $('files').files)form.append('files',f);info('กำลังเปิดโปรเจกต์…');let k=await api('projects',form);await project(k,$('files').files[0].name);$('files').value='';info('')});
+$('files').onchange=()=>run(async()=>{
+ if(!$('files').files.length)return;
+ await flush();
+ let form=new FormData();
+ const firstName=$('files').files[0].name;
+ for(let f of $('files').files)form.append('files',f);
+ const loadSeq=info('กำลังเปิดโปรเจกต์…','','loading');
+ try{
+  let k=await api('projects',form);
+  await project(k,firstName);
+  info('เปิดโปรเจกต์แล้ว: '+firstName,'','success');
+ }catch(e){
+  info(e?.message||'เปิดโปรเจกต์ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
+  $('files').value='';
+  clearLoadingNotice(loadSeq);
+ }
+});
 async function selectPage(i){
  cancelEyedropper();
  if(gradModalOpen)closeGradModal(false);
@@ -1622,6 +1664,8 @@ async function applyCropMode(){
    refresh();
    prewarmPageCleanBitmap();
    info(res.note||'Crop ภาพสำเร็จ','','success');
+  }else{
+   info(res?.note||'ไม่พบการเปลี่ยนแปลงจากการ Crop','','success');
   }
  },'กำลัง Crop ภาพ…');
 }
@@ -3905,10 +3949,30 @@ async function withBusy(fn,msg='กำลังประมวลผล…'){
  if(!page()||busy)return;
  await flush();busy=true;
  document.querySelector('main').inert=true;document.querySelector('header').inert=true;
- info(msg,'','loading');
- try{return await fn()}catch(e){if(!e||e.code!=='MISSING_GEMINI_KEY')info(e?.message||'เกิดข้อผิดพลาด','','error');throw e}finally{busy=false;document.querySelector('main').inert=false;document.querySelector('header').inert=false}
+ const loadSeq=info(msg,'','loading');
+ try{
+  return await fn();
+ }catch(e){
+  if(e&&e.code==='MISSING_GEMINI_KEY'){
+   clearLoadingNotice(loadSeq);
+  }else{
+   info(e?.message||'เกิดข้อผิดพลาด','','error');
+  }
+  throw e;
+ }finally{
+  busy=false;
+  document.querySelector('main').inert=false;
+  document.querySelector('header').inert=false;
+  clearLoadingNotice(loadSeq);
+ }
 }
 async function command(action,all=false,extra={}){
+ const loadingLabels={
+  translate:all?'กำลังแปลทั้งหน้าด้วย Gemini…':'กำลังเกลาสำนวนด้วย Gemini…',
+  ocr_bubble:'กำลังอ่านข้อความ OCR…',
+  clean:'กำลังคลีนภาพ…',
+  fx:'กำลังดูดสี Auto fx…'
+ };
  return withBusy(async()=>{
   const result=await api(key+'/page/'+n+'/'+action,{id:all?null:id,...extra});
   pages[n]=result.page;
@@ -3920,9 +3984,14 @@ async function command(action,all=false,extra={}){
   if(action==='clean'||action==='ocr'||action==='mask_apply')clearBitmapCache(key,n);
   revision++;refresh();prewarmPageCleanBitmap();info(result.note||'บันทึกแล้ว','','success');
   return result
- })
+ },loadingLabels[action]||'กำลังประมวลผล…')
 }
 async function batch(action,extra={},targetView=null){
+ const loadingLabels={
+  ocr:'กำลัง OCR ทุกหน้า…',
+  mask:'กำลังสร้าง Mask ทุกหน้า…',
+  clean:'กำลัง Clean ทุกหน้า…'
+ };
  return withBusy(async()=>{
   if(maskEdit)await cancelMaskEdit(true);
   const result=await api(key+'/batch/'+action,extra);
@@ -3933,7 +4002,7 @@ async function batch(action,extra={},targetView=null){
   clearBitmapCache(key);
   revision++;refresh();prewarmPageCleanBitmap();info(result.note||'เสร็จสิ้น','','success');
   return result
- })
+ },loadingLabels[action]||'กำลังประมวลผล…')
 }
 async function deleteBubblesByIds(targetIds){
  const ids=[...new Set((targetIds||[]).filter(Boolean))];
@@ -4090,7 +4159,7 @@ async function applyMaskEdit(){
   invalidateCurrentPageMaskCache(bid);
   clearBitmapCache(key,n);
   document.body.classList.remove('mask-editing','mask-painting');
-  revision++;refresh();prewarmPageCleanBitmap();info(res.note,'','success')
+  revision++;refresh();prewarmPageCleanBitmap();info(res.note||(isFreehand?'คลีนอิสระเรียบร้อย':'บันทึกผล Clean แล้ว'),'','success')
  },isFreehand?'กำลังคลีนอิสระด้วย LaMa…':'กำลังบันทึกผล Clean…')
 }
 async function previewMaskEdit(engine="lama"){
@@ -4119,7 +4188,7 @@ async function previewMaskEdit(engine="lama"){
     : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
    const res=await api(key+'/page/'+n+'/mask_preview',payload);
    hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
-   bars();image();draw();info(res.note,'','success')
+   bars();image();draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success')
   }finally{
    if(button){
     button.textContent=label;button.removeAttribute('aria-busy');button.classList.remove('working');
@@ -4173,7 +4242,7 @@ async function undoMaskEdit(){
   }else{
    bars();
   }
-  info(res.note,'','success')
+  info(res.note||'ย้อน Mask แล้ว','','success')
  },'กำลังย้อน Mask…')
 }
 function reflow(b,w,h){
@@ -4873,7 +4942,7 @@ async function openSettingsModal(focusKey=false){
   try{
    const res=await checkForAppUpdate(false);
    renderUpdateSection(res);
-   if(res?.message)info(res.message);
+   if(res?.message)info(res.message,'',res.ok===false?'error':'success');
   }finally{
    checkBtn.disabled=false;
    checkBtn.textContent='เช็คอัปเดตตอนนี้';
@@ -5060,7 +5129,7 @@ async function openUpdateModal(){
      setStepVisual(s.step||'download',true);
      pTxt.className='upd-progress-text err';
      pTxt.textContent=s.error||s.message||'อัปเดตไม่สำเร็จ';
-     info(pTxt.textContent);
+     info(pTxt.textContent,'','error');
      break;
     }
     setStepVisual(s.step||'download',false);
@@ -5080,7 +5149,7 @@ async function openUpdateModal(){
    setStepVisual('download',true);
    pTxt.className='upd-progress-text err';
    pTxt.textContent='อัปเดตไม่สำเร็จ: '+err.message;
-   info(pTxt.textContent);
+   info(pTxt.textContent,'','error');
   }finally{
    if(!keepLocked){
     $('close').disabled=false;$('dialog').oncancel=null;
@@ -5102,7 +5171,7 @@ async function applyFontPreset(){
  await withBusy(async()=>{
   const res=await api(key+'/apply-font-preset',{preset,page:n,all_pages:$('presetScope').value==='all'});
   pages=res.pages;if(!bubble())id=page()?.bubbles[0]?.id||'';
-  view='thai';revision++;refresh();info(res.note)
+  view='thai';revision++;refresh();info(res.note||'จัดฟอนต์ตามโปรไฟล์แล้ว','','success')
  },'กำลังจัดฟอนต์ตามโปรไฟล์…')
 }
 const winPreviewFonts=new Map();
@@ -5353,8 +5422,8 @@ async function openPresetEditor(isNew=false,draftOverride=null){
 const commands={
  ocrOptions:['1 OCR ทุกหน้า (เลือกภาษาและโมเดล)',openOcrModal,'1'],
  advanced:['เครื่องมือเดิม · Smart Guides, Lasso, OCR ทางเลือก',async()=>{await flush();const r=await api(key+'/legacy',{});info('เปิดเครื่องมือเดิมแล้ว บันทึก JSON แล้วเปิดกลับใน Studio · '+r.path,r.path)},''],
- stitch:['SmartStitch · รวม/แบ่งหน้าเป็นโปรเจกต์ใหม่',()=>{const m=modal('SmartStitch');m.insertAdjacentHTML('beforeend','<label>ความสูงเป้าหมาย <input id="stitchH" type="number" value="15000"></label><label>ความกว้าง <input id="stitchW" type="number" value="720"></label>');m.append(btn('สร้างโปรเจกต์',async()=>{const height=+$('stitchH').value,width=+$('stitchW').value;$('dialog').close();await flush();const r=await withBusy(()=>api(key+'/stitch',{height,width}),'กำลังรวมและแบ่งหน้า…');if(r){await project(r.key,r.name);info(r.note)}}))},''],
- rebuild:['สร้าง Mask ใหม่ตาม Margin/Grow',async()=>{if(!maskEdit||maskFreehand)return;await strokeWrites.catch(()=>{});const r=await api(key+'/page/'+n+'/mask_rebuild',{id,margin:+$('maskMargin').value,grow:+$('maskGrow').value});resetMaskStrokeState();invalidateCurrentPageMaskCache(id);hasMaskPreview=false;maskPreviewOn=false;image();bars();info(r.note)},''],
+ stitch:['SmartStitch · รวม/แบ่งหน้าเป็นโปรเจกต์ใหม่',()=>{const m=modal('SmartStitch');m.insertAdjacentHTML('beforeend','<label>ความสูงเป้าหมาย <input id="stitchH" type="number" value="15000"></label><label>ความกว้าง <input id="stitchW" type="number" value="720"></label>');m.append(btn('สร้างโปรเจกต์',async()=>{const height=+$('stitchH').value,width=+$('stitchW').value;$('dialog').close();await flush();await withBusy(async()=>{const r=await api(key+'/stitch',{height,width});if(r){await project(r.key,r.name);info(r.note||'รวมและแบ่งหน้าเรียบร้อย','','success')}},'กำลังรวมและแบ่งหน้า…')}))},''],
+ rebuild:['สร้าง Mask ใหม่ตาม Margin/Grow',async()=>{if(!maskEdit||maskFreehand)return;await strokeWrites.catch(()=>{});const loadSeq=info('กำลังสร้าง Mask ใหม่…','','loading');try{const r=await api(key+'/page/'+n+'/mask_rebuild',{id,margin:+$('maskMargin').value,grow:+$('maskGrow').value});resetMaskStrokeState();invalidateCurrentPageMaskCache(id);hasMaskPreview=false;maskPreviewOn=false;image();bars();info(r.note||'สร้าง Mask ใหม่แล้ว','','success')}catch(e){info(e?.message||'สร้าง Mask ใหม่ไม่สำเร็จ','','error');throw e}finally{clearLoadingNotice(loadSeq)}},''],
  pipette:['ดูดสีพื้นจากภาพ',()=>{if(maskEdit){samplingPixel=true;info('คลิกบนภาพเพื่อเลือกสีพื้นต้นฉบับ')}} ,''],
  batchMask:['2 Mask ทุกหน้า',()=>batch('mask',{},'original'),'2'],
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
@@ -5529,18 +5598,19 @@ async function openTxtModal(){
   importBtn.disabled=true;
   importBtn.textContent='กำลังนำเข้าและจัดวาง…';
   status.className='';status.textContent='กำลังจับคู่คำแปลและจัดวางข้อความ…';
+  const loadSeq=info('กำลังนำเข้าและจัดวางคำแปล…','','loading');
   try{
    const res=await api(key+'/txt/import',{text:area.value});
    pages=res.pages;if(!bubble())id=page()?.bubbles[0]?.id||'';
    view='thai';revision++;refresh();
    $('dialog').close();
-   info(res.note)
+   info(res.note||'นำเข้าคำแปลสำเร็จ','','success')
   }catch(err){
    status.className='err-note';
    status.textContent='นำเข้าไม่สำเร็จ: '+err.message;
-   info('นำเข้าคำแปลไม่สำเร็จ: '+err.message)
+   info('นำเข้าคำแปลไม่สำเร็จ: '+(err?.message||'เกิดข้อผิดพลาด'),'','error')
   }
-  finally{importBtn.disabled=false;importBtn.textContent='นำเข้าคำแปลกลับเข้าโปรเจกต์'}
+  finally{importBtn.disabled=false;importBtn.textContent='นำเข้าคำแปลกลับเข้าโปรเจกต์';clearLoadingNotice(loadSeq)}
  });
  importBtn.className='primary';importBtn.id='txtImportBtn';
  bar.append(fmt,copyBtn,saveBtn,loadBtn);
@@ -5570,6 +5640,8 @@ async function exportModal(){
  let bar=m.querySelector('progress'),outBox=$('exportResult');
  let submit=btn('ส่งออก',async()=>{
   submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังส่งออก...';$('close').disabled=true;$('dialog').oncancel=e=>e.preventDefault();$('pickExportDir').disabled=true;outBox.replaceChildren();bar.value=0;const status=$('exportStatus');status.textContent='0% · กำลังเตรียมส่งออก';
+  const fmtLabel=($('format')?.value||'psd').toUpperCase();
+  const loadSeq=info('กำลังส่งออก '+fmtLabel+'…','','loading');
   try{
    const dest=$('exportDir').value.trim();
    const j=await api(key+'/export',{backend:$('backend').value,format:$('format').value,fx:$('fxOn').checked,drive:$('drive').checked,destination:dest});
@@ -5577,19 +5649,19 @@ async function exportModal(){
     let r=await api('jobs/'+j+'/progress');bar.value=r.value;status.textContent=r.value+'% · '+(r.status||'กำลังประมวลผล');
     if(r.done){
      for(let f of r.files){let a=el('a',f);a.href='/api/jobs/'+j+'/file/'+encodeURIComponent(f);a.download=f;outBox.append(el('br'),a)}
-     if(r.error){status.textContent='ส่งออกไม่สำเร็จ';outBox.append(el('p',r.error));info(r.error)}
+     if(r.error){status.textContent='ส่งออกไม่สำเร็จ';outBox.append(el('p',r.error));info(r.error,'','error')}
      else{
       const target=(r.paths&&r.paths[0])||r.folder;
       status.textContent='✓ 100% · ส่งออกสำเร็จ';status.className='export-ok';outBox.append(el('p',r.folder));
       let openBtn=btn('📂 เปิดโฟลเดอร์',()=>api('reveal',{path:target}));openBtn.className='btn-reveal';
       outBox.append(openBtn);
-      info('ส่งออกสำเร็จ: '+r.folder,target)
+      info('ส่งออกสำเร็จ: '+r.folder,target,'success')
      }
      break
     }
     await new Promise(ok=>setTimeout(ok,500))
    }
-  }catch(e){status.textContent='ส่งออกไม่สำเร็จ · '+e.message;throw e}finally{$('close').disabled=false;$('dialog').oncancel=null;submit.disabled=false;submit.classList.remove('working');submit.textContent='ส่งออก';if($('pickExportDir'))$('pickExportDir').disabled=false}
+  }catch(e){status.textContent='ส่งออกไม่สำเร็จ · '+e.message;info('ส่งออกไม่สำเร็จ: '+(e?.message||'เกิดข้อผิดพลาด'),'','error');throw e}finally{$('close').disabled=false;$('dialog').oncancel=null;submit.disabled=false;submit.classList.remove('working');submit.textContent='ส่งออก';if($('pickExportDir'))$('pickExportDir').disabled=false;clearLoadingNotice(loadSeq)}
  });
  submit.className='primary';
  m.append(submit)
