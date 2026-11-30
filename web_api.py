@@ -1130,6 +1130,92 @@ def find(pages, n, bid):
     raise HTTPException(404, 'ไม่พบกรอบ')
 
 
+FREEHAND_MASK_ID = '__freehand__'
+
+
+def _make_empty_freehand_region(source):
+    w = max(1, min(2, source.width))
+    h = max(1, min(2, source.height))
+    return CleanRegion(
+        box=[0, 0, w, h],
+        image=source.crop((0, 0, w, h)),
+        mask=np.zeros((h, w), dtype=np.uint8),
+        safe=np.full((h, w), 255, dtype=np.uint8),
+        boundary_found=False,
+        manual_edited=True,
+    )
+
+
+def _get_or_init_freehand_session(key, n, im):
+    skey = (key, n, FREEHAND_MASK_ID)
+    sess = mask_sessions.get(skey)
+    if sess is None:
+        src = im.copy()
+        sess = {
+            'region': _make_empty_freehand_region(src),
+            'source': src,
+            'undo': [],
+            'preview_patch': None,
+            'freehand': True,
+            'has_strokes': False,
+        }
+        mask_sessions[skey] = sess
+    return sess
+
+
+def _paint_on_freehand_region(sess, points, radius, erase=False):
+    pts = np.asarray(points, np.int32).reshape(-1, 2)
+    if not len(pts):
+        return
+    source = sess['source']
+    r = max(1, min(128, int(radius)))
+    reg = sess['region']
+    if not sess.get('has_strokes'):
+        if erase:
+            return
+        pad = max(48, r * 3)
+        lo = pts.min(axis=0) - pad
+        hi = pts.max(axis=0) + pad + 1
+        x0 = max(0, int(lo[0]))
+        y0 = max(0, int(lo[1]))
+        x1 = min(source.width, max(x0 + 2, int(hi[0])))
+        y1 = min(source.height, max(y0 + 2, int(hi[1])))
+        bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+        reg = CleanRegion(
+            box=[x0, y0, x0 + bw, y0 + bh],
+            image=source.crop((x0, y0, x0 + bw, y0 + bh)),
+            mask=np.zeros((bh, bw), dtype=np.uint8),
+            safe=np.full((bh, bw), 255, dtype=np.uint8),
+            boundary_found=False,
+            manual_edited=True,
+        )
+        sess['region'] = reg
+        sess['has_strokes'] = True
+    elif not erase:
+        pad = max(32, r * 2)
+        x, y, right, bottom = reg.box
+        lo = pts.min(axis=0) - pad
+        hi = pts.max(axis=0) + pad + 1
+        box = [
+            max(0, min(x, int(lo[0]))),
+            max(0, min(y, int(lo[1]))),
+            min(source.width, max(right, int(hi[0]))),
+            min(source.height, max(bottom, int(hi[1]))),
+        ]
+        if box != reg.box:
+            padding = ((y - box[1], box[3] - bottom), (x - box[0], box[2] - right))
+            reg.mask = np.pad(reg.mask, padding, mode='constant', constant_values=0)
+            reg.safe = np.pad(reg.safe, padding, mode='constant', constant_values=255)
+            reg.box = box
+            reg.image = source.crop(tuple(box))
+    local_pts = pts - np.asarray(reg.box[:2], np.int32)
+    val = 0 if erase else 255
+    cv2.polylines(reg.mask, [local_pts], False, val, 2 * r)
+    for pt in (local_pts[0], local_pts[-1]):
+        cv2.circle(reg.mask, tuple(pt), r, val, -1)
+    reg.manual_edited = True
+
+
 def _paint_on_region(reg, points, radius, erase=False, source=None):
     pts=np.asarray(points,np.int32).reshape(-1,2)
     if not len(pts):return
@@ -1180,6 +1266,28 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
             if reg is None:
                 continue
             im.paste((109, 85, 240), reg.box, Image.fromarray((reg.mask * 0.55).astype('uint8')))
+    elif view in ('mask_base','mask_alpha','mask_draft') and bid == FREEHAND_MASK_ID:
+        base = _page_clean_image(page).copy()
+        sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
+        if view == 'mask_alpha':
+            alpha_im = Image.new('RGBA', base.size)
+            if sess is not None and sess.get('has_strokes') and np.any(sess['region'].mask):
+                reg = sess['region']
+                overlay = Image.new('RGBA', reg.image.size, (139, 92, 246))
+                overlay.putalpha(Image.fromarray(reg.mask))
+                alpha_im.paste(overlay, reg.box[:2])
+            im = alpha_im
+        elif view == 'mask_draft':
+            if sess is not None and sess.get('has_strokes') and np.any(sess['region'].mask):
+                _overlay_mask(base, sess['region'])
+            im = base
+        else:
+            im = base
+    elif view == 'mask_preview' and bid == FREEHAND_MASK_ID:
+        base = _page_clean_image(page)
+        sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
+        preview_patch = sess.get('preview_patch') if sess else None
+        im = compose_page(base, [preview_patch]) if preview_patch else base
     elif view in ('mask_base','mask_alpha','mask_draft') and bid:
         clean_src = _page_clean_base_image(page)
         other = [pt for pt in page.clean_patches if pt.get('bubble_id') != bid]
@@ -1254,6 +1362,8 @@ def _default_editor_box(b, layer, im):
 
 
 def text_update(im, page, b, d, font_preset=None):
+    prev_translation = str(b.translation or '')
+    prev_layer_text = str((b.text_layer or {}).get('text') or '')
     if 'bubble_box' in d:
         b.box = _clip_bubble_box(d['bubble_box'], im, allow_outside=True)
         b.quad = []
@@ -1298,14 +1408,30 @@ def text_update(im, page, b, d, font_preset=None):
     layer = previous
     if not layer or 'translation' in d:
         clean_work = _page_clean_image(page)
+        new_norm = (b.translation or '').strip().replace('\r\n', '\n').replace('\r', '\n')
+        merged_to_single_line = (
+            'translation' in d
+            and ('\n' not in new_norm)
+            and (bool(d.get('prefer_single_line')) or ('\n' in prev_translation) or ('\n' in prev_layer_text))
+        )
+        prev_ed_box = (previous or {}).get('editor_box')
+        ed_width = 0.0
+        if isinstance(prev_ed_box, list) and len(prev_ed_box) == 4:
+            ed_width = max(0.0, float(prev_ed_box[2]) - float(prev_ed_box[0]))
         psd_pref = float(
             (previous or {}).get('psd_font_size')
             or (previous or {}).get('font_size')
             or 0
         ) if (previous and (previous.get('psd_imported') or getattr(b, 'engine', '') == 'PSD')) else 0.0
+        prev_manual_sz = None
+        if previous and (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('font_size'):
+            prev_manual_sz = int(round(float(previous['font_size'])))
         layer = layout_text(
             clean_work, b, original=im, cleaned=clean_work,
+            custom_size=prev_manual_sz,
             page_bubbles=page.bubbles, preferred_size=psd_pref,
+            prefer_single_line=merged_to_single_line,
+            editor_width=ed_width,
         )
         if (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('editor_box'):
             if previous.get('manual_position'):
@@ -1933,32 +2059,195 @@ def batch_action(key: str, action: str, d: dict):
 @app.post('/api/{key}/page/{n}/{action}')
 def action(key: str, n: int, action: str, d: dict):
     with lock:
+        is_freehand = (d.get('id') == FREEHAND_MASK_ID) or bool(d.get('freehand'))
         if action=='mask_paint':
-            sess=mask_sessions.get((key,n,d.get('id')))
-            if not sess:raise ValueError('เปิดโหมดแก้ Mask ก่อนระบาย')
+            target_id = FREEHAND_MASK_ID if is_freehand else d.get('id')
+            sess=mask_sessions.get((key,n,target_id))
+            if not sess:
+                if is_freehand:
+                    pages_tmp, _ = load(key)
+                    p_tmp, _ = find(pages_tmp, n, None)
+                    sess = _get_or_init_freehand_session(key, n, _page_clean_image(p_tmp))
+                else:
+                    raise ValueError('เปิดโหมดแก้ Mask ก่อนระบาย')
             reg=sess['region']
             previous=copy.copy(reg)
             previous.mask=reg.mask.copy()
             previous.safe=reg.safe.copy()
-            sess['undo'].append(previous)
-            del sess['undo'][:-50]
-            _paint_on_region(reg,d['points'],d['radius'],erase=bool(d.get('erase')),source=sess['source'])
+            if sess.get('freehand'):
+                sess['undo'].append((previous, bool(sess.get('has_strokes'))))
+                del sess['undo'][:-50]
+                _paint_on_freehand_region(sess, d['points'], d['radius'], erase=bool(d.get('erase')))
+            else:
+                sess['undo'].append(previous)
+                del sess['undo'][:-50]
+                _paint_on_region(reg,d['points'],d['radius'],erase=bool(d.get('erase')),source=sess['source'])
             sess['preview_patch']=None
             return dict(has_preview=False,note='ปรับมาสก์แล้ว')
         pages, masks = load(key)
-        p, b = find(pages, n, d.get('id'))
+        p, b = find(pages, n, None if is_freehand else d.get('id'))
         targets = [b] if b else p.bubbles
         im = _page_original_image(p)
         clean_src = _page_clean_base_image(p)
         note = ''
         extra_out = {}
         active_preset = str(d.get('font_preset') or project_font_preset(key))
-        if action=='pick_color' and b:
+        if action=='pick_color' and (b or is_freehand):
             xy=[int(value) for value in d['point']]
             pick_im = _page_clean_image(p) if _has_clean_image(p) else im
             if len(xy)!=2 or not (0<=xy[0]<pick_im.width and 0<=xy[1]<pick_im.height):raise ValueError('เลือกจุดภายในภาพ')
             return dict(color=list(pick_im.convert('RGB').getpixel(tuple(xy))))
-        if action == 'edit' and b:
+        if action == 'batch_edit':
+            raw_items = d.get('items')
+            if not isinstance(raw_items, list):
+                ids_list = d.get('ids') or []
+                shared_patch = d.get('patch') or {}
+                raw_items = [{'id': bid, **shared_patch} for bid in ids_list]
+            if not raw_items:
+                raise ValueError('ไม่พบรายการกรอบสำหรับแก้ไขพร้อมกัน')
+            by_id = {item.id: item for item in p.bubbles}
+            updated_count = 0
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                target_b = by_id.get(entry.get('id'))
+                if target_b is None:
+                    continue
+                text_update(im, p, target_b, entry, font_preset=active_preset)
+                if 'bubble_box' in entry:
+                    masks.pop(target_b.id, None)
+                    masks.pop('undo:' + target_b.id, None)
+                updated_count += 1
+            note = f'แก้ไขพร้อมกัน {updated_count} กรอบแล้ว'
+        elif action == 'delete_bubbles':
+            del_ids = [str(x) for x in (d.get('ids') or []) if x]
+            del_set = set(del_ids)
+            if not del_set:
+                raise ValueError('เลือกกรอบก่อนลบ')
+            deleted_records = []
+            kept = []
+            for idx, item in enumerate(p.bubbles):
+                if item.id in del_set:
+                    item_patches = [copy.deepcopy(pt) for pt in p.clean_patches if pt.get('bubble_id') == item.id]
+                    deleted_records.append({
+                        'index': idx,
+                        'bubble': asdict(item),
+                        'mask': copy.deepcopy(masks.get(item.id)),
+                        'patches': item_patches,
+                    })
+                    masks.pop(item.id, None)
+                    masks.pop('undo:' + item.id, None)
+                    mask_sessions.pop((key, n, item.id), None)
+                else:
+                    kept.append(item)
+            p.bubbles = kept
+            p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') not in del_set]
+            extra_out['deleted'] = deleted_records
+            note = f'ลบแล้ว {len(deleted_records)} กรอบ'
+        elif action == 'restore_bubbles':
+            restore_items = d.get('items') or []
+            if not isinstance(restore_items, list) or not restore_items:
+                raise ValueError('ไม่มีข้อมูลกรอบสำหรับกู้คืน')
+            existing_ids = {item.id for item in p.bubbles}
+            restored_ids = []
+            ordered = sorted(
+                [x for x in restore_items if isinstance(x, dict) and isinstance(x.get('bubble'), dict)],
+                key=lambda x: int(x.get('index', len(p.bubbles))),
+            )
+            for rec in ordered:
+                b_data = copy.deepcopy(rec['bubble'])
+                bid_val = str(b_data.get('id') or '')
+                if not bid_val or bid_val in existing_ids:
+                    continue
+                new_b = core.Bubble(**b_data)
+                idx = max(0, min(len(p.bubbles), int(rec.get('index', len(p.bubbles)))))
+                p.bubbles.insert(idx, new_b)
+                existing_ids.add(new_b.id)
+                restored_ids.append(new_b.id)
+                if rec.get('mask') is not None:
+                    masks[new_b.id] = copy.deepcopy(rec['mask'])
+                for pt in (rec.get('patches') or []):
+                    if isinstance(pt, dict):
+                        p.clean_patches.append(copy.deepcopy(pt))
+            extra_out['restored_ids'] = restored_ids
+            note = f'กู้คืนแล้ว {len(restored_ids)} กรอบ'
+        elif action == 'duplicate_bubbles':
+            dup_items = d.get('items') or []
+            if not isinstance(dup_items, list) or not dup_items:
+                raise ValueError('ไม่มีกรอบสำหรับก๊อปปี้')
+            by_id = {item.id: item for item in p.bubbles}
+            created_ids = []
+            created_records = []
+            for entry in dup_items:
+                if not isinstance(entry, dict):
+                    continue
+                src_b = by_id.get(entry.get('source_id'))
+                if src_b is None:
+                    continue
+                cloned_data = copy.deepcopy(asdict(src_b))
+                new_id = uuid.uuid4().hex[:10]
+                cloned_data['id'] = new_id
+                dx = float(entry.get('dx') or 0.0)
+                dy = float(entry.get('dy') or 0.0)
+                if 'bubble_box' in entry and entry['bubble_box'] is not None:
+                    cloned_data['box'] = _clip_bubble_box(entry['bubble_box'], im, allow_outside=True)
+                    cloned_data['quad'] = []
+                elif dx or dy:
+                    cloned_data['box'] = [
+                        int(round(cloned_data['box'][0] + dx)),
+                        int(round(cloned_data['box'][1] + dy)),
+                        int(round(cloned_data['box'][2] + dx)),
+                        int(round(cloned_data['box'][3] + dy)),
+                    ]
+                    cloned_data['quad'] = []
+                clone_b = core.Bubble(**cloned_data)
+                if clone_b.text_layer and isinstance(clone_b.text_layer, dict):
+                    tl_dict = copy.deepcopy(clone_b.text_layer)
+                    tl_dict['bubble_box'] = list(clone_b.box)
+                    tl_dict['bubble_quad'] = []
+                    target_rect = entry.get('box')
+                    if target_rect is not None and len(target_rect) == 4:
+                        rx0, ry0, rx1, ry1 = [float(v) for v in target_rect]
+                        angle = float(tl_dict.get('rotation', 0) or 0)
+                        w, h = rx1 - rx0, ry1 - ry0
+                        if abs(angle) < 1e-6:
+                            box_aabb = [rx0, ry0, rx1, ry1]
+                        else:
+                            cs, sn = abs(math.cos(math.radians(angle))), abs(math.sin(math.radians(angle)))
+                            rw, rh = w * cs + h * sn, w * sn + h * cs
+                            cx, cy = (rx0 + rx1) / 2.0, (ry0 + ry1) / 2.0
+                            box_aabb = [cx - rw / 2.0, cy - rh / 2.0, cx + rw / 2.0, cy + rh / 2.0]
+                        tl_dict['editor_box'] = [rx0, ry0, rx1, ry1]
+                        tl_dict['box'] = box_aabb
+                        tl_dict['text_size'] = [w, h]
+                        tl_dict['manual_position'] = True
+                    elif dx or dy:
+                        for k_box in ('box', 'editor_box'):
+                            if isinstance(tl_dict.get(k_box), list) and len(tl_dict[k_box]) == 4:
+                                tl_dict[k_box] = [
+                                    float(tl_dict[k_box][0]) + dx,
+                                    float(tl_dict[k_box][1]) + dy,
+                                    float(tl_dict[k_box][2]) + dx,
+                                    float(tl_dict[k_box][3]) + dy,
+                                ]
+                        tl_dict['manual_position'] = True
+                    if clone_b.translation.strip():
+                        validate_layer(tl_dict)
+                    clone_b.text_layer = tl_dict
+                p.bubbles.append(clone_b)
+                created_ids.append(clone_b.id)
+                created_records.append({
+                    'index': len(p.bubbles) - 1,
+                    'bubble': asdict(clone_b),
+                    'mask': None,
+                    'patches': [],
+                })
+            if not created_ids:
+                raise ValueError('ไม่พบกรอบต้นฉบับสำหรับก๊อปปี้')
+            extra_out['created_ids'] = created_ids
+            extra_out['created'] = created_records
+            note = f'ก๊อปปี้กรอบแล้ว {len(created_ids)} กรอบ'
+        elif action == 'edit' and b:
             text_update(im, p, b, d, font_preset=active_preset)
             if 'font_choice' in d or 'frame_type' in d:
                 category = b.frame_type or b.detected_frame_type or 'normal'
@@ -2102,6 +2391,78 @@ def action(key: str, n: int, action: str, d: dict):
                     masks[b.id] = prev
                 else:
                     masks.pop(b.id, None)
+        elif action == 'mask_start' and is_freehand:
+            mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+            _get_or_init_freehand_session(key, n, _page_clean_image(p))
+            return dict(
+                page=summary(p),
+                has_preview=False,
+                freehand=True,
+                note='โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกดตกลงได้เลย',
+            )
+        elif action == 'mask_undo' and is_freehand:
+            sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
+            had_preview = sess.get('preview_patch') is not None
+            sess['preview_patch'] = None
+            if sess['undo']:
+                prev_reg, prev_has_strokes = sess['undo'].pop()
+                sess['region'] = prev_reg
+                sess['has_strokes'] = prev_has_strokes
+                note = 'ย้อน Mask แล้ว'
+            elif had_preview:
+                note = 'ยกเลิกภาพ Preview แล้ว'
+            else:
+                note = 'ไม่มีประวัติ Mask ให้ย้อน'
+            return dict(page=summary(p), has_preview=False, note=note)
+        elif action == 'mask_preview' and is_freehand:
+            mask_src = _page_clean_image(p)
+            sess = _get_or_init_freehand_session(key, n, mask_src)
+            reg = sess['region']
+            if not sess.get('has_strokes') or not np.any(reg.mask):
+                return dict(page=summary(p), has_preview=False, note='กรุณาระบายบริเวณที่ต้องการคลีนก่อน')
+            cleaner = get_cleaner()
+            if d.get('engine') == 'diffusion':
+                from diffusion_cleaner import repair
+                repaired, mask = repair(reg, cleaner, sess['source'])
+                sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', '')
+                return dict(page=summary(p), has_preview=True, method='diffusion',
+                            note='AI วาดซ่อมเสร็จแล้ว กดตกลงเพื่อบันทึก')
+            repaired, mask, method, quality = clean_checked(
+                cleaner, reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel, reader=None
+            )
+            patch = encode_patch(reg.box, repaired, mask, method, '')
+            patch['quality'] = quality
+            sess['preview_patch'] = patch
+            return dict(
+                page=summary(p),
+                has_preview=True,
+                method=method,
+                note=f'Preview คลีนอิสระ ({method}) · ' + quality_note(quality),
+            )
+        elif action == 'mask_apply' and is_freehand:
+            mask_src = _page_clean_image(p)
+            sess = _get_or_init_freehand_session(key, n, mask_src)
+            reg = sess['region']
+            if not sess.get('has_strokes') or not np.any(reg.mask):
+                mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+                return dict(page=summary(p), has_preview=False, note='ยังไม่ได้ระบายจุดที่จะคลีน')
+            patch = sess.get('preview_patch')
+            if patch is None:
+                cleaner = get_cleaner()
+                repaired, mask, method, quality = clean_checked(
+                    cleaner, reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel, reader=None
+                )
+                patch = encode_patch(reg.box, repaired, mask, method, '')
+                patch['quality'] = quality
+            else:
+                patch = copy.deepcopy(patch)
+                patch['bubble_id'] = ''
+            p.clean_patches.append(patch)
+            mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+            note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
+        elif action == 'mask_cancel' and is_freehand:
+            mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+            return dict(page=summary(p), has_preview=False, note='ยกเลิกโหมดคลีนอิสระแล้ว')
         elif action == 'mask_start' and b:
             mask_sessions.pop((key, n, b.id), None)
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
