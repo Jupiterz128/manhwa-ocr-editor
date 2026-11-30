@@ -1,3 +1,4 @@
 # Added separately: does not replace or upgrade OCR packages.
 fonttools==4.60.1
 pythainlp==5.1.2
+psd-tools>=1.9.34,<2

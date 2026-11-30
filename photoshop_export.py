@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from PIL import Image
 from photopea_export import PhotopeaSession
 from bubble_cleaner import compose_page
 from text_layout import FONT_NAME, FONT_POSTSCRIPT, is_current, layout_text, resolve_font, validate_layer
@@ -249,16 +250,60 @@ def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
 
 def prepare_job(folder,image,page,include_text=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
-    image.convert('RGB').save(folder/'background.png',compress_level=1)
-    job={'background':str(folder/'background.png'),'font':FONT_POSTSCRIPT,'patches':[],'texts':[],
-         'output':str(folder/'result.psd'),
-         'report':str(folder/'report.json'),'cancel_file':str(folder/'cancel.flag')}
-    clean_im=None
-    if page.clean_patches:
-        path=folder/'clean.png'
-        clean_im=compose_page(image,page.clean_patches)
-        clean_im.save(path,compress_level=1)
-        job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
+    src_psd_raw=str(getattr(page,'source_psd_path','') or '').strip()
+    src_psd=Path(src_psd_raw) if src_psd_raw else None
+    is_psd_roundtrip=bool(src_psd and src_psd.is_file() and src_psd.suffix.lower()=='.psd')
+
+    if is_psd_roundtrip:
+        staged_psd=folder/'source.psd'
+        shutil.copy2(src_psd,staged_psd)
+        clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
+        if clean_path_raw and Path(clean_path_raw).is_file():
+            with Image.open(clean_path_raw) as cim:
+                clean_base=cim.convert('RGB')
+        else:
+            clean_base=image.convert('RGB')
+        inpaint_replace_path=''
+        if page.clean_patches:
+            clean_im=compose_page(clean_base,page.clean_patches)
+            upd_path=folder/'inpaint_updated.png'
+            clean_im.convert('RGB').save(upd_path,compress_level=1)
+            inpaint_replace_path=str(upd_path)
+        else:
+            clean_im=clean_base
+        job={
+            'background':'',
+            'source_psd':str(staged_psd),
+            'inpaint_layer_name':str(getattr(page,'inpaint_layer_name','') or ''),
+            'inpaint_replace_path':inpaint_replace_path,
+            'font':FONT_POSTSCRIPT,
+            'patches':[],
+            'texts':[],
+            'output':str(folder/'result.psd'),
+            'report':str(folder/'report.json'),
+            'cancel_file':str(folder/'cancel.flag'),
+        }
+    else:
+        image.convert('RGB').save(folder/'background.png',compress_level=1)
+        job={
+            'background':str(folder/'background.png'),
+            'source_psd':'',
+            'inpaint_layer_name':'',
+            'inpaint_replace_path':'',
+            'font':FONT_POSTSCRIPT,
+            'patches':[],
+            'texts':[],
+            'output':str(folder/'result.psd'),
+            'report':str(folder/'report.json'),
+            'cancel_file':str(folder/'cancel.flag'),
+        }
+        clean_im=None
+        if page.clean_patches:
+            path=folder/'clean.png'
+            clean_im=compose_page(image,page.clean_patches)
+            clean_im.save(path,compress_level=1)
+            job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
+
     if include_text:
         work_im=clean_im if clean_im is not None else image
         for index,b in enumerate(page.bubbles):
@@ -354,6 +399,9 @@ def export_psd(image,page,destination,include_text=True,cancel=None,backend=None
     destination=Path(destination)
     if destination.suffix.lower()!='.psd':raise ValueError('กรุณาใช้ชื่อไฟล์ .psd')
     if destination.exists():raise FileExistsError(destination)
+    src_psd=str(getattr(page,'source_psd_path','') or '').strip()
+    if src_psd and Path(src_psd).resolve()==destination.resolve():
+        raise FileExistsError('ห้ามบันทึกทับไฟล์ .psd ต้นฉบับ กรุณาเลือกชื่อหรือโฟลเดอร์ปลายทางอื่น')
     if max(image.size)>30000:raise ValueError('PSD รองรับด้านละไม่เกิน 30,000 px กรุณาแบ่งหน้ายาวก่อนส่งออก')
     if cancel is not None and cancel.is_set():raise InterruptedError('หยุดส่งออกแล้ว')
     engine=resolve_psd_backend(backend)

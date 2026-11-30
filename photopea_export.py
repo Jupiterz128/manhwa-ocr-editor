@@ -100,28 +100,113 @@ window.__ppRunScript = async (script, uploadUrl, timeoutMs) => {
 def _photopea_build_pass1_script(payload):
     return 'var job = ' + json.dumps(payload, ensure_ascii=True) + ';\n' + r'''
 (function () {
+    function findImageLayerCI(container, targetName) {
+        var want = String(targetName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+        if (!want) return null;
+        for (var i = 0; i < container.layers.length; i++) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                var nested = findImageLayerCI(lyr, targetName);
+                if (nested) return nested;
+            } else if (lyr.kind !== LayerKind.TEXT) {
+                if (String(lyr.name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === want) return lyr;
+            }
+        }
+        return null;
+    }
+    function removeVisibleTextLayers(container, parentVisible) {
+        var removedAny = false;
+        for (var i = container.layers.length - 1; i >= 0; i--) {
+            var lyr = container.layers[i];
+            var isVis = parentVisible && lyr.visible;
+            if (lyr.typename === 'LayerSet') {
+                var childRemoved = removeVisibleTextLayers(lyr, isVis);
+                if (childRemoved) removedAny = true;
+                if (lyr.layers.length === 0 && (childRemoved || lyr.name === 'TEXT - Thai')) {
+                    try { lyr.remove(); } catch (e0) {}
+                }
+            } else if (lyr.kind === LayerKind.TEXT && isVis) {
+                try { lyr.allLocked = false; } catch (e1) {}
+                lyr.remove();
+                removedAny = true;
+            }
+        }
+        return removedAny;
+    }
     var out = { ok: false, clean_layers: 0, text_count: 0 };
     try {
         if (app.documents.length < 1) throw new Error('Background document not opened in Photopea');
         var mainDoc = app.documents[0];
         app.activeDocument = mainDoc;
-        mainDoc.activeLayer.name = 'Background';
 
-        for (var i = 0; i < job.patches.length; i++) {
-            var patch = job.patches[i];
-            if (app.documents.length < 2) throw new Error('Patch document missing in Photopea');
-            var patchDoc = app.documents[1];
-            app.activeDocument = patchDoc;
-            patchDoc.activeLayer.name = patch.name;
-            patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
-            patchDoc.close(SaveOptions.DONOTSAVECHANGES);
-            app.activeDocument = mainDoc;
-            mainDoc.layers[0].name = patch.name;
-            if (patch.left || patch.top) {
-                var pb = mainDoc.layers[0].bounds;
-                mainDoc.layers[0].translate(patch.left - pb[0].value, patch.top - pb[1].value);
+        if (job.source_psd) {
+            removeVisibleTextLayers(mainDoc, true);
+            if (job.has_inpaint_replace) {
+                if (app.documents.length < 2) throw new Error('Updated inpaint document missing in Photopea');
+                var targetName = job.inpaint_layer_name || 'inpaint';
+                var inpaintLayer = findImageLayerCI(mainDoc, targetName);
+                if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
+                    inpaintLayer = findImageLayerCI(mainDoc, 'inpaint');
+                }
+                var patchDoc = app.documents[1];
+                app.activeDocument = patchDoc;
+                var tmpName = '__MANHWA_INPAINT_TMP__';
+                patchDoc.activeLayer.name = tmpName;
+                if (inpaintLayer) {
+                    var origName = inpaintLayer.name;
+                    var origVis = inpaintLayer.visible;
+                    var origOp = inpaintLayer.opacity;
+                    var origBlend = inpaintLayer.blendMode;
+                    var placedDirectly = false;
+                    try {
+                        patchDoc.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
+                        placedDirectly = true;
+                    } catch (eDup) {
+                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                    }
+                    patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument = mainDoc;
+                    var repl = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
+                    if (!placedDirectly) {
+                        try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMove) {}
+                    }
+                    var rb = repl.bounds;
+                    repl.translate(-rb[0].value, -rb[1].value);
+                    try { repl.opacity = origOp; } catch (eOp) {}
+                    try { repl.blendMode = origBlend; } catch (eBm) {}
+                    repl.visible = origVis;
+                    try { inpaintLayer.allLocked = false; } catch (eLk) {}
+                    inpaintLayer.remove();
+                    repl.name = origName;
+                } else {
+                    patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                    patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument = mainDoc;
+                    var addedInp = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
+                    var rb2 = addedInp.bounds;
+                    addedInp.translate(-rb2[0].value, -rb2[1].value);
+                    addedInp.name = targetName || 'inpaint';
+                }
+                out.clean_layers++;
             }
-            out.clean_layers++;
+        } else {
+            mainDoc.activeLayer.name = 'Background';
+            for (var i = 0; i < job.patches.length; i++) {
+                var patch = job.patches[i];
+                if (app.documents.length < 2) throw new Error('Patch document missing in Photopea');
+                var patchDoc = app.documents[1];
+                app.activeDocument = patchDoc;
+                patchDoc.activeLayer.name = patch.name;
+                patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                app.activeDocument = mainDoc;
+                mainDoc.layers[0].name = patch.name;
+                if (patch.left || patch.top) {
+                    var pb = mainDoc.layers[0].bounds;
+                    mainDoc.layers[0].translate(patch.left - pb[0].value, patch.top - pb[1].value);
+                }
+                out.clean_layers++;
+            }
         }
 
         if (job.texts.length) {
@@ -168,7 +253,7 @@ def _photopea_build_pass2_script(payload):
         var s = Math.max(0, Math.min(255, Math.round(n))).toString(16).toUpperCase();
         return s.length < 2 ? '0' + s : s;
     }
-    var report = { ok: false, backend: 'photopea', photoshop: 'Photopea', clean_layers: job.patches.length, text_layers: [] };
+    var report = { ok: false, backend: 'photopea', photoshop: 'Photopea', clean_layers: job.has_inpaint_replace ? 1 : job.patches.length, text_layers: [] };
     try {
         var doc = app.activeDocument;
         if (job.texts.length) {
@@ -513,6 +598,9 @@ class PhotopeaSession:
         warnings=[]
         payload={
             'font':FONT_POSTSCRIPT,
+            'source_psd':bool(job.get('source_psd')),
+            'inpaint_layer_name':str(job.get('inpaint_layer_name') or ''),
+            'has_inpaint_replace':bool(job.get('inpaint_replace_path')),
             'patches':[{'name':p['name'],'left':p.get('left',0),'top':p.get('top',0)} for p in job.get('patches',[])],
             'texts':[],
         }
@@ -532,11 +620,18 @@ class PhotopeaSession:
 
         self._server.output=Path(job['output'])
         try:
-            self._send_asset('background.png',job['background'],'image/png')
-            for idx,patch in enumerate(job.get('patches',[])):
-                if cancel is not None and cancel.is_set():
-                    raise InterruptedError('หยุดส่งออกแล้ว')
-                self._send_asset(f'patch_{idx}.png',patch['path'],'image/png')
+            if job.get('source_psd'):
+                self._send_asset('source.psd',job['source_psd'],'application/octet-stream')
+                if job.get('inpaint_replace_path'):
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError('หยุดส่งออกแล้ว')
+                    self._send_asset('inpaint_updated.png',job['inpaint_replace_path'],'image/png')
+            else:
+                self._send_asset('background.png',job['background'],'image/png')
+                for idx,patch in enumerate(job.get('patches',[])):
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError('หยุดส่งออกแล้ว')
+                    self._send_asset(f'patch_{idx}.png',patch['path'],'image/png')
 
             res1=self._run_script(_photopea_build_pass1_script(payload))
             pass1_echo=next((e[6:] for e in res1.get('echoes',[]) if e.startswith('PASS1:')),None)

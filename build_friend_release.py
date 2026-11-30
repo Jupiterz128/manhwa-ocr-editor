@@ -51,6 +51,7 @@ DESKTOP_FILES = (
     'prepare_lama.py',
     'prepare_manga109.py',
     'prepare_rapid_models.py',
+    'psd_import.py',
     'requirements.txt',
     'requirements_rapid.txt',
     'requirements_text_psd.txt',
@@ -141,6 +142,7 @@ safetensors>=0.5,<1
 ultralytics==8.3.227
 playwright>=1.48,<2
 google-genai>=1.0,<2
+psd-tools>=1.9.34,<2
 """
 
 PREPARE_FRIEND_MODELS_PY = '''"""Download and verify base AI models for the Desktop Friend Edition."""

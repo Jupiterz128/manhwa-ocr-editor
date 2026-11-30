@@ -123,8 +123,9 @@ article{grid-column:2;position:relative;overflow:hidden;background:var(--bg);bac
 .bubble.mask-dim{opacity:.28;pointer-events:none}
 .bubble.mask-active{pointer-events:none;background:transparent;border-style:dashed}
 .bubble>.txt-fill,.bubble>.txt-stroke{grid-area:1/1;position:relative;width:max-content}
-.bubble>.txt-fill{z-index:1}
-.bubble>.txt-stroke{z-index:0;pointer-events:none;user-select:none}
+.bubble>.txt-fill{z-index:2}
+.bubble>.txt-stroke{z-index:1;pointer-events:none;user-select:none}
+.bubble>.txt-glow{grid-area:1/1;position:relative;width:max-content;z-index:0;pointer-events:none;user-select:none;will-change:filter,opacity}
 .badge{position:absolute;bottom:calc(100% + 2px);left:-2px;padding:1px 5px;border-radius:3px;font:600 10.5px "JetBrains Mono",Consolas,"Noto Sans Thai",sans-serif;line-height:1.25;white-space:nowrap;color:#fff;background:var(--green);box-shadow:0 1px 3px rgba(0,0,0,.75);pointer-events:none}
 .bubble.st-low>.badge{background:var(--red)}
 .bubble.st-untranslated>.badge{background:var(--orange)}
@@ -236,9 +237,17 @@ small,p{color:var(--muted)}
 .fx-grad-btn:hover{background:#1f222c;border-color:rgba(94,106,210,.55)}
 .fx-grad-label{font-size:12.5px;white-space:nowrap}
 .fx-grad-swatch{flex:1 1 auto;min-width:64px;height:16px;border-radius:4px;border:1px solid rgba(255,255,255,.18);box-shadow:inset 0 0 0 1px rgba(0,0,0,.35)}
-#gradModal,#strokeModal{position:fixed;top:0;left:0;z-index:26;width:368px;max-width:calc(100vw - 16px);border:1px solid rgba(255,255,255,.15);border-radius:11px;background:rgba(15,16,20,.97);backdrop-filter:blur(12px);box-shadow:0 18px 48px rgba(0,0,0,.68);will-change:transform;visibility:hidden;opacity:0;pointer-events:none;overflow:hidden;user-select:none}
-#strokeModal{width:348px}
-#gradModal.visible,#strokeModal.visible{visibility:visible;opacity:1;pointer-events:auto}
+.fx-glow-row{display:flex;align-items:center;gap:6px;margin:8px 0}
+.fx-glow-row>input[type=checkbox]{flex:0 0 auto;width:15px;height:15px;margin:0;cursor:pointer;accent-color:var(--primary)}
+.fx-glow-btn{flex:1 1 auto;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:7px;color:#e5e7eb;text-align:left}
+.fx-glow-btn:hover{background:#1f222c;border-color:rgba(94,106,210,.55)}
+.fx-glow-label{font-size:12.5px;white-space:nowrap}
+.fx-glow-meta{font:600 10.5px "JetBrains Mono",Consolas,monospace;color:#9aa3b2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fx-glow-color{flex:0 0 auto;margin-top:0}
+.fx-glow-color input[type=color]{width:30px;min-width:30px;flex:0 0 30px}
+#gradModal,#strokeModal,#outerGlowModal{position:fixed;top:0;left:0;z-index:26;width:368px;max-width:calc(100vw - 16px);border:1px solid rgba(255,255,255,.15);border-radius:11px;background:rgba(15,16,20,.97);backdrop-filter:blur(12px);box-shadow:0 18px 48px rgba(0,0,0,.68);will-change:transform;visibility:hidden;opacity:0;pointer-events:none;overflow:hidden;user-select:none}
+#strokeModal,#outerGlowModal{width:348px}
+#gradModal.visible,#strokeModal.visible,#outerGlowModal.visible{visibility:visible;opacity:1;pointer-events:auto}
 .sm-sec-title{font:600 11px "JetBrains Mono",Consolas,sans-serif;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);padding-top:2px;border-bottom:1px solid var(--border);padding-bottom:4px}
 .sm-color-wrap{display:flex;align-items:center;gap:8px;min-width:0}
 .sm-color-wrap input[type=color]{width:42px;min-width:42px;flex:0 0 42px;height:26px;padding:2px;cursor:pointer}
@@ -409,7 +418,8 @@ html[data-ui-scale="90"] #cleanPanel,html[data-ui-scale="85"] #cleanPanel,
 html[data-ui-scale="90"] #cropBar,html[data-ui-scale="85"] #cropBar,
 html[data-ui-scale="90"] #textBar,html[data-ui-scale="85"] #textBar,
 html[data-ui-scale="90"] #gradModal,html[data-ui-scale="85"] #gradModal,
-html[data-ui-scale="90"] #strokeModal,html[data-ui-scale="85"] #strokeModal{zoom:var(--ui-scale)}
+html[data-ui-scale="90"] #strokeModal,html[data-ui-scale="85"] #strokeModal,
+html[data-ui-scale="90"] #outerGlowModal,html[data-ui-scale="85"] #outerGlowModal{zoom:var(--ui-scale)}
 @media (max-width:1400px),(max-height:760px){
  :root{--left-w:210px;--right-w:260px}
  header{height:38px;gap:3px;padding:0 6px;font-size:12px}

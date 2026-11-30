@@ -28,6 +28,7 @@ import uvicorn
 
 import app_updater
 import manhwa_ocr as core
+import psd_import
 from sound_effects import SoundEffects
 sounds=SoundEffects()
 from bubble_cleaner import auto_region, Cleaner, CleanRegion, compose_page, prepare_region, encode_region, decode_region, encode_patch, decode_patch
@@ -153,6 +154,43 @@ def _pick_open_path(filetypes, title='เปิดไฟล์โปรเจก
             filetypes=list(filetypes) + [('All files', '*.*')],
         )
         return Path(chosen) if chosen else None
+    finally:
+        root.destroy()
+
+
+def _pick_open_paths(filetypes, title='เปิดไฟล์', initial_dir=''):
+    """Open native Windows multi-file picker via pywebview (preferred) or Tk fallback."""
+    if main_window is not None:
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, 'FileDialog', None), 'OPEN', None) or getattr(webview, 'OPEN_DIALOG', 10)
+            ft = tuple(f'{label} ({pat})' for label, pat in filetypes)
+            chosen = main_window.create_file_dialog(
+                dialog_type, directory=str(initial_dir or ''), allow_multiple=True, file_types=ft
+            )
+            if isinstance(chosen, (list, tuple)):
+                return [Path(p) for p in chosen if p]
+            return [Path(chosen)] if chosen else []
+        except Exception:
+            pass
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes('-topmost', True)
+    except Exception:
+        pass
+    try:
+        chosen = filedialog.askopenfilenames(
+            parent=root,
+            title=title,
+            initialdir=str(initial_dir) if initial_dir else None,
+            filetypes=list(filetypes) + [('All files', '*.*')],
+        )
+        return [Path(p) for p in chosen if p] if chosen else []
     finally:
         root.destroy()
 
@@ -359,6 +397,10 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
             if b.id in masks and isinstance(masks[b.id], dict) and 'image' in masks[b.id]
         }
         rec['path'] = str(Path(p.path).resolve())
+        if getattr(p, 'clean_path', ''):
+            rec['clean_path'] = str(Path(p.clean_path).resolve())
+        if getattr(p, 'source_psd_path', ''):
+            rec['source_psd_path'] = str(Path(p.source_psd_path).resolve())
         records.append(rec)
     payload = {
         'format': 'manhwa-ocr-project',
@@ -373,15 +415,39 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
     return dest.resolve()
 
 
+def _page_original_image(page):
+    return core.load_image(page.path)
+
+
+def _page_clean_base_image(page):
+    cpath = getattr(page, 'clean_path', '') or ''
+    if cpath and Path(cpath).is_file():
+        return core.load_image(cpath)
+    return core.load_image(page.path)
+
+
+def _page_clean_image(page):
+    base = _page_clean_base_image(page)
+    return compose_page(base, page.clean_patches) if page.clean_patches else base
+
+
+def _has_clean_image(page):
+    cpath = getattr(page, 'clean_path', '') or ''
+    return bool(page.clean_patches or (cpath and Path(cpath).is_file()))
+
+
 def summary(page):
     with Image.open(page.path) as im:
         width, height = im.size
+    src_psd = str(getattr(page, 'source_psd_path', '') or '')
     return dict(
         id=page.id,
-        name=Path(page.path).name,
+        name=Path(src_psd).name if src_psd else Path(page.path).name,
         width=width,
         height=height,
-        clean=bool(page.clean_patches),
+        clean=_has_clean_image(page),
+        source_psd=bool(src_psd),
+        inpaint_layer_name=str(getattr(page, 'inpaint_layer_name', '') or ''),
         cleaned_ids=[pt.get('bubble_id') for pt in page.clean_patches if pt.get('bubble_id')],
         bubbles=[
             {
@@ -449,6 +515,8 @@ def create(files: list[UploadFile] = File(...)):
                 if idx == 0:
                     title = j_title
                     preset = j_preset
+            elif ext == '.psd':
+                pages.append(psd_import.import_psd_file(dest, dest.parent / 'psd_assets'))
             else:
                 with Image.open(dest) as im:
                     im.verify()
@@ -476,6 +544,95 @@ def open_json_project(d: dict | None = None):
     key = uuid.uuid4().hex
     save(key, title, pages, masks, json_path=str(chosen), font_preset=preset)
     return dict(cancelled=False, key=key, name=title, path=str(chosen), font_preset=preset)
+
+
+@app.post('/api/open-psd')
+def open_psd_project(d: dict | None = None):
+    """Open one or multiple `.psd` files (or a folder of `.psd` files) read-only."""
+    d = d or {}
+    psd_files: list[Path] = []
+    title = ''
+    if d.get('paths'):
+        raw_list = d['paths']
+        if not isinstance(raw_list, list):
+            raise ValueError('รายการไฟล์ .psd ไม่ถูกต้อง')
+        for item in raw_list:
+            p = Path(str(item)).resolve()
+            if p.is_dir():
+                psd_files.extend(psd_import.list_psd_files(p))
+            elif p.is_file():
+                psd_files.append(p)
+            else:
+                raise ValueError(f'ไม่พบไฟล์: {p}')
+    elif d.get('path'):
+        chosen = Path(str(d['path'])).resolve()
+        if chosen.is_dir():
+            psd_files = psd_import.list_psd_files(chosen)
+            title = chosen.name
+        elif chosen.is_file():
+            psd_files = [chosen]
+            title = chosen.name
+        else:
+            raise ValueError(f'ไม่พบไฟล์หรือโฟลเดอร์: {chosen}')
+    else:
+        picked = _pick_open_paths([('Photoshop Document', '*.psd')], title='เปิดไฟล์ .psd (เลือกได้หลายหน้า)')
+        if not picked:
+            return dict(cancelled=True)
+        psd_files = [p.resolve() for p in picked]
+        psd_files.sort(key=lambda p: core.natural_sort_key(p.name))
+
+    if not psd_files:
+        raise ValueError('ไม่พบไฟล์ .psd ที่ต้องการเปิด')
+    for p in psd_files:
+        if p.suffix.lower() != '.psd':
+            raise ValueError(f'ไฟล์ไม่ใช่ .psd: {p.name}')
+
+    key = uuid.uuid4().hex
+    folder = ROOT / key
+    folder.mkdir(parents=True)
+    preset = default_preset_name()
+    if not title:
+        title = psd_files[0].name if len(psd_files) == 1 else f'{psd_files[0].parent.name} ({len(psd_files)} หน้า PSD)'
+    try:
+        pages = [
+            psd_import.import_psd_file(psd_file, folder / f'psd_{idx:03d}')
+            for idx, psd_file in enumerate(psd_files)
+        ]
+        save(key, title, pages, {}, json_path='', font_preset=preset)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return dict(
+        cancelled=False,
+        key=key,
+        name=title,
+        paths=[str(p) for p in psd_files],
+        count=len(pages),
+        is_psd=True,
+        font_preset=preset,
+    )
+
+
+@app.post('/api/open-psd-folder')
+def open_psd_folder_project(d: dict | None = None):
+    """Open a folder containing multiple `.psd` pages read-only in natural order."""
+    d = d or {}
+    raw = str(d.get('folder') or d.get('path') or '').strip()
+    if raw:
+        chosen = Path(raw).resolve()
+    else:
+        chosen = _pick_folder_path(
+            title='เลือกโฟลเดอร์ที่มีไฟล์ .psd',
+            initial_dir=str(d.get('initial_dir') or ''),
+        )
+        if chosen is None:
+            return dict(cancelled=True)
+        chosen = chosen.resolve()
+    if not chosen.is_dir():
+        raise ValueError(f'ไม่พบโฟลเดอร์: {chosen}')
+    res = open_psd_project({'path': str(chosen)})
+    res['folder'] = str(chosen)
+    return res
 
 
 @app.post('/api/pick-folder')
@@ -820,8 +977,8 @@ def apply_font_preset(key: str, d: dict):
         laid_out = 0
         errors = []
         for p in targets:
-            raw_im = core.load_image(p.path)
-            work_im = compose_page(raw_im, p.clean_patches) if p.clean_patches else raw_im
+            raw_im = _page_original_image(p)
+            work_im = _page_clean_image(p)
             anchors = [copy.copy(item) for item in p.bubbles]
             for anchor in anchors:
                 if anchor.engine == 'MTP' and len(anchor.lines)==1 and anchor.lines[0].get('engine')=='MTP':
@@ -840,6 +997,15 @@ def apply_font_preset(key: str, d: dict):
                     if found and np.any(mask):
                         x,y,w,h = cv2.boundingRect(mask)
                         candidate.box = [roi[0]+x,roi[1]+y,roi[0]+x+w,roi[1]+y+h]
+                elif candidate.engine == 'PSD':
+                    try:
+                        region = _bubble_interior_region(work_im,anchor,anchors)
+                        roi,mask,found = region
+                        if found and np.any(mask):
+                            x,y,w,h = cv2.boundingRect(mask)
+                            candidate.box = [roi[0]+x,roi[1]+y,roi[0]+x+w,roi[1]+y+h]
+                    except ValueError:
+                        region = None
                 ftype = classify_bubble_type(raw_im,candidate,refresh=True)
                 chosen_font = resolved_map.get(ftype, fallback_font)
                 candidate.frame_type = ftype
@@ -974,26 +1140,28 @@ def _overlay_mask(im, reg):
 def image(key: str, n: int, view: str = 'original', bid: str = ''):
     pages, masks = load(key)
     page, _ = find(pages, n, None)
-    im = core.load_image(page.path)
+    im = _page_original_image(page)
     if view in ('thai', 'clean'):
-        im = compose_page(im, page.clean_patches)
+        im = _page_clean_image(page)
     elif view == 'mask':
+        im = _page_clean_base_image(page)
         for b in page.bubbles:
             reg = decode_region(masks[b.id]) if b.id in masks else auto_region(im, b)
             if reg is None:
                 continue
             im.paste((109, 85, 240), reg.box, Image.fromarray((reg.mask * 0.55).astype('uint8')))
     elif view in ('mask_base','mask_alpha','mask_draft') and bid:
+        clean_src = _page_clean_base_image(page)
         other = [pt for pt in page.clean_patches if pt.get('bubble_id') != bid]
-        base = compose_page(im, other) if other else im.copy()
+        base = compose_page(clean_src, other) if other else clean_src.copy()
         sess = mask_sessions.get((key, n, bid))
         if sess is not None:
             reg = sess['region']
         else:
             _, b = find(pages, n, bid)
-            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(im, b)
+            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(base, b)
         if view=='mask_alpha':
-            base=Image.new('RGBA',im.size)
+            base=Image.new('RGBA',clean_src.size)
             overlay=Image.new('RGBA',reg.image.size,(139,92,246))
             overlay.putalpha(Image.fromarray(reg.mask))
             base.paste(overlay,reg.box[:2])
@@ -1001,11 +1169,12 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
             _overlay_mask(base,reg)
         im=base
     elif view == 'mask_preview' and bid:
+        clean_src = _page_clean_base_image(page)
         other = [pt for pt in page.clean_patches if pt.get('bubble_id') != bid]
         sess = mask_sessions.get((key, n, bid))
         preview_patch = sess.get('preview_patch') if sess else None
         patches = other + ([preview_patch] if preview_patch else [])
-        im = compose_page(im, patches) if patches else im
+        im = compose_page(clean_src, patches) if patches else clean_src
     buf = io.BytesIO()
     im.save(buf, 'PNG', compress_level=1)
     headers = {'Cache-Control': 'no-store'}
@@ -1098,14 +1267,18 @@ def text_update(im, page, b, d, font_preset=None):
     previous = b.text_layer
     layer = previous
     if not layer or 'translation' in d:
-        layer = layout_text(compose_page(im, page.clean_patches), b, original=im, page_bubbles=page.bubbles)
-        if previous.get('manual_position') and previous.get('editor_box'):
-            layer['manual_position'] = True
+        clean_work = _page_clean_image(page)
+        layer = layout_text(clean_work, b, original=im, cleaned=clean_work, page_bubbles=page.bubbles)
+        if (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('editor_box'):
+            if previous.get('manual_position'):
+                layer['manual_position'] = True
+            if previous.get('psd_imported'):
+                layer['psd_imported'] = True
             for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size'):
                 if field in previous:
                     layer[field] = previous[field]
         if previous.get('manual_effects'):
-            for field in ('stroke', 'gradient', 'manual_effects'):
+            for field in ('stroke', 'gradient', 'outer_glow', 'manual_effects'):
                 if field in previous:
                     layer[field] = previous[field]
     elif manual_font_set or font_synced:
@@ -1344,6 +1517,7 @@ def _capture_page_crop_snapshot(key, n, p, masks):
         'key': key,
         'n': n,
         'path': p.path,
+        'clean_path': getattr(p, 'clean_path', ''),
         'bubbles': copy.deepcopy(p.bubbles),
         'clean_patches': copy.deepcopy(p.clean_patches),
         'masks': saved_masks,
@@ -1364,6 +1538,7 @@ def _apply_page_crop_snapshot(key, n, p, masks, snap):
         masks.pop(b.id, None)
         masks.pop('undo:' + b.id, None)
     p.path = snap['path']
+    p.clean_path = snap.get('clean_path', '')
     p.bubbles = copy.deepcopy(snap['bubbles'])
     p.clean_patches = copy.deepcopy(snap['clean_patches'])
     for mk, mv in snap['masks'].items():
@@ -1396,6 +1571,11 @@ def _crop_page_in_place(key, n, pages, masks, d):
     cropped_im = im.crop((x1, y1, x2, y2))
     cropped_im.save(crop_path, format='PNG', compress_level=1)
     p.path = str(crop_path)
+    if getattr(p, 'clean_path', '') and Path(p.clean_path).is_file():
+        clean_im = core.load_image(p.clean_path)
+        crop_clean_path = crop_dir / f'p{n}_clean_{uuid.uuid4().hex[:8]}.png'
+        clean_im.crop((x1, y1, x2, y2)).save(crop_clean_path, format='PNG', compress_level=1)
+        p.clean_path = str(crop_clean_path)
 
     # Shift bubbles inside crop; drop bubbles completely outside crop
     kept_bubbles = []
@@ -1672,7 +1852,7 @@ def batch_action(key: str, action: str, d: dict):
             for p in pages:
                 if not p.bubbles:
                     continue
-                im = core.load_image(p.path)
+                im = _page_clean_base_image(p)
                 for b in p.bubbles:
                     if not d.get('reset') and b.id in masks and masks[b.id].get('manual_edited'):
                         total += 1
@@ -1691,7 +1871,7 @@ def batch_action(key: str, action: str, d: dict):
             for p in pages:
                 if not p.bubbles:
                     continue
-                im = core.load_image(p.path)
+                im = _page_clean_base_image(p)
                 for item in p.bubbles:
                     reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(im,item)
                     if reg is None:
@@ -1730,14 +1910,16 @@ def action(key: str, n: int, action: str, d: dict):
         pages, masks = load(key)
         p, b = find(pages, n, d.get('id'))
         targets = [b] if b else p.bubbles
-        im = core.load_image(p.path)
+        im = _page_original_image(p)
+        clean_src = _page_clean_base_image(p)
         note = ''
         extra_out = {}
         active_preset = str(d.get('font_preset') or project_font_preset(key))
         if action=='pick_color' and b:
             xy=[int(value) for value in d['point']]
-            if len(xy)!=2 or not (0<=xy[0]<im.width and 0<=xy[1]<im.height):raise ValueError('เลือกจุดภายในภาพ')
-            return dict(color=list(im.convert('RGB').getpixel(tuple(xy))))
+            pick_im = _page_clean_image(p) if _has_clean_image(p) else im
+            if len(xy)!=2 or not (0<=xy[0]<pick_im.width and 0<=xy[1]<pick_im.height):raise ValueError('เลือกจุดภายในภาพ')
+            return dict(color=list(pick_im.convert('RGB').getpixel(tuple(xy))))
         if action == 'edit' and b:
             text_update(im, p, b, d, font_preset=active_preset)
             if 'font_choice' in d or 'frame_type' in d:
@@ -1820,7 +2002,7 @@ def action(key: str, n: int, action: str, d: dict):
             extra_out['score'] = sc
             note = f'RapidOCR ช่องนี้สำเร็จ ({round(sc * 100)}%)' if txt else 'RapidOCR ไม่พบข้อความในกรอบนี้'
         elif action == 'fx' and b and b.translation:
-            sampled=sample_style(im,compose_page(im,p.clean_patches) if p.clean_patches else None,b,include_color=True)
+            sampled=sample_style(im,_page_clean_image(p) if _has_clean_image(p) else None,b,include_color=True)
             if 'color' not in sampled:
                 raise ValueError('ดูดสี Auto: แยกเนื้อตัวอักษรจากพื้นหลังไม่ได้')
             color=sampled.pop('color')
@@ -1868,7 +2050,7 @@ def action(key: str, n: int, action: str, d: dict):
                     item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
                 text_update(im, p, item, {'translation': item.translation}, font_preset=active_preset)
         elif action == 'paint' and b:
-            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(im, b)
+            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(clean_src, b)
             history = masks.setdefault('undo:' + b.id, [])
             history.append(masks.get(b.id))
             del history[:-8]
@@ -1884,21 +2066,27 @@ def action(key: str, n: int, action: str, d: dict):
                     masks.pop(b.id, None)
         elif action == 'mask_start' and b:
             mask_sessions.pop((key, n, b.id), None)
-            _get_or_init_mask_session(key, n, im, b, masks)
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+            mask_src = compose_page(clean_src, other) if other else clean_src
+            _get_or_init_mask_session(key, n, mask_src, b, masks)
             return dict(
                 page=summary(p),
                 has_preview=False,
                 note='โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview เพื่อดูผลก่อนบันทึก',
             )
         elif action=='mask_rebuild' and b:
-            sess=_get_or_init_mask_session(key,n,im,b,masks)
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+            mask_src = compose_page(clean_src, other) if other else clean_src
+            sess=_get_or_init_mask_session(key,n,mask_src,b,masks)
             sess['undo'].append(copy.deepcopy(sess['region']))
             del sess['undo'][:-50]
-            sess['region']=prepare_region(im,b,margin=max(0,min(96,int(d['margin']))),grow=max(0,min(32,int(d['grow']))))
+            sess['region']=prepare_region(mask_src,b,margin=max(0,min(96,int(d['margin']))),grow=max(0,min(32,int(d['grow']))))
             sess['preview_patch']=None
             return dict(note='สร้างมาสก์ร่างใหม่แล้ว')
         elif action == 'mask_undo' and b:
-            sess = _get_or_init_mask_session(key, n, im, b, masks)
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+            mask_src = compose_page(clean_src, other) if other else clean_src
+            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             had_preview = sess.get('preview_patch') is not None
             sess['preview_patch'] = None
             if sess['undo']:
@@ -1910,12 +2098,14 @@ def action(key: str, n: int, action: str, d: dict):
                 note = 'ไม่มีประวัติ Mask ให้ย้อน'
             return dict(page=summary(p), has_preview=False, note=note)
         elif action == 'mask_preview' and b:
-            sess = _get_or_init_mask_session(key, n, im, b, masks)
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+            mask_src = compose_page(clean_src, other) if other else clean_src
+            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             reg = sess['region']
             cleaner = get_cleaner()
             if d.get('engine') == 'diffusion':
                 from diffusion_cleaner import repair
-                repaired, mask = repair(reg, cleaner, im)
+                repaired, mask = repair(reg, cleaner, mask_src)
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', b.id)
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลงเพื่อบันทึก')
@@ -1933,7 +2123,9 @@ def action(key: str, n: int, action: str, d: dict):
                 note=f'Preview ({method}) · '+quality_note(quality),
             )
         elif action == 'mask_apply' and b:
-            sess = _get_or_init_mask_session(key, n, im, b, masks)
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+            mask_src = compose_page(clean_src, other) if other else clean_src
+            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             reg = sess['region']
             patch = sess.get('preview_patch')
             if patch is None:
@@ -1973,7 +2165,7 @@ def action(key: str, n: int, action: str, d: dict):
             cleaner = get_cleaner()
             review = 0
             for item in targets:
-                reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(im,item)
+                reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(clean_src,item)
                 if reg is None:
                     continue
                 repaired, mask, method, quality = clean_checked(
@@ -2076,10 +2268,12 @@ def export(key: str, d: dict):
                     if fmt != 'mtp':
                         visible = copy.copy(p)
                         visible.bubbles = [b for b in p.bubbles if not (b.text_layer or {}).get('hidden')]
-                        out = _unique_path(folder, f'{i:02}', '.psd')
+                        src_psd = str(getattr(p, 'source_psd_path', '') or '')
+                        out_stem = Path(src_psd).stem if src_psd else f'{i:02}'
+                        out = _unique_path(folder, out_stem, '.psd')
                         progress['status']=f'กำลังส่งออกหน้า {i}/{len(pages)} ผ่าน {d["backend"]}…'
                         started = perf_counter()
-                        export_psd(core.load_image(p.path), visible, out, backend=d['backend'], session=session)
+                        export_psd(_page_original_image(p), visible, out, backend=d['backend'], session=session)
                         print(f'Exported {out.name} ({perf_counter()-started:.2f}s)',flush=True)
                         files.append(out)
                     if fmt!='mtp':progress['value']=int(i*(80 if fmt=='all' else 95)/len(pages))

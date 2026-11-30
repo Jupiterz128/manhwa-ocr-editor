@@ -1,6 +1,6 @@
 function applyTextFX(doc, layer, data, photopea) {
-    var stroke = data.stroke, grad = data.gradient;
-    if (!(stroke && stroke.enabled) && !(grad && grad.enabled)) return;
+    var stroke = data.stroke, grad = data.gradient, glow = data.outer_glow;
+    if (!(stroke && stroke.enabled) && !(grad && grad.enabled) && !(glow && glow.enabled)) return;
     doc.activeLayer = layer;
     var c = function(key) { return photopea ? stringIDToTypeID(key.replace(/ +$/, "")) : charIDToTypeID(key); };
     function rgb(v) {
@@ -108,6 +108,34 @@ function applyTextFX(doc, layer, data, photopea) {
         g.putBoolean(c("Algn"), grad.align_with_layer !== false);
         g.putUnitDouble(c("Scl "), c("#Prc"), scl);
         fx.putObject(c("GrFl"), c("GrFl"), g);
+    }
+    if (glow && glow.enabled) {
+        var ogModeStr = String(glow.blend_mode || "screen").toLowerCase().replace(/\s+/g, "_");
+        var ogModeId = ogModeStr === "linear_dodge"
+            ? stringIDToTypeID("linearDodge")
+            : c(blendMap[ogModeStr] || "Scrn");
+        var ogOpct = (typeof glow.opacity === "number") ? Math.max(0, Math.min(100, glow.opacity)) : 75;
+        var ogSpread = (typeof glow.spread === "number") ? Math.max(0, Math.min(100, glow.spread)) : 10;
+        var ogSize = (typeof glow.size === "number") ? Math.max(0, Math.min(250, glow.size)) : 12;
+        var og = effect();
+        og.putEnumerated(c("Md  "), c("BlnM"), ogModeId);
+        og.putUnitDouble(c("Opct"), c("#Prc"), ogOpct);
+        og.putObject(c("Clr "), c("RGBC"), rgb(parseColorRgb(glow.color, [255, 255, 255])));
+        og.putEnumerated(c("GlwT"), c("BETE"), c("SfBL"));
+        og.putUnitDouble(c("Ckmt"), c("#Prc"), ogSpread);
+        og.putUnitDouble(c("blur"), c("#Pxl"), ogSize);
+        og.putUnitDouble(c("Nose"), c("#Prc"), 0);
+        og.putUnitDouble(c("ShdN"), c("#Prc"), 0);
+        og.putUnitDouble(c("Inpr"), c("#Prc"), 50);
+        og.putBoolean(c("AntA"), false);
+        var ogTrns = new ActionDescriptor();
+        ogTrns.putString(c("Nm  "), "Linear");
+        var ogCrv = new ActionList();
+        var ogP1 = new ActionDescriptor(); ogP1.putDouble(c("Hrzn"), 0); ogP1.putDouble(c("Vrtc"), 0); ogCrv.putObject(c("CrPt"), ogP1);
+        var ogP2 = new ActionDescriptor(); ogP2.putDouble(c("Hrzn"), 255); ogP2.putDouble(c("Vrtc"), 255); ogCrv.putObject(c("CrPt"), ogP2);
+        ogTrns.putList(c("Crv "), ogCrv);
+        og.putObject(c("TrnS"), c("ShpC"), ogTrns);
+        fx.putObject(c("OrGl"), c("OrGl"), og);
     }
     var ref = new ActionReference(), cmd = new ActionDescriptor();
     ref.putProperty(c("Prpr"), c("Lefx"));

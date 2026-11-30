@@ -29,10 +29,19 @@ DEFAULTS = {
         'blend_mode': 'normal',
         'align_with_layer': True,
     },
+    'outer_glow': {
+        'enabled': False,
+        'color': '#ffffff',
+        'blend_mode': 'screen',
+        'opacity': 75,
+        'spread': 10,
+        'size': 12,
+    },
 }
 
 GRADIENT_STYLES = ('linear', 'radial', 'reflected')
 GRADIENT_BLEND_MODES = ('normal', 'multiply', 'screen', 'overlay')
+OUTER_GLOW_BLEND_MODES = ('screen', 'normal', 'linear_dodge', 'multiply')
 STROKE_POSITIONS = ('outside', 'center', 'inside')
 STROKE_BLEND_MODES = {
     'normal': 'Normal',
@@ -153,6 +162,27 @@ def effects(layer=None):
             gd['blend_mode'] = bm
         if 'align_with_layer' in g_in:
             gd['align_with_layer'] = g_in.get('align_with_layer') is not False
+
+    # Outer Glow (`OrGl`)
+    og_in = src.get('outer_glow', {})
+    if isinstance(og_in, dict):
+        og = style['outer_glow']
+        og['enabled'] = og_in.get('enabled', og['enabled']) is True
+        col = _parse_color_rgb(og_in.get('color'))
+        if col is not None:
+            og['color'] = '#' + ''.join(f'{c:02x}' for c in col)
+        og_bm = str(og_in.get('blend_mode') or '').strip().lower().replace(' ', '_')
+        if og_bm in OUTER_GLOW_BLEND_MODES:
+            og['blend_mode'] = og_bm
+        opct = og_in.get('opacity')
+        if isinstance(opct, (int, float)) and not isinstance(opct, bool) and np.isfinite(opct):
+            og['opacity'] = max(0, min(100, int(round(float(opct)))))
+        spr = og_in.get('spread')
+        if isinstance(spr, (int, float)) and not isinstance(spr, bool) and np.isfinite(spr):
+            og['spread'] = max(0, min(100, int(round(float(spr)))))
+        sz = og_in.get('size')
+        if isinstance(sz, (int, float)) and not isinstance(sz, bool) and np.isfinite(sz):
+            og['size'] = max(0, min(250, int(round(float(sz)))))
     return style
 
 
@@ -379,4 +409,28 @@ def styled_tile(tile, layer):
                 tile = inner_img
             outline.alpha_composite(tile)
             tile = outline
+    og = style['outer_glow']
+    if og['enabled'] and og['size'] > 0 and og['opacity'] > 0:
+        g_size = max(0, min(250, int(og['size'])))
+        g_spread = max(0, min(100, int(og['spread']))) / 100.0
+        g_opct = max(0.0, min(1.0, float(og['opacity']) / 100.0))
+        g_col = tuple(_parse_color_rgb(og['color']) or [255, 255, 255])
+        pad = min(128, max(2, g_size))
+        expanded = ImageOps.expand(tile, border=pad, fill=(0, 0, 0, 0))
+        alpha_src = np.array(expanded.getchannel('A'), dtype=np.uint8)
+        choke_r = int(round(g_size * g_spread * 0.6))
+        if choke_r > 0:
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * choke_r + 1, 2 * choke_r + 1))
+            alpha_src = cv2.dilate(alpha_src, k)
+        sigma = max(0.5, g_size * (1.0 - g_spread * 0.65) * 0.45)
+        ksize = int(max(3, (int(round(sigma * 3)) * 2) + 1))
+        blurred = cv2.GaussianBlur(alpha_src.astype(np.float32), (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
+        if g_spread > 0.0:
+            boost = 1.0 + g_spread * 2.5
+            blurred = np.clip(blurred * boost, 0.0, 255.0)
+        glow_alpha = np.clip(np.round(blurred * g_opct), 0, 255).astype(np.uint8)
+        glow_layer = Image.new('RGBA', expanded.size, g_col + (0,))
+        glow_layer.putalpha(Image.fromarray(glow_alpha))
+        glow_layer.alpha_composite(expanded)
+        tile = glow_layer
     return tile

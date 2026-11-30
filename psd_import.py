@@ -1,0 +1,735 @@
+"""Read-only PSD importer for Manhwa OCR Editor 4.0 (PSD Round-Trip).
+
+Reads customer `.psd` files without ever modifying them on disk:
+1. Clean image (`clean`): finds the `inpaint` layer (case-insensitive); falls back
+   to compositing visible non-TypeLayer image layers.
+2. Original image (`original`): finds the original image layer below `inpaint`
+   (including hidden layers `visible == False`, such as `Background`); falls back
+   to the clean image only when no other image layer exists.
+3. Editable Text Layers: extracts all visible `TypeLayer`s with text, bbox,
+   scaled font size (`FontSize * transform scale`), font name, fill color,
+   ParagraphRun justification, rotation angle, and Layer Styles (`Stroke` / `GradientOverlay`).
+"""
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+import manhwa_ocr as core
+from text_layout import (
+    CHARACTER_STYLE,
+    FONT_NAME,
+    FONT_POSTSCRIPT,
+    all_font_choices,
+    normalize_font_choice,
+    resolve_font,
+    validate_layer,
+)
+from text_style_sampler import effects
+
+COMPONENT_VERSION = '4.0'
+
+_THAI_RE = re.compile(r'[\u0e00-\u0e7f]')
+_CJK_HANGUL_RE = re.compile(r'[\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]')
+
+_JUSTIFICATION_MAP = {
+    0: 'left',
+    1: 'right',
+    2: 'center',
+    3: 'left',
+    4: 'right',
+    5: 'center',
+    6: 'center',
+}
+
+_STROKE_POS_MAP = {
+    b'OutF': 'outside',
+    b'CtrF': 'center',
+    b'InsF': 'inside',
+    'OutF': 'outside',
+    'CtrF': 'center',
+    'InsF': 'inside',
+}
+
+_BLEND_MODE_MAP = {
+    b'Nrml': 'normal',
+    b'Mltp': 'multiply',
+    b'Scrn': 'screen',
+    b'Ovrl': 'overlay',
+    b'LnrD': 'linear_dodge',
+    b'linearDodge': 'linear_dodge',
+    'Nrml': 'normal',
+    'Mltp': 'multiply',
+    'Scrn': 'screen',
+    'Ovrl': 'overlay',
+    'LnrD': 'linear_dodge',
+    'linearDodge': 'linear_dodge',
+}
+
+_GRADIENT_STYLE_MAP = {
+    b'Lnr ': 'linear',
+    b'Rdl ': 'radial',
+    b'Rflc': 'reflected',
+    'Lnr ': 'linear',
+    'Rdl ': 'radial',
+    'Rflc': 'reflected',
+}
+
+
+def _open_psd(psd_path: Path):
+    try:
+        from psd_tools import PSDImage
+    except ImportError as exc:
+        raise RuntimeError(
+            'ยังไม่ได้ติดตั้ง psd-tools ใน .venv กรุณารัน: '
+            '.venv\\Scripts\\python.exe -m pip install psd-tools'
+        ) from exc
+    return PSDImage.open(str(psd_path))
+
+
+def _slug(value: str) -> str:
+    return re.sub(r'[^a-z0-9]+', '', str(value or '').strip().lower())
+
+
+def _match_installed_font(raw_font_name: str) -> tuple[str, str, bool]:
+    """Match a PSD PostScript/family font name to an installed Studio font.
+
+    Returns `(choice, postscript, matched_exact)`.
+    """
+    raw = str(raw_font_name or '').strip()
+    if not raw:
+        return FONT_NAME, FONT_POSTSCRIPT, False
+
+    choices = all_font_choices()
+    # 1. Try direct normalize_font_choice + resolve_font
+    try:
+        canon = normalize_font_choice(raw)
+        if canon in choices:
+            info = resolve_font(canon)
+            return info.choice, info.postscript, True
+    except Exception:
+        pass
+
+    # 2. Match against all installed choices by PostScript name, choice name, or slug
+    raw_cf = raw.casefold()
+    raw_slug = _slug(raw)
+    for choice in choices:
+        try:
+            info = resolve_font(choice)
+        except Exception:
+            continue
+        ps = info.postscript or ''
+        if (
+            choice.casefold() == raw_cf
+            or ps.casefold() == raw_cf
+            or (raw_slug and (_slug(choice) == raw_slug or _slug(ps) == raw_slug))
+        ):
+            return info.choice, info.postscript, True
+
+    return FONT_NAME, FONT_POSTSCRIPT, False
+
+
+def _is_image_layer(layer) -> bool:
+    if layer.is_group():
+        return False
+    kind = getattr(layer, 'kind', '')
+    return kind not in ('type', 'adjustment')
+
+
+def _render_layer_rgba(layer, width: int, height: int) -> Image.Image | None:
+    """Render a single PSD layer onto a full-canvas transparent RGBA image, ignoring visibility."""
+    try:
+        pil = layer.topil()
+    except Exception:
+        pil = None
+    if pil is None or pil.width <= 0 or pil.height <= 0:
+        return None
+    rgba = pil.convert('RGBA')
+    opacity = int(getattr(layer, 'opacity', 255))
+    if 0 <= opacity < 255:
+        alpha = rgba.getchannel('A').point(lambda v: int(round(v * (opacity / 255.0))))
+        rgba.putalpha(alpha)
+
+    canvas = Image.new('RGBA', (width, height), (0, 0, 0, 0))
+    left = int(getattr(layer, 'left', 0))
+    top = int(getattr(layer, 'top', 0))
+
+    # Clip cleanly if layer extends outside canvas bounds
+    src_x0 = max(0, -left)
+    src_y0 = max(0, -top)
+    dst_x0 = max(0, left)
+    dst_y0 = max(0, top)
+    copy_w = min(rgba.width - src_x0, width - dst_x0)
+    copy_h = min(rgba.height - src_y0, height - dst_y0)
+    if copy_w <= 0 or copy_h <= 0:
+        return canvas
+    crop = rgba.crop((src_x0, src_y0, src_x0 + copy_w, src_y0 + copy_h))
+    canvas.paste(crop, (dst_x0, dst_y0), crop)
+    return canvas
+
+
+def _composite_layers_rgb(layers: list, width: int, height: int, base_rgb: Image.Image | None = None) -> Image.Image:
+    canvas = base_rgb.convert('RGBA') if base_rgb is not None else Image.new('RGBA', (width, height), (255, 255, 255, 255))
+    for layer in layers:
+        rendered = _render_layer_rgba(layer, width, height)
+        if rendered is not None:
+            canvas = Image.alpha_composite(canvas, rendered)
+    return canvas.convert('RGB')
+
+
+def _extract_images(psd) -> tuple[Image.Image, Image.Image, str]:
+    """Extract `(original_rgb, clean_rgb, inpaint_layer_name)` from an opened PSDImage."""
+    width, height = int(psd.width), int(psd.height)
+    if width <= 0 or height <= 0:
+        raise ValueError('ขนาดภาพในไฟล์ PSD ไม่ถูกต้อง')
+
+    leaf_layers = [layer for layer in psd.descendants() if not layer.is_group()]
+    image_layers = [(idx, layer) for idx, layer in enumerate(leaf_layers) if _is_image_layer(layer)]
+
+    # 1. Locate `inpaint` layer (case-insensitive)
+    inpaint_entry = None
+    inpaint_matches = [
+        (idx, layer) for idx, layer in image_layers
+        if str(getattr(layer, 'name', '') or '').strip().casefold() == 'inpaint'
+    ]
+    if inpaint_matches:
+        visible_matches = [entry for entry in inpaint_matches if entry[1].is_visible()]
+        inpaint_entry = visible_matches[-1] if visible_matches else inpaint_matches[-1]
+
+    inpaint_idx = inpaint_entry[0] if inpaint_entry is not None else None
+    inpaint_layer = inpaint_entry[1] if inpaint_entry is not None else None
+    inpaint_layer_name = str(inpaint_layer.name) if inpaint_layer is not None else ''
+
+    # 2. Locate original layer (explicitly includes hidden layers `visible == False`)
+    non_inpaint = [
+        (idx, layer) for idx, layer in image_layers
+        if layer is not inpaint_layer and getattr(layer, 'width', 0) > 0 and getattr(layer, 'height', 0) > 0
+    ]
+
+    original_im: Image.Image | None = None
+    if inpaint_layer is not None:
+        below = [(idx, layer) for idx, layer in non_inpaint if idx < inpaint_idx]
+        pool = below if below else non_inpaint
+        if pool:
+            hidden_pool = [(idx, layer) for idx, layer in pool if not layer.visible or not layer.is_visible()]
+            chosen_pool = hidden_pool if hidden_pool else pool
+            # Prefer layer named Background/Original/Raw if present, else bottom-most layer
+            preferred_names = {'background', 'original', 'raw', 'orig', 'layer 0'}
+            chosen = next(
+                (layer for _, layer in chosen_pool if str(layer.name or '').strip().casefold() in preferred_names),
+                chosen_pool[0][1],
+            )
+            rendered_orig = _render_layer_rgba(chosen, width, height)
+            if rendered_orig is not None:
+                white = Image.new('RGBA', (width, height), (255, 255, 255, 255))
+                original_im = Image.alpha_composite(white, rendered_orig).convert('RGB')
+    else:
+        # No `inpaint` layer: still check if there's a hidden bottom original layer
+        hidden_imgs = [(idx, layer) for idx, layer in non_inpaint if not layer.visible or not layer.is_visible()]
+        if hidden_imgs:
+            rendered_orig = _render_layer_rgba(hidden_imgs[0][1], width, height)
+            if rendered_orig is not None:
+                white = Image.new('RGBA', (width, height), (255, 255, 255, 255))
+                original_im = Image.alpha_composite(white, rendered_orig).convert('RGB')
+
+    # 3. Extract clean image
+    if inpaint_layer is not None:
+        inpaint_rgba = _render_layer_rgba(inpaint_layer, width, height)
+        if inpaint_rgba is not None:
+            base = original_im.convert('RGBA') if original_im is not None else Image.new('RGBA', (width, height), (255, 255, 255, 255))
+            clean_im = Image.alpha_composite(base, inpaint_rgba).convert('RGB')
+        elif original_im is not None:
+            clean_im = original_im.copy()
+        else:
+            clean_im = Image.new('RGB', (width, height), (255, 255, 255))
+    else:
+        visible_imgs = [layer for _, layer in image_layers if layer.is_visible()]
+        if visible_imgs:
+            clean_im = _composite_layers_rgb(visible_imgs, width, height)
+        elif original_im is not None:
+            clean_im = original_im.copy()
+        else:
+            try:
+                comp = psd.composite()
+                clean_im = comp.convert('RGB') if comp is not None else Image.new('RGB', (width, height), (255, 255, 255))
+            except Exception:
+                clean_im = Image.new('RGB', (width, height), (255, 255, 255))
+
+    # 4. Fallback for original when no separate original layer existed
+    if original_im is None:
+        original_im = clean_im.copy()
+
+    return original_im, clean_im, inpaint_layer_name
+
+
+def _descriptor_value(desc: Any, keys: tuple, default=None):
+    if desc is None:
+        return default
+    for k in keys:
+        try:
+            if k in desc:
+                val = desc[k]
+                return getattr(val, 'value', val)
+        except Exception:
+            continue
+    return default
+
+
+def _descriptor_rgb(color_desc: Any, fallback: list[int] | None = None) -> list[int]:
+    if fallback is None:
+        fallback = [0, 0, 0]
+    if color_desc is None:
+        return list(fallback)
+    r = _descriptor_value(color_desc, (b'Rd  ', 'Rd  ', 'Red'))
+    g = _descriptor_value(color_desc, (b'Grn ', 'Grn ', 'Green'))
+    b = _descriptor_value(color_desc, (b'Bl  ', 'Bl  ', 'Blue'))
+    if r is not None and g is not None and b is not None:
+        return [
+            max(0, min(255, int(round(float(r))))),
+            max(0, min(255, int(round(float(g))))),
+            max(0, min(255, int(round(float(b))))),
+        ]
+    gray = _descriptor_value(color_desc, (b'Gry ', 'Gry ', 'Gray'))
+    if gray is not None:
+        # Photoshop Gray is 0..100 ink percentage (0=white, 100=black)
+        v = max(0, min(255, int(round((1.0 - float(gray) / 100.0) * 255.0))))
+        return [v, v, v]
+    return list(fallback)
+
+
+def _unwrap(val: Any) -> Any:
+    return getattr(val, 'value', val)
+
+
+def _is_map(obj: Any) -> bool:
+    return obj is not None and hasattr(obj, 'get') and hasattr(obj, '__getitem__')
+
+
+def _is_seq(obj: Any) -> bool:
+    return (
+        obj is not None
+        and not isinstance(obj, (str, bytes))
+        and not hasattr(obj, 'get')
+        and hasattr(obj, '__len__')
+        and hasattr(obj, '__getitem__')
+    )
+
+
+def _extract_fill_color(style_data: Any) -> list[int]:
+    fill = style_data.get('FillColor') if _is_map(style_data) else None
+    if not _is_map(fill):
+        return [0, 0, 0]
+    ctype = int(fill.get('Type', 1) or 1)
+    vals = fill.get('Values')
+    if not vals:
+        return [0, 0, 0]
+    nums = [float(v) for v in vals]
+    if ctype == 1:
+        if len(nums) >= 4:
+            r, g, b = nums[1], nums[2], nums[3]
+        elif len(nums) == 3:
+            r, g, b = nums[0], nums[1], nums[2]
+        else:
+            return [0, 0, 0]
+        return [
+            max(0, min(255, int(round(r * 255.0)))),
+            max(0, min(255, int(round(g * 255.0)))),
+            max(0, min(255, int(round(b * 255.0)))),
+        ]
+    if ctype == 0:
+        g = nums[1] if len(nums) >= 2 else nums[0]
+        v = max(0, min(255, int(round(g * 255.0))))
+        return [v, v, v]
+    if ctype == 2 and len(nums) >= 5:
+        _, c, m, y, k = nums[:5]
+        r = (1.0 - c) * (1.0 - k)
+        g = (1.0 - m) * (1.0 - k)
+        b = (1.0 - y) * (1.0 - k)
+        return [
+            max(0, min(255, int(round(r * 255.0)))),
+            max(0, min(255, int(round(g * 255.0)))),
+            max(0, min(255, int(round(b * 255.0)))),
+        ]
+    return [0, 0, 0]
+
+
+def _extract_layer_effects(layer) -> tuple[dict, bool]:
+    """Extract normalized Studio 4.0 stroke/gradient style dict and `has_any` flag."""
+    raw_style: dict[str, Any] = {}
+    has_any = False
+    try:
+        if not layer.has_effects():
+            return effects({}), False
+        effs = layer.effects
+        if not getattr(effs, 'enabled', True):
+            return effects({}), False
+    except Exception:
+        return effects({}), False
+
+    for eff in effs:
+        try:
+            if not eff.enabled:
+                continue
+        except Exception:
+            continue
+        ename = getattr(eff, 'name', '')
+        if ename == 'Stroke':
+            pos_raw = getattr(eff, 'position', b'OutF')
+            blend_raw = getattr(eff, 'blend_mode', b'Nrml')
+            raw_style['stroke'] = {
+                'enabled': True,
+                'color': _descriptor_rgb(getattr(eff, 'color', None), [255, 255, 255]),
+                'size': max(1, min(20, int(round(float(getattr(eff, 'size', 3) or 3))))),
+                'position': _STROKE_POS_MAP.get(pos_raw, 'outside'),
+                'opacity': max(0, min(100, int(round(float(getattr(eff, 'opacity', 100) or 100))))),
+                'blend_mode': _BLEND_MODE_MAP.get(blend_raw, 'normal'),
+            }
+            has_any = True
+        elif ename == 'GradientOverlay':
+            grad_desc = getattr(eff, 'gradient', None)
+            stops = []
+            if grad_desc is not None:
+                clrs = _descriptor_value(grad_desc, (b'Clrs', 'Clrs'), [])
+                if clrs:
+                    for stop_desc in clrs:
+                        rgb = _descriptor_rgb(_descriptor_value(stop_desc, (b'Clr ', 'Clr ')), [255, 255, 255])
+                        loc = float(_descriptor_value(stop_desc, (b'Lctn', 'Lctn'), 0) or 0)
+                        pos = round(max(0.0, min(100.0, (loc / 4096.0) * 100.0)), 2)
+                        stops.append({'pos': pos, 'color': rgb})
+            stops.sort(key=lambda s: float(s['pos']))
+            start_col = stops[0]['color'] if stops else [255, 255, 255]
+            end_col = stops[-1]['color'] if len(stops) >= 2 else [200, 200, 200]
+            scale_val = float(getattr(eff, 'scale', 100.0) or 100.0)
+            if 0.0 < scale_val <= 1.5:
+                scale_val *= 100.0
+            style_raw = getattr(eff, 'type', b'Lnr ')
+            blend_raw = getattr(eff, 'blend_mode', b'Nrml')
+            raw_style['gradient'] = {
+                'enabled': True,
+                'start_color': start_col,
+                'end_color': end_col,
+                'stops': stops,
+                'angle': float(getattr(eff, 'angle', 90.0) or 0.0),
+                'scale': max(10.0, min(150.0, scale_val)),
+                'opacity': max(0, min(100, int(round(float(getattr(eff, 'opacity', 100.0) or 100.0))))),
+                'reverse': bool(getattr(eff, 'reversed', False)),
+                'style': _GRADIENT_STYLE_MAP.get(style_raw, 'linear'),
+                'blend_mode': _BLEND_MODE_MAP.get(blend_raw, 'normal'),
+                'align_with_layer': bool(getattr(eff, 'aligned', True)),
+            }
+            has_any = True
+        elif ename == 'OuterGlow':
+            blend_raw = getattr(eff, 'blend_mode', b'Scrn')
+            rgb = _descriptor_rgb(getattr(eff, 'color', None), [255, 255, 255])
+            choke_val = getattr(eff, 'choke', None)
+            if choke_val is None:
+                choke_val = _descriptor_value(getattr(eff, 'descriptor', None), (b'Ckmt', 'Ckmt'), 10)
+            size_val = getattr(eff, 'size', None)
+            if size_val is None:
+                size_val = _descriptor_value(getattr(eff, 'descriptor', None), (b'blur', 'blur'), 12)
+            raw_style['outer_glow'] = {
+                'enabled': True,
+                'color': '#' + ''.join(f'{c:02x}' for c in rgb),
+                'blend_mode': _BLEND_MODE_MAP.get(blend_raw, 'screen'),
+                'opacity': max(0, min(100, int(round(float(getattr(eff, 'opacity', 75.0) or 0.0))))),
+                'spread': max(0, min(100, int(round(float(choke_val or 0.0))))),
+                'size': max(0, min(250, int(round(float(size_val or 0.0))))),
+            }
+            has_any = True
+
+    return effects(raw_style), has_any
+
+
+def _dominant_style_sheet(engine_dict: Any, resource_dict: Any) -> Any:
+    style_run = engine_dict.get('StyleRun') if _is_map(engine_dict) else None
+    if _is_map(style_run):
+        run_array = style_run.get('RunArray') or []
+        run_lengths = style_run.get('RunLengthArray') or []
+        if _is_seq(run_array) and len(run_array):
+            best_idx = 0
+            if _is_seq(run_lengths) and len(run_lengths) == len(run_array):
+                best_idx = max(range(len(run_array)), key=lambda i: int(run_lengths[i] or 0))
+            run_entry = run_array[best_idx]
+            sheet = run_entry.get('StyleSheet') if _is_map(run_entry) else None
+            ss = sheet.get('StyleSheetData') if _is_map(sheet) else None
+            if _is_map(ss) and len(ss):
+                return ss
+    sheet_set = resource_dict.get('StyleSheetSet') if _is_map(resource_dict) else None
+    if _is_seq(sheet_set) and len(sheet_set):
+        first = sheet_set[0]
+        ss = first.get('StyleSheetData') if _is_map(first) else None
+        if _is_map(ss):
+            return ss
+    return {}
+
+
+def _extract_alignment(engine_dict: Any) -> str:
+    para_run = engine_dict.get('ParagraphRun') if _is_map(engine_dict) else None
+    if _is_map(para_run):
+        run_array = para_run.get('RunArray') or []
+        if _is_seq(run_array) and len(run_array):
+            first = run_array[0]
+            sheet = first.get('ParagraphSheet') if _is_map(first) else None
+            props = sheet.get('Properties') if _is_map(sheet) else None
+            if _is_map(props) and 'Justification' in props:
+                return _JUSTIFICATION_MAP.get(int(props['Justification']), 'center')
+    return 'center'
+
+
+def _compute_text_geometry(
+    bbox: tuple[int, int, int, int],
+    transform: tuple[float, ...],
+    text: str,
+    font_size: float,
+    angle_deg: float,
+    width: int,
+    height: int,
+) -> tuple[list[int], list[float], list[float], list[float]]:
+    """Return `(bubble_box_int, box_aabb, editor_box, text_size)` guaranteed to pass `validate_layer`."""
+    l, t, r, b_y = [float(v) for v in bbox]
+    lines = [ln for ln in text.split('\n') if ln.strip()] or [text]
+    max_chars = max(len(ln) for ln in lines)
+
+    if r <= l or b_y <= t:
+        tx = float(transform[4]) if len(transform) >= 6 else width * 0.5
+        ty = float(transform[5]) if len(transform) >= 6 else height * 0.5
+        est_w = max(24.0, font_size * max(2.0, max_chars * 0.62))
+        est_h = max(20.0, font_size * 1.25 * len(lines))
+        l, t, r, b_y = tx - est_w * 0.5, ty - est_h * 0.5, tx + est_w * 0.5, ty + est_h * 0.5
+
+    bw = max(12.0, r - l)
+    bh = max(12.0, b_y - t)
+    cx = (l + r) * 0.5
+    cy = (t + b_y) * 0.5
+
+    if abs(angle_deg) < 0.05:
+        tw, th = round(bw, 2), round(bh, 2)
+        box_aabb = [round(cx - tw * 0.5, 2), round(cy - th * 0.5, 2), round(cx + tw * 0.5, 2), round(cy + th * 0.5, 2)]
+        editor_box = list(box_aabb)
+        text_size = [tw, th]
+    else:
+        rad = math.radians(angle_deg)
+        cs, sn = abs(math.cos(rad)), abs(math.sin(rad))
+        denom = cs * cs - sn * sn
+        uw = uh = 0.0
+        if abs(denom) > 0.15:
+            cand_w = (bw * cs - bh * sn) / denom
+            cand_h = (bh * cs - bw * sn) / denom
+            if cand_w >= 8.0 and cand_h >= 8.0:
+                uw, uh = cand_w, cand_h
+        if uw < 8.0 or uh < 8.0:
+            est_w = max(16.0, font_size * max(1.5, max_chars * 0.55))
+            est_h = max(16.0, font_size * 1.2 * len(lines))
+            cur_rw = est_w * cs + est_h * sn
+            cur_rh = est_w * sn + est_h * cs
+            scale = min(bw / max(1.0, cur_rw), bh / max(1.0, cur_rh))
+            uw = max(8.0, est_w * scale)
+            uh = max(8.0, est_h * scale)
+        uw = round(uw, 2)
+        uh = round(uh, 2)
+        rw = uw * cs + uh * sn
+        rh = uw * sn + uh * cs
+        box_aabb = [
+            round(cx - rw * 0.5, 4),
+            round(cy - rh * 0.5, 4),
+            round(cx + rw * 0.5, 4),
+            round(cy + rh * 0.5, 4),
+        ]
+        editor_box = [
+            round(cx - uw * 0.5, 2),
+            round(cy - uh * 0.5, 2),
+            round(cx + uw * 0.5, 2),
+            round(cy + uh * 0.5, 2),
+        ]
+        text_size = [uw, uh]
+
+    bx0 = max(0, min(width - 8, int(math.floor(box_aabb[0]))))
+    by0 = max(0, min(height - 8, int(math.floor(box_aabb[1]))))
+    bx1 = max(bx0 + 8, min(width, int(math.ceil(box_aabb[2]))))
+    by1 = max(by0 + 8, min(height, int(math.ceil(box_aabb[3]))))
+    bubble_box = [bx0, by0, bx1, by1]
+    return bubble_box, box_aabb, editor_box, text_size
+
+
+def _extract_type_layers(psd) -> list[core.Bubble]:
+    width, height = int(psd.width), int(psd.height)
+    type_layers = [layer for layer in psd.descendants() if layer.kind == 'type' and layer.is_visible()]
+    if not type_layers:
+        return []
+
+    raw_items = []
+    any_thai = False
+    for layer in type_layers:
+        raw_text = str(getattr(layer, 'text', '') or '')
+        cleaned = raw_text.replace('\r\n', '\n').replace('\r', '\n').replace('\x03', '\n')
+        cleaned = cleaned.strip('\n').strip()
+        if not cleaned:
+            continue
+        if _THAI_RE.search(cleaned):
+            any_thai = True
+        raw_items.append((layer, cleaned))
+
+    bubbles: list[core.Bubble] = []
+    for layer, text in raw_items:
+        engine_dict = getattr(layer, 'engine_dict', None) or {}
+        resource_dict = getattr(layer, 'resource_dict', None) or {}
+        transform = tuple(float(v) for v in (getattr(layer, 'transform', None) or (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+        if len(transform) < 6:
+            transform = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        xx, xy, yx, yy, tx, ty = transform[:6]
+        scale_y = math.hypot(yx, yy)
+        if not math.isfinite(scale_y) or scale_y <= 1e-4:
+            scale_y = 1.0
+        angle_deg = math.degrees(math.atan2(xy, xx))
+        while angle_deg > 180.0:
+            angle_deg -= 360.0
+        while angle_deg <= -180.0:
+            angle_deg += 360.0
+        if abs(angle_deg) < 0.05:
+            angle_deg = 0.0
+        else:
+            angle_deg = round(angle_deg, 2)
+
+        ss = _dominant_style_sheet(engine_dict, resource_dict)
+        raw_font_size = float(ss.get('FontSize', 24.0) or 24.0)
+        font_size = round(max(6.0, min(220.0, raw_font_size * scale_y)), 2)
+
+        font_idx = int(_unwrap(ss.get('Font', 0)) or 0)
+        font_set = resource_dict.get('FontSet') if _is_map(resource_dict) else None
+        raw_font_name = ''
+        if _is_seq(font_set) and 0 <= font_idx < len(font_set):
+            entry = font_set[font_idx]
+            if _is_map(entry):
+                raw_font_name = str(_unwrap(entry.get('Name', '')) or '').strip()
+
+        font_choice, font_ps, matched_font = _match_installed_font(raw_font_name)
+        color = _extract_fill_color(ss)
+        alignment = _extract_alignment(engine_dict)
+        fx_style, has_fx = _extract_layer_effects(layer)
+
+        bbox = tuple(int(v) for v in getattr(layer, 'bbox', (0, 0, 0, 0)))
+        bubble_box, box_aabb, editor_box, text_size = _compute_text_geometry(
+            bbox, transform, text, font_size, angle_deg, width, height
+        )
+
+        has_thai = bool(_THAI_RE.search(text))
+        has_cjk_hangul = bool(_CJK_HANGUL_RE.search(text))
+        # Editable immediately in Text mode if Thai text (or non-CJK/Hangul translated text/punctuation)
+        as_editable_text = has_thai or (not has_cjk_hangul and (any_thai or True))
+
+        custom_rot = angle_deg if abs(angle_deg) >= 0.05 else None
+        b = core.Bubble(
+            box=bubble_box,
+            text=text,
+            translation=text if as_editable_text else '',
+            lines=[{'box': list(bubble_box), 'text': text, 'engine': 'PSD'}],
+            score=1.0,
+            engine='PSD',
+            frame_type='normal',
+            font_choice=font_choice,
+            custom_size=round(font_size) if as_editable_text else 0,
+            custom_width=0,
+            text_offset=[],
+            custom_rotation=custom_rot if as_editable_text else None,
+            manual_font=matched_font,
+        )
+
+        if as_editable_text:
+            text_layer: dict[str, Any] = {
+                'text': text,
+                'translation': text.strip(),
+                'box': box_aabb,
+                'editor_box': editor_box,
+                'text_size': text_size,
+                'bubble_box': list(bubble_box),
+                'bubble_quad': [],
+                'font': font_ps,
+                'font_choice': font_choice,
+                'font_size': font_size,
+                'custom_size': round(font_size),
+                'custom_width': 0,
+                'text_offset': [],
+                'rotation': angle_deg,
+                'custom_rotation': custom_rot,
+                'color': color,
+                'alignment': alignment,
+                'auto_leading': True,
+                'manual_font': matched_font,
+                'psd_imported': True,
+                'psd_layer_name': str(getattr(layer, 'name', '') or ''),
+                'psd_font_name': raw_font_name,
+                'stroke': fx_style['stroke'],
+                'gradient': fx_style['gradient'],
+                'outer_glow': fx_style['outer_glow'],
+                'manual_effects': bool(has_fx),
+            }
+            for ck, cv in CHARACTER_STYLE.items():
+                text_layer[ck] = cv
+            validate_layer(text_layer)
+            b.text_layer = text_layer
+
+        bubbles.append(b)
+
+    bubbles.sort(key=lambda item: (item.box[1], item.box[0]))
+    return bubbles
+
+
+def import_psd_file(psd_path: str | Path, out_dir: str | Path) -> core.Page:
+    """Import a single `.psd` file read-only into a Studio `Page`.
+
+    Saves extracted `original.png` and `clean.png` inside `out_dir` and never
+    modifies `psd_path`.
+    """
+    src = Path(psd_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f'ไม่พบไฟล์ PSD: {src}')
+    if src.suffix.lower() != '.psd':
+        raise ValueError(f'ไฟล์ไม่ใช่ .psd: {src.name}')
+
+    dest_dir = Path(out_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    psd = _open_psd(src)
+    original_im, clean_im, inpaint_layer_name = _extract_images(psd)
+    bubbles = _extract_type_layers(psd)
+
+    orig_path = dest_dir / 'original.png'
+    clean_path = dest_dir / 'clean.png'
+    original_im.save(orig_path, format='PNG', compress_level=1)
+    clean_im.save(clean_path, format='PNG', compress_level=1)
+
+    return core.Page(
+        path=str(orig_path),
+        bubbles=bubbles,
+        processed=True,
+        clean_path=str(clean_path),
+        source_psd_path=str(src),
+        inpaint_layer_name=inpaint_layer_name,
+    )
+
+
+def list_psd_files(folder_path: str | Path) -> list[Path]:
+    """List all `.psd` files in a folder sorted naturally."""
+    folder = Path(folder_path).resolve()
+    if not folder.is_dir():
+        raise ValueError(f'ไม่พบโฟลเดอร์: {folder}')
+    found = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.psd']
+    found.sort(key=lambda p: core.natural_sort_key(p.name))
+    return found
+
+
+def import_psd_folder(folder_path: str | Path, out_root: str | Path) -> list[core.Page]:
+    """Import all `.psd` files inside `folder_path` in natural sort order."""
+    files = list_psd_files(folder_path)
+    if not files:
+        raise ValueError(f'ไม่พบไฟล์ .psd ในโฟลเดอร์: {folder_path}')
+    root = Path(out_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    pages: list[core.Page] = []
+    for idx, psd_file in enumerate(files):
+        pages.append(import_psd_file(psd_file, root / f'psd_{idx:03d}'))
+    return pages

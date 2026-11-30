@@ -13,6 +13,40 @@
     }
     function cancelled() {if (new File(job.cancel_file).exists) throw new Error('CANCELLED');}
     function bounds(layer) {var b=layer.bounds;return [b[0].as('px'),b[1].as('px'),b[2].as('px'),b[3].as('px')];}
+    function findImageLayerCI(container, targetName) {
+        var want = String(targetName || '').toLowerCase();
+        if (!want) return null;
+        for (var i = 0; i < container.layers.length; i++) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                var nested = findImageLayerCI(lyr, targetName);
+                if (nested) return nested;
+            } else if (lyr.kind !== LayerKind.TEXT) {
+                if (String(lyr.name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === want) return lyr;
+            }
+        }
+        return null;
+    }
+    function removeVisibleTextLayers(container, parentVisible) {
+        var removedAny = false;
+        for (var i = container.layers.length - 1; i >= 0; i--) {
+            var lyr = container.layers[i];
+            var isVis = parentVisible && lyr.visible;
+            if (lyr.typename === 'LayerSet') {
+                var childRemoved = removeVisibleTextLayers(lyr, isVis);
+                if (childRemoved) removedAny = true;
+                if (lyr.layers.length === 0 && (childRemoved || lyr.name === 'TEXT - Thai')) {
+                    try { lyr.allLocked = false; } catch (e0) {}
+                    try { lyr.remove(); } catch (e1) {}
+                }
+            } else if (lyr.kind === LayerKind.TEXT && isVis) {
+                try { lyr.allLocked = false; } catch (e2) {}
+                lyr.remove();
+                removedAny = true;
+            }
+        }
+        return removedAny;
+    }
     var previous=null, document=null, opened=null;
     var oldDialogs=app.displayDialogs, oldUnits=app.preferences.rulerUnits, oldType=app.preferences.typeUnits;
     var report={ok:false,photoshop:app.version,text_layers:[],clean_layers:0};
@@ -26,18 +60,59 @@
             for(var f=0;f<app.fonts.length;f++) if(app.fonts[f].postScriptName===job.font) {fontFound=true;break;}
             if(!fontFound) throw new Error('Photoshop cannot find '+job.font+'. Restart Photoshop after installing the font.');
         }
-        document=app.open(new File(job.background));
-        document.resizeImage(undefined,undefined,72,ResampleMethod.NONE);
-        document.flatten();document.activeLayer.name='Background';
-        for(var i=0;i<job.patches.length;i++) {
-            cancelled();var patch=job.patches[i];
-            opened=app.open(new File(patch.path));
-            var added=opened.activeLayer.duplicate(document,ElementPlacement.PLACEATBEGINNING);
-            opened.close(SaveOptions.DONOTSAVECHANGES);opened=null;app.activeDocument=document;
-            added.name=patch.name;
-            var b=bounds(added);added.translate(patch.left-b[0],patch.top-b[1]);
-            report.clean_layers++;
+        var isRoundTrip = Boolean(job.source_psd);
+        if (isRoundTrip) {
+            document = app.open(new File(job.source_psd));
+            app.activeDocument = document;
+            removeVisibleTextLayers(document, true);
+            if (job.inpaint_replace_path) {
+                cancelled();
+                var targetName = job.inpaint_layer_name || 'inpaint';
+                var inpaintLayer = findImageLayerCI(document, targetName);
+                if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
+                    inpaintLayer = findImageLayerCI(document, 'inpaint');
+                }
+                opened = app.open(new File(job.inpaint_replace_path));
+                if (inpaintLayer) {
+                    var origName = inpaintLayer.name;
+                    var origVis = inpaintLayer.visible;
+                    var origOp = inpaintLayer.opacity;
+                    var origBlend = inpaintLayer.blendMode;
+                    try { if (inpaintLayer.isBackgroundLayer) inpaintLayer.isBackgroundLayer = false; } catch (eBg) {}
+                    try { inpaintLayer.allLocked = false; inpaintLayer.pixelsLocked = false; inpaintLayer.positionLocked = false; } catch (eLk) {}
+                    var repl = opened.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
+                    opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
+                    var rb = bounds(repl);
+                    repl.translate(-rb[0], -rb[1]);
+                    try { repl.opacity = origOp; } catch (eOp) {}
+                    try { repl.blendMode = origBlend; } catch (eBm) {}
+                    repl.visible = origVis;
+                    inpaintLayer.remove();
+                    repl.name = origName;
+                } else {
+                    var addedInp = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
+                    opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
+                    var rb2 = bounds(addedInp);
+                    addedInp.translate(-rb2[0], -rb2[1]);
+                    addedInp.name = targetName || 'inpaint';
+                }
+                report.clean_layers++;
+            }
+        } else {
+            document=app.open(new File(job.background));
+            document.resizeImage(undefined,undefined,72,ResampleMethod.NONE);
+            document.flatten();document.activeLayer.name='Background';
+            for(var i=0;i<job.patches.length;i++) {
+                cancelled();var patch=job.patches[i];
+                opened=app.open(new File(patch.path));
+                var added=opened.activeLayer.duplicate(document,ElementPlacement.PLACEATBEGINNING);
+                opened.close(SaveOptions.DONOTSAVECHANGES);opened=null;app.activeDocument=document;
+                added.name=patch.name;
+                var b=bounds(added);added.translate(patch.left-b[0],patch.top-b[1]);
+                report.clean_layers++;
+            }
         }
+        var ptScale = 72.0 / (document.resolution || 72.0);
         var textGroup=null;
         if(job.texts.length) {textGroup=document.layerSets.add();textGroup.name='TEXT - Thai';}
         var black=new SolidColor();black.rgb.red=0;black.rgb.green=0;black.rgb.blue=0;
@@ -45,6 +120,7 @@
             cancelled();var data=job.texts[t], rect=data.box;
             var fitWidth=data.text_size ? data.text_size[0] : rect[2]-rect[0];
             var fitHeight=data.text_size ? data.text_size[1] : rect[3]-rect[1];
+            var tol = isRoundTrip ? 4 : 0;
             var layer=textGroup.artLayers.add();layer.name=data.name;layer.kind=LayerKind.TEXT;
             var item=layer.textItem;item.kind=TextType.POINTTEXT;
             item.contents=data.text.replace(/\n/g,'\r');item.font=job.font;
@@ -58,14 +134,14 @@
             item.position=[(rect[0]+rect[2])/2,rect[1]+data.font_size];
             var size=data.font_size, fits=false;
             for(var step=0;step<40;step++) {
-                cancelled();item.size=new UnitValue(size,'pt');
+                cancelled();item.size=new UnitValue(size * ptScale,'pt');
                 b=bounds(layer);
-                if(b[2]-b[0]<=fitWidth && b[3]-b[1]<=fitHeight) {fits=true;break;}
+                if(b[2]-b[0]<=fitWidth+tol && b[3]-b[1]<=fitHeight+tol) {fits=true;break;}
                 if(size<=8) break;
-                var ratio=Math.min(fitWidth/Math.max(1,b[2]-b[0]),fitHeight/Math.max(1,b[3]-b[1]));
+                var ratio=Math.min((fitWidth+tol)/Math.max(1,b[2]-b[0]),(fitHeight+tol)/Math.max(1,b[3]-b[1]));
                 size=Math.max(8,Math.floor(Math.min(size-.5,size*ratio*.97)*2)/2);
             }
-            if(!fits) throw new Error('Text does not fit: '+data.name);
+            if(!fits && !isRoundTrip) throw new Error('Text does not fit: '+data.name);
             layer.translate((rect[0]+rect[2]-b[0]-b[2])/2,(rect[1]+rect[3]-b[1]-b[3])/2);
             if(data.rotation) {
                 layer.rotate(data.rotation,AnchorPosition.MIDDLECENTER);
