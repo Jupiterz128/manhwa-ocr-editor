@@ -75,12 +75,17 @@ function info(txt,revealPath='',state='auto'){
  const mySeq=++noticeSeq;
  box.dataset.seq=String(mySeq);
  box.replaceChildren();
- box.classList.remove('notice-loading','notice-success','notice-error','notice-fade-out','notice-visible');
+ box.classList.remove('notice-loading','notice-success','notice-error','notice-fade-out','notice-visible','notice-hidden');
  if(!txt){
   delete box.dataset.status;
   delete box.dataset.autoHideMs;
+  box.classList.add('notice-hidden');
+  box.style.display='none';
+  box.style.animation='none';
   return mySeq;
  }
+ box.style.display='';
+ box.style.animation='';
  const resolved=(state==='loading'||state==='success'||state==='error')?state:inferNoticeState(txt);
  let dot=el('i');dot.className='notice-dot';dot.setAttribute('aria-hidden','true');
  let s=el('span',txt);s.title=txt;
@@ -104,16 +109,42 @@ function info(txt,revealPath='',state='auto'){
    noticeFadeTimer=setTimeout(()=>{
     noticeFadeTimer=0;
     if(Number(box.dataset.seq||0)===mySeq&&box.classList.contains('notice-fade-out'))info('');
-   },340);
+   },280);
   },STATUS_AUTO_HIDE_MS);
  }
  return mySeq;
 }
+function withTimeout(promise,ms,timeoutMsg='คำสั่งหมดเวลา กรุณาลองอีกครั้ง'){
+ if(!ms||ms<=0)return Promise.resolve(promise);
+ let tid=0;
+ return Promise.race([
+  Promise.resolve(promise),
+  new Promise((_,reject)=>{tid=setTimeout(()=>reject(new Error(timeoutMsg)),ms)})
+ ]).finally(()=>{if(tid)clearTimeout(tid)});
+}
 async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){clearLoadingNotice();openMissingGeminiKeyModal(e.message);return}info(e?.message||'เกิดข้อผิดพลาด','','error')}}
-async function api(path,data){
+async function api(path,data,extraOpts={}){
  let opts=data===undefined?{}:{method:'POST',headers:{'x-studio':'editor'},body:data};
  if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
- let r=await fetch('/api/'+path,opts);if(!r.ok){let t=await r.text(),code='';try{let j=JSON.parse(t);code=j.code||'';t=j.line?`บรรทัด ${j.line}: ${j.detail}`:(j.detail||t)}catch{}let err=new Error(t);if(code)err.code=code;throw err}return r.json()
+ let ctrl=null, tid=0;
+ const timeoutMs=Number(extraOpts?.timeoutMs||0);
+ if(extraOpts?.signal){
+  opts.signal=extraOpts.signal;
+ }else if(timeoutMs>0&&typeof AbortController!=='undefined'){
+  ctrl=new AbortController();
+  opts.signal=ctrl.signal;
+  tid=setTimeout(()=>ctrl.abort(),timeoutMs);
+ }
+ try{
+  let r=await fetch('/api/'+path,opts);
+  if(!r.ok){let t=await r.text(),code='';try{let j=JSON.parse(t);code=j.code||'';t=j.line?`บรรทัด ${j.line}: ${j.detail}`:(j.detail||t)}catch{}let err=new Error(t);if(code)err.code=code;throw err}
+  return r.json();
+ }catch(err){
+  if(ctrl&&err&&err.name==='AbortError')throw new Error('เซิร์ฟเวอร์ตอบสนองช้าเกินกำหนด ('+Math.round(timeoutMs/1000)+'s)');
+  throw err;
+ }finally{
+  if(tid)clearTimeout(tid);
+ }
 }
 function modal(title,wide=false){$('dialog').classList.toggle('wide-dialog',!!wide);$('modal').replaceChildren(el('h2',title));if(!$('dialog').open)$('dialog').showModal();return $('modal')}
 $('close').onclick=()=>$('dialog').close();
@@ -411,11 +442,9 @@ async function project(k,title){
   localStorage.setItem('studio-preset',selectedPreset);
   renderPresets();
  }
- $('projectName').textContent=title;n=0;setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';clearBitmapCache();
+ $('projectName').textContent=title;n=0;setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';abortStaleImageFetches();clearBitmapCache();
  if(pages.some(p=>p.source_psd))view='thai';
  fit();refresh();centerViewport(false);
- if(page()?.source_psd)preloadOriginalImage();
- prewarmPageCleanBitmap();
 }
 async function openPsdFiles(){
  await flush();
@@ -464,12 +493,20 @@ async function projectList(){
  for(const [k,title] of await api('projects'))m.append(btn(title,async()=>{$('dialog').close();await project(k,title)}))
 }
 async function saveProjectJson(saveAs=false){
- if(!key){info('เปิดโปรเจกต์ก่อนบันทึก JSON');return}
- await flush();
- const res=await api(key+'/save-json',{save_as:!!saveAs});
- if(!res||res.cancelled)return;
- jsonPath=res.path||'';
- info(res.note,res.path)
+ if(!key){info('เปิดโปรเจกต์ก่อนบันทึก JSON','','error');return}
+ const loadSeq=info(saveAs?'กำลังเปิดหน้าต่างบันทึกโปรเจกต์…':'กำลังบันทึกโปรเจกต์…','','loading');
+ try{
+  if(pending||pendingBatch)await flush();
+  const res=await api(key+'/save-json',{save_as:!!saveAs},{timeoutMs:saveAs?0:30000});
+  if(!res||res.cancelled){clearLoadingNotice(loadSeq);return}
+  jsonPath=res.path||'';
+  info(res.note,res.path,'success');
+ }catch(e){
+  info(e?.message||'บันทึกโปรเจกต์ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
+  clearLoadingNotice(loadSeq);
+ }
 }
 $('open').onclick=()=>run(projectList);$('create').onclick=$('pick').onclick=()=>$('files').click();
 $('files').onchange=()=>run(async()=>{
@@ -496,12 +533,16 @@ async function selectPage(i){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
- await flush();
+ // Cancel stale image downloads & release old page GPU bitmaps immediately!
+ abortStaleImageFetches(key+':'+i+':');
+ pruneBitmapCacheForPage(key,i);
+ if(pending||pendingBatch)await flush();
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
- n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';fit();refresh();centerViewport(false);
- if(page()?.source_psd)preloadOriginalImage();
- prewarmPageCleanBitmap();
+ n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';
+ const origEl=$('artOrig');
+ if(origEl&&origEl.getAttribute('src'))origEl.removeAttribute('src');
+ fit();refresh();centerViewport(false);
 }
 function syncSelectionVisuals(changedIds){
  const host=$('layers'), ov=$('overlay'), p=page();
@@ -612,26 +653,57 @@ let samplingPixel=false,maskSerial=0, spaceHeld=false, cursorPoint=null, strokeW
 let paintCtx=null,maskBaseBitmap=null,maskBaseKey='',maskBaseArtUrl='',maskStrokes=[],pendingPoints=[],paintRafId=0,cursorRafId=0;
 let lastArtCacheKey='';
 const MAX_MASK_UNDO=50;
-const MAX_BITMAP_CACHE=24;
+const MAX_BITMAP_CACHE=3;
 const bitmapCache=new Map();
 const bitmapInFlight=new Map();
-function clearBitmapCache(onlyKey=null,onlyPage=null){
+const bitmapAbortControllers=new Map();
+function releaseBitmapEntry(entry){
+ if(!entry)return;
+ try{if(entry.bitmap&&typeof entry.bitmap.close==='function')entry.bitmap.close()}catch{}
+ try{if(entry.objectUrl)URL.revokeObjectURL(entry.objectUrl)}catch{}
+}
+function abortStaleImageFetches(keepPrefix=''){
+ for(const [reqKey,ctrl] of [...bitmapAbortControllers.entries()]){
+  if(keepPrefix&&reqKey.startsWith(keepPrefix))continue;
+  try{ctrl.abort()}catch{}
+  bitmapAbortControllers.delete(reqKey);
+  bitmapInFlight.delete(reqKey);
+ }
+}
+function pruneBitmapCacheForPage(keepKey,keepPage){
+ const prefix=keepKey+':'+keepPage+':';
  for(const [k,entry] of [...bitmapCache.entries()]){
-  if(onlyKey!==null&&!k.startsWith(onlyKey+':'+(onlyPage!==null?onlyPage+':':'')))continue;
-  try{if(entry.bitmap&&typeof entry.bitmap.close==='function')entry.bitmap.close()}catch{}
-  try{if(entry.objectUrl)URL.revokeObjectURL(entry.objectUrl)}catch{}
+  if(k.startsWith(prefix))continue;
+  releaseBitmapEntry(entry);
+  bitmapCache.delete(k);
+ }
+ if(lastArtCacheKey&&!lastArtCacheKey.startsWith(prefix))lastArtCacheKey='';
+}
+function clearBitmapCache(onlyKey=null,onlyPage=null){
+ const prefix=onlyKey!==null?(onlyKey+':'+(onlyPage!==null?onlyPage+':':'')):'';
+ if(onlyKey===null){
+  abortStaleImageFetches('');
+ }else{
+  for(const [reqKey,ctrl] of [...bitmapAbortControllers.entries()]){
+   if(reqKey.startsWith(prefix)){
+    try{ctrl.abort()}catch{}
+    bitmapAbortControllers.delete(reqKey);
+    bitmapInFlight.delete(reqKey);
+   }
+  }
+ }
+ for(const [k,entry] of [...bitmapCache.entries()]){
+  if(onlyKey!==null&&!k.startsWith(prefix))continue;
+  releaseBitmapEntry(entry);
   bitmapCache.delete(k);
  }
  if(onlyKey===null)lastArtCacheKey='';
- else if(lastArtCacheKey.startsWith(onlyKey+':'+(onlyPage!==null?onlyPage+':':'')))lastArtCacheKey='';
+ else if(lastArtCacheKey.startsWith(prefix))lastArtCacheKey='';
 }
 function putBitmapCache(cacheKey,entry){
  if(bitmapCache.has(cacheKey)){
   const old=bitmapCache.get(cacheKey);
-  if(old!==entry){
-   try{if(old.bitmap&&typeof old.bitmap.close==='function')old.bitmap.close()}catch{}
-   try{if(old.objectUrl)URL.revokeObjectURL(old.objectUrl)}catch{}
-  }
+  if(old!==entry)releaseBitmapEntry(old);
   bitmapCache.delete(cacheKey);
  }
  bitmapCache.set(cacheKey,entry);
@@ -639,8 +711,7 @@ function putBitmapCache(cacheKey,entry){
   const firstKey=bitmapCache.keys().next().value;
   const old=bitmapCache.get(firstKey);
   bitmapCache.delete(firstKey);
-  try{if(old?.bitmap&&typeof old.bitmap.close==='function')old.bitmap.close()}catch{}
-  try{if(old?.objectUrl)URL.revokeObjectURL(old.objectUrl)}catch{}
+  releaseBitmapEntry(old);
  }
 }
 async function fetchCachedMedia(cacheKey,url,wantBitmap=false){
@@ -648,14 +719,23 @@ async function fetchCachedMedia(cacheKey,url,wantBitmap=false){
  if(hit&&(!wantBitmap||hit.bitmap))return hit;
  const reqKey=cacheKey+(wantBitmap?'#bm':'#url');
  if(bitmapInFlight.has(reqKey))return bitmapInFlight.get(reqKey);
+ const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+ if(ctrl)bitmapAbortControllers.set(reqKey,ctrl);
  const prom=(async()=>{
-  const r=await fetch(url,{cache:'no-store'});
+  const fetchOpts=ctrl?{cache:'no-store',signal:ctrl.signal}:{cache:'no-store'};
+  const r=await fetch(url,fetchOpts);
   if(!r.ok)throw new Error('HTTP '+r.status);
   const blob=await r.blob();
+  if(ctrl?.signal?.aborted)throw new DOMException('Aborted','AbortError');
   const objectUrl=hit?.objectUrl||URL.createObjectURL(blob);
   let bitmap=hit?.bitmap||null;
   if(wantBitmap&&!bitmap&&typeof createImageBitmap==='function'){
    try{bitmap=await createImageBitmap(blob)}catch{bitmap=null}
+  }
+  if(ctrl?.signal?.aborted){
+   if(bitmap&&bitmap!==hit?.bitmap){try{bitmap.close?.()}catch{}}
+   if(objectUrl&&objectUrl!==hit?.objectUrl){try{URL.revokeObjectURL(objectUrl)}catch{}}
+   throw new DOMException('Aborted','AbortError');
   }
   if(wantBitmap&&!bitmap){
    bitmap=await new Promise((resolve,reject)=>{
@@ -670,7 +750,10 @@ async function fetchCachedMedia(cacheKey,url,wantBitmap=false){
   return entry;
  })();
  bitmapInFlight.set(reqKey,prom);
- try{return await prom}finally{bitmapInFlight.delete(reqKey)}
+ try{return await prom}finally{
+  if(bitmapInFlight.get(reqKey)===prom)bitmapInFlight.delete(reqKey);
+  if(ctrl&&bitmapAbortControllers.get(reqKey)===ctrl)bitmapAbortControllers.delete(reqKey);
+ }
 }
 function invalidateCurrentPageMaskCache(bid=''){
  const prefix=key+':'+n+':';
@@ -678,8 +761,7 @@ function invalidateCurrentPageMaskCache(bid=''){
   if(!k.startsWith(prefix))continue;
   if(bid&&!k.endsWith(':'+bid))continue;
   if(k.includes(':mask_')){
-   try{if(entry.bitmap&&typeof entry.bitmap.close==='function')entry.bitmap.close()}catch{}
-   try{if(entry.objectUrl)URL.revokeObjectURL(entry.objectUrl)}catch{}
+   releaseBitmapEntry(entry);
    bitmapCache.delete(k);
   }
  }
@@ -692,25 +774,8 @@ function cancelPrewarm(){
  prewarmHandle=0;prewarmKind='';
 }
 function prewarmPageCleanBitmap(){
+ // Disabled background network pre-fetching so it never contends with Ctrl+S, mask_apply, or page switches.
  cancelPrewarm();
- if(!key||!page())return;
- const snapKey=key, snapPage=n, snapRev=revision;
- const cleanCacheKey=snapKey+':'+snapPage+':'+snapRev+':clean';
- if(bitmapCache.get(cleanCacheKey)?.bitmap)return;
- const runWarm=()=>{
-  prewarmHandle=0;prewarmKind='';
-  if(key!==snapKey||n!==snapPage||revision!==snapRev||!page())return;
-  if(bitmapCache.get(cleanCacheKey)?.bitmap)return;
-  const cleanUrl='/api/'+snapKey+'/image/'+snapPage+'?v='+snapRev+'&view=clean';
-  fetchCachedMedia(cleanCacheKey,cleanUrl,true).catch(()=>{});
- };
- if(typeof requestIdleCallback==='function'){
-  prewarmKind='idle';
-  prewarmHandle=requestIdleCallback(runWarm,{timeout:350});
- }else{
-  prewarmKind='timeout';
-  prewarmHandle=setTimeout(runWarm,60);
- }
 }
 const cursor=el('div');cursor.id='brushCursor';document.body.append(cursor);
 const cursorState={hand:false,panning:false,painting:false,hidden:true,size:-1};
@@ -724,6 +789,7 @@ function currentMaskSessionKey(){return key+':'+n+':'+revision+':'+activeMaskBid
 function resetMaskStrokeState(){
  if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
  pendingPoints=[];
+ pendingMaskStrokeQueue=[];
  maskBaseBitmap=null;
  maskBaseKey='';
  maskBaseArtUrl='';
@@ -763,7 +829,7 @@ function updateCursor(e,immediate=false){
  }
 }
 function preloadOriginalImage(){
- if(!page()||!key)return;
+ if(!compareOriginal||!page()||!key)return;
  const origKey=key+':'+n+':'+origVersion;
  if(origImgKey===origKey)return;
  origImgKey=origKey;
@@ -858,6 +924,60 @@ function scheduleMaskPaintFrame(){
  if(!paintRafId)paintRafId=requestAnimationFrame(()=>flushPendingMaskPoints());
 }
 let maskStartPromise=Promise.resolve(), maskSessionToken=0;
+let pendingMaskStrokeQueue=[], maskStrokeDraining=false;
+function enqueueMaskStroke(projKey,pageIdx,isFh,bid,strokeTok,stroke){
+ pendingMaskStrokeQueue.push({projKey,pageIdx,isFh,bid,strokeTok,stroke});
+ return drainMaskStrokeQueue();
+}
+function drainMaskStrokeQueue(){
+ if(maskStrokeDraining)return strokeWrites;
+ maskStrokeDraining=true;
+ const runLoop=async()=>{
+  try{
+   await maskStartPromise.catch(()=>{});
+   while(pendingMaskStrokeQueue.length){
+    const first=pendingMaskStrokeQueue[0];
+    const tok=first.strokeTok;
+    if(tok!==maskSessionToken){
+     pendingMaskStrokeQueue=pendingMaskStrokeQueue.filter(it=>it.strokeTok===maskSessionToken);
+     continue;
+    }
+    const batch=[];
+    while(pendingMaskStrokeQueue.length&&pendingMaskStrokeQueue[0].strokeTok===tok&&pendingMaskStrokeQueue[0].projKey===first.projKey&&pendingMaskStrokeQueue[0].pageIdx===first.pageIdx&&pendingMaskStrokeQueue[0].bid===first.bid&&pendingMaskStrokeQueue[0].isFh===first.isFh){
+     batch.push(pendingMaskStrokeQueue.shift().stroke);
+    }
+    if(!batch.length||tok!==maskSessionToken)continue;
+    const base=first.isFh
+     ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok}
+     : {id:first.bid,bubble_id:first.bid,freehand:false,session_token:tok};
+    const payload=batch.length===1
+     ? {...base,points:batch[0].points,radius:batch[0].radius,erase:batch[0].erase}
+     : {...base,strokes:batch};
+    const path=first.projKey+'/page/'+first.pageIdx+'/mask_paint';
+    try{
+     await api(path,payload,{timeoutMs:15000});
+    }catch(err){
+     maskBaseBitmap=null;
+     if(tok===maskSessionToken){
+      info(err?.message||'ส่งเส้น Mask ไม่สำเร็จ','','error');
+      invalidateCurrentPageMaskCache(first.bid);
+      image();
+     }
+     throw err;
+    }
+   }
+  }finally{
+   maskStrokeDraining=false;
+  }
+ };
+ strokeWrites=strokeWrites.catch(()=>{}).then(runLoop);
+ strokeWrites.catch(()=>{});
+ return strokeWrites;
+}
+async function flushPendingMaskStrokes(){
+ if(pendingMaskStrokeQueue.length)drainMaskStrokeQueue();
+ await strokeWrites.catch(()=>{});
+}
 function setArtFromCacheOrFetch(cacheKey,fetchUrl,version,wantBitmap=false){
  const artEl=$('art');
  if(!artEl)return;
@@ -4211,63 +4331,92 @@ async function cancelMaskEdit(silent=false){
  strokeWrites=cancelReq.catch(()=>{});
 }
 async function applyMaskEdit(){
+ if(busy)return;
  if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
- await maskStartPromise.catch(()=>{});
- await strokeWrites.catch(()=>{});
  if(!maskEdit)return;
  const isFreehand=!!maskFreehand;
  if(!isFreehand&&!bubble())return;
  const bid=isFreehand?FREEHAND_MASK_ID:id;
  const tok=maskSessionToken;
- await withBusy(async()=>{
+ const projKey=key, pageIdx=n;
+ // Show yellow loading status IMMEDIATELY on click/Enter before any await!
+ busy=true;
+ document.querySelector('main').inert=true;
+ document.querySelector('header').inert=true;
+ const loadSeq=info(isFreehand?'กำลังคลีนอิสระด้วย LaMa…':'กำลังบันทึกผล Clean…','','loading');
+ try{
+  await withTimeout(maskStartPromise.catch(()=>{}),10000,'เริ่มโหมด Mask หมดเวลา กรุณาลองอีกครั้ง');
+  await withTimeout(flushPendingMaskStrokes(),15000,'ส่งเส้น Mask หมดเวลา กรุณาลองอีกครั้ง');
+  if(!maskEdit||tok!==maskSessionToken)return;
   const methodVal=$('maskMethod').value;
   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
   const payload=isFreehand
    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal}
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal};
-  const res=await api(key+'/page/'+n+'/mask_apply',payload);
-  pages[n]=res.page;
+  const res=await api(projKey+'/page/'+pageIdx+'/mask_apply',payload,{timeoutMs:90000});
+  pages[pageIdx]=res.page;
   maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
   resetMaskStrokeState();
   invalidateCurrentPageMaskCache(bid);
-  clearBitmapCache(key,n);
+  clearBitmapCache(projKey,pageIdx);
   document.body.classList.remove('mask-editing','mask-painting');
-  revision++;refresh();prewarmPageCleanBitmap();info(res.note||(isFreehand?'คลีนอิสระเรียบร้อย':'บันทึกผล Clean แล้ว'),'','success')
- },isFreehand?'กำลังคลีนอิสระด้วย LaMa…':'กำลังบันทึกผล Clean…')
+  revision++;refresh();
+  info(res.note||(isFreehand?'คลีนอิสระเรียบร้อย':'บันทึกผล Clean แล้ว'),'','success');
+ }catch(e){
+  info(e?.message||'บันทึกผล Clean ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
+  busy=false;
+  document.querySelector('main').inert=false;
+  document.querySelector('header').inert=false;
+  clearLoadingNotice(loadSeq);
+ }
 }
 async function previewMaskEdit(engine="lama"){
+ if(busy)return;
  if(drag?.kind==='maskPaint'){flushPendingMaskPoints();drag=null;document.body.classList.remove('mask-painting')}
- await maskStartPromise.catch(()=>{});
- await strokeWrites.catch(()=>{});
  if(!maskEdit)return;
  const isFreehand=!!maskFreehand;
  if(!isFreehand&&!bubble())return;
  const bid=isFreehand?FREEHAND_MASK_ID:id;
  const tok=maskSessionToken;
+ const projKey=key, pageIdx=n;
  const isDiff=engine==='diffusion';
- await withBusy(async()=>{
-  const button=document.querySelector(isDiff?'[data-cmd="diffusionRepair"]':'[data-cmd="maskPreview"]');
-  const label=button?button.textContent:'';
+ busy=true;
+ document.querySelector('main').inert=true;
+ document.querySelector('header').inert=true;
+ const loadSeq=info(isDiff?'กำลังวาดซ่อม AI · ครั้งแรกอาจใช้เวลาดาวน์โหลดโมเดล…':'กำลังประมวลผล Preview…','','loading');
+ const button=document.querySelector(isDiff?'[data-cmd="diffusionRepair"]':'[data-cmd="maskPreview"]');
+ const label=button?button.textContent:'';
+ if(button){
+  button.textContent=isDiff?'กำลังวาดซ่อม…':'กำลังประมวลผล…';
+  button.setAttribute('aria-busy','true');
+  button.classList.add('working');
+ }
+ try{
+  await withTimeout(maskStartPromise.catch(()=>{}),10000,'เริ่มโหมด Mask หมดเวลา กรุณาลองอีกครั้ง');
+  await withTimeout(flushPendingMaskStrokes(),15000,'ส่งเส้น Mask หมดเวลา กรุณาลองอีกครั้ง');
+  if(!maskEdit||tok!==maskSessionToken)return;
+  const methodVal=$('maskMethod').value;
+  const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
+  const payload=isFreehand
+   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal}
+   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
+  const res=await api(projKey+'/page/'+pageIdx+'/mask_preview',payload,{timeoutMs:120000});
+  hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
+  bars();image();draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success');
+ }catch(e){
+  info(e?.message||'ประมวลผล Preview ไม่สำเร็จ','','error');
+  throw e;
+ }finally{
   if(button){
-   button.textContent=isDiff?'กำลังวาดซ่อม…':'กำลังประมวลผล…';
-   button.setAttribute('aria-busy','true');
-   button.classList.add('working');
+   button.textContent=label;button.removeAttribute('aria-busy');button.classList.remove('working');
   }
-  try{
-   const methodVal=$('maskMethod').value;
-   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
-   const payload=isFreehand
-    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal}
-    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
-   const res=await api(key+'/page/'+n+'/mask_preview',payload);
-   hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
-   bars();image();draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success')
-  }finally{
-   if(button){
-    button.textContent=label;button.removeAttribute('aria-busy');button.classList.remove('working');
-   }
-  }
- },isDiff?'กำลังวาดซ่อม AI · ครั้งแรกอาจใช้เวลาดาวน์โหลดโมเดล…':'กำลังประมวลผล Preview…')
+  busy=false;
+  document.querySelector('main').inert=false;
+  document.querySelector('header').inert=false;
+  clearLoadingNotice(loadSeq);
+ }
 }
 function previewMask(){return previewMaskEdit('lama')}
 function aiInpaintMask(){return previewMaskEdit('diffusion')}
@@ -4281,12 +4430,19 @@ async function undoMaskEdit(){
   : {id:bid,bubble_id:bid,freehand:false,session_token:tok};
  const wasPreview=maskPreviewOn||hasMaskPreview;
  if(maskStrokes.length>0&&maskBaseKey===currentMaskSessionKey()){
-  maskStrokes.pop();
+  const popped=maskStrokes.pop();
   hasMaskPreview=false;maskPreviewOn=false;
   if(wasPreview){restoreLocalMaskDraft();bars();updateCursor()}
   else replayMaskCanvas();
   info('ย้อน Mask แล้ว','','success');
-  const undoReq=strokeWrites.catch(()=>{}).then(()=>maskStartPromise.catch(()=>{})).then(()=>{
+  if(pendingMaskStrokeQueue.length){
+   const lastQueued=pendingMaskStrokeQueue[pendingMaskStrokeQueue.length-1];
+   if(lastQueued.strokeTok===tok&&lastQueued.stroke===popped){
+    pendingMaskStrokeQueue.pop();
+    return Promise.resolve({note:'ย้อน Mask แล้ว'});
+   }
+  }
+  const undoReq=flushPendingMaskStrokes().then(()=>maskStartPromise.catch(()=>{})).then(()=>{
    if(tok!==maskSessionToken)return null;
    return api(projKey+'/page/'+pageIdx+'/mask_undo',undoPayload);
   }).then(res=>{
@@ -4736,21 +4892,14 @@ $('viewport').onpointerup=e=>{
  if(d.kind==='maskPaint'){
   flushPendingMaskPoints(d);
   document.body.classList.remove('mask-painting');
-  maskStrokes.push({points:d.points,radius:d.radius,erase:d.erase});
+  const strokeObj={points:d.points,radius:d.radius,erase:d.erase};
+  maskStrokes.push(strokeObj);
   if(maskStrokes.length>MAX_MASK_UNDO)maskStrokes.splice(0,maskStrokes.length-MAX_MASK_UNDO);
   const isFh=!!maskFreehand, bid=isFh?FREEHAND_MASK_ID:id, strokeTok=maskSessionToken;
-  const path=key+'/page/'+n+'/mask_paint';
-  const payload=isFh
-   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:strokeTok,points:d.points,radius:d.radius,erase:d.erase}
-   : {id:bid,bubble_id:bid,freehand:false,session_token:strokeTok,points:d.points,radius:d.radius,erase:d.erase};
   const hadPreview=hasMaskPreview||maskPreviewOn;
   hasMaskPreview=false;maskPreviewOn=false;
   if(hadPreview)bars();
-  strokeWrites=strokeWrites.catch(()=>{}).then(()=>maskStartPromise.catch(()=>{})).then(()=>{
-   if(strokeTok!==maskSessionToken)return;
-   return api(path,payload);
-  }).catch(err=>{maskBaseBitmap=null;if(strokeTok===maskSessionToken){info(err.message,'','error');invalidateCurrentPageMaskCache(bid);image()}throw err});
-  strokeWrites.catch(()=>{});
+  enqueueMaskStroke(key,n,isFh,bid,strokeTok,strokeObj);
   return
  }
  if(d.kind==='altDuplicate'){

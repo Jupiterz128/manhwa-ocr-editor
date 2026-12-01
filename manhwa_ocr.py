@@ -95,13 +95,22 @@ def _is_chinese_char(ch):
             or ch in '，。！？；：、“”‘’（）【】《》…—')
 
 
+_TRAILING_END_PUNCT = set('.…?!~。？！～⋯‥')
+_ATTACH_TRAILING_PUNCT = set('.…?!~。？！～⋯‥,;:，；：')
+
+
+def _is_trailing_punct_only(part):
+    return bool(part) and all(ch in _ATTACH_TRAILING_PUNCT for ch in part)
+
+
 def join_lines(lines):
     parts = [one_line(s) for s in lines if s and s.strip()]
     if not parts:
         return ''
     out = parts[0]
     for part in parts[1:]:
-        sep = '' if (_is_chinese_char(out[-1]) and _is_chinese_char(part[0])) else ' '
+        sep = '' if ((_is_chinese_char(out[-1]) and _is_chinese_char(part[0]))
+                     or _is_trailing_punct_only(part)) else ' '
         out += sep + part
     return one_line(out)
 
@@ -791,6 +800,379 @@ class PaddleEngine:
         return lines
 
 
+def _pad_line_crop_quad(box, img_w, img_h, all_boxes=(),
+                        pad_right_ratio=0.16, pad_left_ratio=0.12,
+                        min_pad_right=10.0, max_pad_right=16.0,
+                        min_pad_left=6.0, max_pad_left=12.0):
+    """Expand a detected text quad along its reading axis before recognition cropping.
+
+    Preserves trailing punctuation such as '...', '…', '~', '?', '!' without
+    mutating the original detection polygon or crossing adjacent text boxes.
+    """
+    pts = np.asarray(box, dtype=np.float32).reshape(4, 2).copy()
+    if img_w <= 1 or img_h <= 1:
+        return pts
+    top_vec = pts[1] - pts[0]
+    bot_vec = pts[2] - pts[3]
+    left_vec = pts[3] - pts[0]
+    right_vec = pts[2] - pts[1]
+    w = float(max(np.linalg.norm(top_vec), np.linalg.norm(bot_vec)))
+    h = float(max(np.linalg.norm(left_vec), np.linalg.norm(right_vec)))
+    if w < 1.0 or h < 1.0:
+        return pts
+
+    # Vertical text line: pad gently along the vertical reading axis instead of horizontally.
+    if h >= w * 1.5:
+        v_axis = left_vec + right_vec
+        v_norm = float(np.linalg.norm(v_axis))
+        if v_norm < 1e-3:
+            return pts
+        v = v_axis / v_norm
+        pad_bot = float(np.clip(max(w * pad_right_ratio, min(min_pad_right, w * 0.45)), 2.0, max_pad_right))
+        pad_top = float(np.clip(max(w * pad_left_ratio, min(min_pad_left, w * 0.30)), 2.0, max_pad_left))
+        pts[0] = pts[0] - v * pad_top
+        pts[1] = pts[1] - v * pad_top
+        pts[2] = pts[2] + v * pad_bot
+        pts[3] = pts[3] + v * pad_bot
+        pts[:, 0] = np.clip(pts[:, 0], 0.0, float(img_w - 1))
+        pts[:, 1] = np.clip(pts[:, 1], 0.0, float(img_h - 1))
+        return pts
+
+    axis = top_vec + bot_vec
+    norm = float(np.linalg.norm(axis))
+    if norm < 1e-3:
+        return pts
+    u = axis / norm
+    pad_r = float(np.clip(max(h * pad_right_ratio, min(min_pad_right, h * 0.55)), 2.0, max_pad_right))
+    pad_l = float(np.clip(max(h * pad_left_ratio, min(min_pad_left, h * 0.35)), 2.0, max_pad_left))
+
+    # Avoid bleeding into neighboring boxes on the same horizontal row.
+    x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+    x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+    for other in (() if all_boxes is None else all_boxes):
+        o = np.asarray(other, dtype=np.float32).reshape(4, 2)
+        if np.allclose(o, pts, atol=1.0):
+            continue
+        ox0, oy0 = float(o[:, 0].min()), float(o[:, 1].min())
+        ox1, oy1 = float(o[:, 0].max()), float(o[:, 1].max())
+        oh = max(1.0, oy1 - oy0)
+        ov_y = min(y1, oy1) - max(y0, oy0)
+        if ov_y <= 0.35 * min(h, oh):
+            continue
+        if ox0 >= x1 - 2.0:
+            gap = max(0.0, ox0 - x1)
+            pad_r = min(pad_r, gap * 0.45)
+        elif ox1 <= x0 + 2.0:
+            gap = max(0.0, x0 - ox1)
+            pad_l = min(pad_l, gap * 0.45)
+
+    pts[1] = pts[1] + u * pad_r
+    pts[2] = pts[2] + u * pad_r
+    pts[0] = pts[0] - u * pad_l
+    pts[3] = pts[3] - u * pad_l
+    pts[:, 0] = np.clip(pts[:, 0], 0.0, float(img_w - 1))
+    pts[:, 1] = np.clip(pts[:, 1], 0.0, float(img_h - 1))
+    return pts
+
+
+def _install_padded_line_cropper(reader):
+    if not hasattr(reader, 'crop_text_regions'):
+        return
+    try:
+        from rapidocr.utils.process_img import get_rotate_crop_image
+    except Exception:
+        return
+
+    def _padded_crop_text_regions(img, det_boxes):
+        img_h, img_w = img.shape[:2]
+        crops = []
+        for box in det_boxes:
+            padded = _pad_line_crop_quad(box, img_w, img_h, all_boxes=det_boxes)
+            crops.append(get_rotate_crop_image(img, padded))
+        return crops
+
+    reader.crop_text_regions = _padded_crop_text_regions
+
+
+def _has_trailing_ellipsis(image, bubble_box, last_line_box, last_line_text, last_line_quad=None):
+    """Safely detect 2-3 evenly spaced horizontal ellipsis dots after the last line.
+
+    Only activates on clean/smooth bubble backgrounds and requires dot size,
+    vertical alignment (mid-to-lower line band), horizontal spacing, empty
+    upper band, and ink color to match the text line.
+    """
+    text = one_line(str(last_line_text or ''))
+    if not text or not any(c.isalnum() for c in text):
+        return False
+    if text[-1] in _TRAILING_END_PUNCT:
+        return False
+    if last_line_quad and valid_quad(last_line_quad) and abs(quad_angle(last_line_quad)) > 12.0:
+        return False
+
+    W, H = image.size
+    bx0, by0, bx1, by1 = clip_box(bubble_box, W, H)
+    lx0, ly0, lx1, ly1 = clip_box(last_line_box, W, H)
+    bw, bh = bx1 - bx0, by1 - by0
+    lw, lh = lx1 - lx0, ly1 - ly0
+    if bw < 16 or bh < 14 or lw < 8 or lh < 10:
+        return False
+    # Skip vertical CJK columns.
+    if lh >= lw * 1.5:
+        return False
+
+    import cv2
+
+    search_ext = int(round(min(120.0, max(28.0, lh * 1.65))))
+    has_outer_bubble = (bx1 > lx1 + 4) or (lx0 > bx0 + 4)
+    sample_box = (
+        [bx0, by0, bx1, by1]
+        if has_outer_bubble
+        else clip_box([lx0 - 8, ly0 - 8, lx1 + search_ext, ly1 + 8], W, H)
+    )
+    sbw = sample_box[2] - sample_box[0]
+    sbh = sample_box[3] - sample_box[1]
+    if sbw < 16 or sbh < 12:
+        return False
+
+    bubble_rgb = np.asarray(image.crop(sample_box).convert('RGB'))
+    ix = min(6, max(0, sbw // 12))
+    iy = min(6, max(0, sbh // 12))
+    inner = bubble_rgb[iy:sbh - iy, ix:sbw - ix] if (sbh - 2 * iy >= 8 and sbw - 2 * ix >= 8) else bubble_rgb
+    bg_color = np.median(inner.reshape(-1, 3), axis=0).astype(np.float32)
+    inner_dist = np.linalg.norm(inner.astype(np.float32) - bg_color, axis=2)
+    bg_mask = inner_dist <= 32.0
+    if float(np.mean(bg_mask)) < 0.52:
+        return False
+    inner_gray = cv2.cvtColor(inner, cv2.COLOR_RGB2GRAY)
+    if float(np.std(inner_gray[bg_mask])) > 12.0:
+        return False
+    if inner_gray.shape[1] >= 4 and inner_gray.shape[0] >= 4:
+        dx = np.abs(np.diff(inner_gray.astype(np.int16), axis=1))
+        dy = np.abs(np.diff(inner_gray.astype(np.int16), axis=0))
+        if float(np.percentile(dx, 75)) > 5.0 or float(np.percentile(dy, 75)) > 5.0:
+            return False
+
+    # Estimate core text ink color from the last line.
+    line_rgb = np.asarray(image.crop((lx0, ly0, lx1, ly1)).convert('RGB'))
+    line_dist = np.linalg.norm(line_rgb.astype(np.float32) - bg_color, axis=2)
+    p95_dist = float(np.percentile(line_dist, 95))
+    if p95_dist < 42.0:
+        return False
+    ink_thr = max(36.0, p95_dist * 0.45)
+    ink_mask = line_dist >= ink_thr
+    if int(np.count_nonzero(ink_mask)) < 6:
+        return False
+    core_thr = float(np.median(line_dist[ink_mask]))
+    text_color = np.median(line_rgb[line_dist >= core_thr], axis=0).astype(np.float32)
+    text_vec = text_color - bg_color
+    text_contrast = float(np.linalg.norm(text_vec))
+    if text_contrast < 48.0:
+        return False
+
+    # Build a narrow search ROI spanning the right tail of the line and space to its right.
+    overlap_left = int(round(min(lh * 1.35, lw * 0.55)))
+    rx0 = max(0, max(bx0, lx0), lx1 - overlap_left)
+    right_cap = min(W, bx1) if bx1 > lx1 + 4 else min(W, lx1 + search_ext)
+    rx1 = min(right_cap, lx1 + search_ext)
+    v_pad = max(2, int(round(lh * 0.14)))
+    ry0 = max(0, max(by0, ly0 - v_pad) if by0 < ly0 else ly0 - v_pad)
+    ry1 = min(H, min(by1, ly1 + v_pad) if by1 > ly1 else ly1 + v_pad)
+    roi_w, roi_h = rx1 - rx0, ry1 - ry0
+    if roi_w < 8 or roi_h < 8:
+        return False
+
+    roi_rgb = np.asarray(image.crop((rx0, ry0, rx1, ry1)).convert('RGB'))
+    roi_diff = roi_rgb.astype(np.float32) - bg_color
+    roi_dist = np.linalg.norm(roi_diff, axis=2)
+    text_unit = text_vec / text_contrast
+    proj = np.sum(roi_diff * text_unit, axis=2)
+    fg_thr = max(32.0, min(68.0, text_contrast * 0.28))
+    fg_mask = (proj >= fg_thr).astype(np.uint8)
+
+    n_comp, labels, stats, centroids = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    if n_comp <= 1:
+        return False
+
+    # Locate the rightmost edge of the last real character glyph inside the overlap.
+    glyph_end_x = rx0
+    for i in range(1, n_comp):
+        x, y, w, h, a = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
+                         int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]),
+                         int(stats[i, cv2.CC_STAT_AREA]))
+        x_abs = rx0 + x
+        is_glyph = (h >= lh * 0.30 or w >= lh * 0.30 or x == 0)
+        if is_glyph and x_abs < lx1:
+            glyph_end_x = max(glyph_end_x, x_abs + w)
+
+    # Locate any barrier to the right (bubble border outline or next word).
+    barrier_x = rx1
+    for i in range(1, n_comp):
+        x, y, w, h, a = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
+                         int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]),
+                         int(stats[i, cv2.CC_STAT_AREA]))
+        x_abs = rx0 + x
+        if x_abs <= glyph_end_x + 1:
+            continue
+        touches_edge = (y == 0 or (y + h) >= roi_h or (x + w) >= roi_w)
+        if touches_edge or h >= lh * 0.32 or w >= lh * 0.45:
+            barrier_x = min(barrier_x, x_abs)
+
+    zone_x0 = max(rx0, glyph_end_x)
+    zone_x1 = min(rx1, barrier_x)
+    if zone_x1 - zone_x0 < 6:
+        return False
+
+    # Verify the candidate search zone itself has a clean, uniform background.
+    z0, z1 = zone_x0 - rx0, zone_x1 - rx0
+    zone_fg = fg_mask[:, z0:z1]
+    zone_dist = roi_dist[:, z0:z1]
+    zone_gray = cv2.cvtColor(roi_rgb[:, z0:z1], cv2.COLOR_RGB2GRAY)
+    zone_bg_mask = (zone_fg == 0)
+    if float(np.mean(zone_bg_mask)) < 0.78:
+        return False
+    if float(np.percentile(zone_dist[zone_bg_mask], 90)) > 26.0:
+        return False
+    if float(np.std(zone_gray[zone_bg_mask])) > 12.0:
+        return False
+    # Reject colored/textured clutter in the search zone that didn't match text polarity.
+    if float(np.mean((zone_dist > 36.0) & zone_bg_mask)) > 0.04:
+        return False
+
+    min_dim = max(2, int(round(lh * 0.045)))
+    max_dim = max(8, int(round(lh * 0.28)))
+    dots = []
+    stray_comps = 0
+    total_zone_comps = 0
+
+    for i in range(1, n_comp):
+        x, y, w, h, a = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
+                         int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]),
+                         int(stats[i, cv2.CC_STAT_AREA]))
+        x_abs = rx0 + x
+        if x_abs < zone_x0 or (x_abs + w) > zone_x1:
+            continue
+        if y == 0 or (y + h) >= roi_h or (x + w) >= roi_w:
+            continue
+        total_zone_comps += 1
+        if total_zone_comps > 6:
+            return False
+
+        cx_abs = rx0 + float(centroids[i][0])
+        cy_abs = ry0 + float(centroids[i][1])
+        rel_y = (cy_abs - ly0) / max(1.0, lh)
+        aspect = w / max(1.0, float(h))
+        solidity = a / max(1.0, float(w * h))
+
+        geom_ok = (min_dim <= w <= max_dim and min_dim <= h <= max_dim
+                   and a >= 3 and 0.45 <= aspect <= 2.2 and solidity >= 0.42
+                   and 0.36 <= rel_y <= 1.06)
+        if not geom_ok:
+            stray_comps += 1
+            continue
+
+        comp_mask = (labels == i)
+        comp_dists = roi_dist[comp_mask]
+        comp_core = comp_mask & (roi_dist >= float(comp_dists.max()) * 0.65)
+        dot_color = np.median(roi_rgb[comp_core], axis=0).astype(np.float32)
+        dot_vec = dot_color - bg_color
+        dot_contrast = float(np.linalg.norm(dot_vec))
+        cos_sim = float(np.dot(dot_vec, text_vec) / (dot_contrast * text_contrast + 1e-6))
+        color_dist = float(np.linalg.norm(dot_color - text_color))
+        color_ok = (dot_contrast >= max(35.0, text_contrast * 0.38)
+                    and cos_sim >= 0.88
+                    and color_dist <= max(75.0, text_contrast * 0.42))
+        if not color_ok:
+            stray_comps += 1
+            continue
+
+        dots.append((cx_abs, cy_abs, x_abs, x, y, w, h, a))
+
+    if stray_comps > 0 or len(dots) < 2 or len(dots) > 6:
+        return False
+
+    dots.sort(key=lambda d: d[0])
+    n_dots = len(dots)
+    strict_pair = (n_dots == 2)
+
+    # First dot must sit reasonably close to the right edge of the last glyph.
+    first_gap = dots[0][2] - glyph_end_x
+    max_first_gap = max(12.0, lh * 0.65) if strict_pair else max(16.0, lh * 0.85)
+    if first_gap < 0 or first_gap > max_first_gap:
+        return False
+
+    # Upper band directly above the dots must be completely empty (rejects halftone, '!', '?', ':', '灬').
+    dots_x0 = max(0, dots[0][3] - 1)
+    dots_x1 = min(roi_w, dots[-1][3] + dots[-1][5] + 1)
+    dots_top_y = min(d[4] for d in dots)
+    upper_y0 = max(0, ly0 - ry0)
+    upper_y1 = max(upper_y0, dots_top_y - max(2, int(round(lh * 0.10))))
+    if upper_y1 > upper_y0 + 1 and dots_x1 > dots_x0:
+        if float(np.mean(fg_mask[upper_y0:upper_y1, dots_x0:dots_x1])) > 0.02:
+            return False
+        if float(np.mean(roi_dist[upper_y0:upper_y1, dots_x0:dots_x1] > 36.0)) > 0.05:
+            return False
+
+    # Check dot size consistency.
+    ws = [d[5] for d in dots]
+    hs = [d[6] for d in dots]
+    areas = [d[7] for d in dots]
+    if strict_pair:
+        if (max(ws) / max(1, min(ws)) > 1.45
+                or max(hs) / max(1, min(hs)) > 1.45
+                or max(areas) / max(1, min(areas)) > 1.85):
+            return False
+        if any(not (0.55 <= (d[5] / max(1.0, float(d[6]))) <= 1.8) for d in dots):
+            return False
+    else:
+        if (max(ws) / max(1, min(ws)) > 1.85
+                or max(hs) / max(1, min(hs)) > 1.85
+                or max(areas) / max(1, min(areas)) > 2.8):
+            return False
+
+    # Check horizontal alignment.
+    cys = [d[1] for d in dots]
+    max_cy_spread = max(2.0, lh * 0.08) if strict_pair else max(3.0, lh * 0.12)
+    if (max(cys) - min(cys)) > max_cy_spread:
+        return False
+
+    # Check uniform horizontal spacing between consecutive dots.
+    avg_w = float(np.mean(ws))
+    min_step = max(2.5, avg_w * 1.15)
+    max_step = max(14.0, lh * 0.50) if strict_pair else max(18.0, lh * 0.65)
+    steps = []
+    for k in range(n_dots - 1):
+        edge_gap = dots[k + 1][2] - (dots[k][2] + dots[k][5])
+        if edge_gap < 1:
+            return False
+        step = dots[k + 1][0] - dots[k][0]
+        if step < min_step or step > max_step:
+            return False
+        steps.append(step)
+
+    if len(steps) >= 2:
+        min_s, max_s = min(steps), max(steps)
+        if (max_s / max(1e-3, min_s) > 1.65) and ((max_s - min_s) > max(2.5, avg_w * 0.6)):
+            return False
+
+    return True
+
+
+def _apply_trailing_ellipsis(image, bubble):
+    """Append '...' to the last line of a bubble if clean trailing ellipsis dots were missed by OCR."""
+    if not bubble or not getattr(bubble, 'lines', None):
+        return bubble
+    text = one_line(getattr(bubble, 'text', '') or '')
+    if not text or text[-1] in _TRAILING_END_PUNCT:
+        return bubble
+    last = bubble.lines[-1]
+    if not isinstance(last, dict) or not last.get('box'):
+        return bubble
+    if _has_trailing_ellipsis(image, bubble.box, last['box'], last.get('text', ''), last.get('quad')):
+        last['text'] = one_line(last.get('text', '')) + '...'
+        bubble.text = join_lines([record.get('text', '') for record in bubble.lines])
+    return bubble
+
+
 class RapidEngine:
     name = 'RapidOCR (PP-OCRv5)'
 
@@ -812,6 +1194,7 @@ class RapidEngine:
             'Global.model_root_dir': str(model_root),
             'Global.use_cls': False,
             'Global.log_level': 'warning',
+            'Global.text_score': 0.45,
             'EngineConfig.onnxruntime.intra_op_num_threads': max(2, min(8, os.cpu_count() or 4)),
             'EngineConfig.onnxruntime.inter_op_num_threads': 1,
             'EngineConfig.onnxruntime.use_cuda': False,
@@ -821,6 +1204,10 @@ class RapidEngine:
             'Det.ocr_version': OCRVersion.PPOCRV5,
             'Det.limit_type': 'max',
             'Det.limit_side_len': 1280,
+            'Det.thresh': 0.28,
+            'Det.box_thresh': 0.42,
+            'Det.unclip_ratio': 1.85,
+            'Det.use_dilation': True,
             'Rec.engine_type': EngineType.ONNXRUNTIME,
             'Rec.lang_type': language,
             'Rec.model_type': ModelType.MOBILE,
@@ -830,7 +1217,11 @@ class RapidEngine:
             'Cls.model_type': ModelType.MOBILE,
             'Cls.ocr_version': OCRVersion.PPOCRV4,
         })
-        self.signature = f'rapid:{package_version("rapidocr")}:{package_version("onnxruntime")}:{lang}:ppv5-mobile:max1280:no-cls:v2'
+        det_op = getattr(getattr(self.reader, 'text_det', None), 'postprocess_op', None)
+        if det_op is not None and hasattr(det_op, 'min_size'):
+            det_op.min_size = 2
+        _install_padded_line_cropper(self.reader)
+        self.signature = f'rapid:{package_version("rapidocr")}:{package_version("onnxruntime")}:{lang}:ppv5-mobile:max1280:no-cls:v3-punct'
 
     def read(self, image):
         result = self.reader(image.convert('RGB'), use_det=True, use_cls=False, use_rec=True)
@@ -1131,6 +1522,7 @@ class LocalPipeline:
         for b in bubbles:
             b.detected_frame_type=typed_regions.get(tuple(b.box),'')
             if b.detected_frame_type:b.frame_type=b.detected_frame_type
+            _apply_trailing_ellipsis(image, b)
         if self.retry:
             for i, b in enumerate(bubbles):
                 self.check()
@@ -1252,6 +1644,7 @@ class LocalPipeline:
                             lines=[asdict(l) for l in ls])
             auto_tilt(bubble,image.size)
             order_tilted_bubble(bubble)
+            _apply_trailing_ellipsis(image, bubble)
             bubbles.append(bubble)
             self.on_partial(copy.deepcopy(bubbles))
             if self.retry and (bubble.score < REVIEW_THRESHOLD or not bubble.text):
@@ -1259,7 +1652,7 @@ class LocalPipeline:
                 bubble.candidates = self.candidates(image, bubble)
                 if not bubble.text and bubble.candidates:
                     c = bubble.candidates[0]
-                    b.text, bubble.score, bubble.engine = c['text'],c['score'],c['engine']
+                    bubble.text, bubble.score, bubble.engine = c['text'],c['score'],c['engine']
             self.on_progress(.25+.74*(i+1)/len(unique))
         return bubbles
 
@@ -1284,6 +1677,10 @@ class LocalPipeline:
                 except Exception as exc:
                     self.log(f'{eng.name} อ่านกรอบซ้ำไม่สำเร็จ: {exc}')
                     continue
+                if ls and name in ('original-crop', 'contrast-2x'):
+                    last = ls[-1]
+                    if _has_trailing_ellipsis(img, [0, 0, img.width, img.height], last.box, last.text, last.quad):
+                        last.text = one_line(last.text) + '...'
                 text = join_lines([l.text for l in ls])
                 if text and text not in seen:
                     seen.add(text)

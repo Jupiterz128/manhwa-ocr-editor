@@ -352,23 +352,28 @@ dialog::backdrop{background:rgba(0,0,0,.65)}
 .txt-area{min-height:260px;font:12.5px "JetBrains Mono",Consolas,"Noto Sans Thai",monospace;margin:8px 0}
 .txt-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px}
 .txt-bar select{width:auto;min-width:150px}
-#notice{position:fixed;bottom:12px;left:14px;display:flex;align-items:center;gap:9px;padding:7px 14px;border-radius:9999px;border:1px solid rgba(255,255,255,.16);background:rgba(12,14,20,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#e8eaf6;font-size:12.5px;font-weight:500;max-width:min(86vw,780px);box-shadow:0 8px 24px rgba(0,0,0,.54);z-index:30;pointer-events:none;overflow:visible;isolation:isolate;opacity:1;transform:translate3d(0,0,0);transition:opacity .32s ease,transform .32s ease,border-color .22s ease,color .22s ease}
-#notice::before{content:"";position:absolute;inset:-1px;border-radius:inherit;z-index:-1;pointer-events:none;will-change:opacity,transform;transform:translate3d(0,0,0);animation:noticeGlowPulse 1.6s ease-in-out infinite}
-#notice.notice-loading{background:rgba(20,16,8,.88);border-color:rgba(250,204,21,.46);color:#fde68a;box-shadow:0 0 12px rgba(250,204,21,.16),0 8px 24px rgba(0,0,0,.54)}
+#notice{position:fixed;bottom:12px;left:14px;display:none;align-items:center;gap:9px;padding:7px 14px;border-radius:9999px;border:1px solid rgba(255,255,255,.16);background:rgba(12,14,20,.94);color:#e8eaf6;font-size:12.5px;font-weight:500;max-width:min(86vw,780px);box-shadow:0 8px 24px rgba(0,0,0,.54);z-index:30;pointer-events:none;overflow:visible;isolation:isolate;opacity:1;transform:translate3d(0,0,0);transition:opacity .26s ease,transform .26s ease,border-color .22s ease,color .22s ease}
+#notice.notice-visible{display:flex}
+#notice::before{content:"";position:absolute;inset:-1px;border-radius:inherit;z-index:-1;pointer-events:none;will-change:opacity;transform:translate3d(0,0,0);opacity:.22;animation:none}
+#notice.notice-visible::before{animation:noticeGlowPulse 1.6s ease-in-out infinite}
+#notice.notice-loading{background:rgba(20,16,8,.94);border-color:rgba(250,204,21,.46);color:#fde68a;box-shadow:0 0 12px rgba(250,204,21,.16),0 8px 24px rgba(0,0,0,.54)}
 #notice.notice-loading::before{border:1px solid rgba(250,204,21,.88);box-shadow:0 0 14px rgba(250,204,21,.52),0 0 28px rgba(250,204,21,.28),inset 0 0 10px rgba(250,204,21,.14);animation-duration:1.35s}
-#notice.notice-success{background:rgba(8,22,16,.88);border-color:rgba(52,211,153,.46);color:#a7f3d0;box-shadow:0 0 12px rgba(52,211,153,.16),0 8px 24px rgba(0,0,0,.54)}
+#notice.notice-success{background:rgba(8,22,16,.94);border-color:rgba(52,211,153,.46);color:#a7f3d0;box-shadow:0 0 12px rgba(52,211,153,.16),0 8px 24px rgba(0,0,0,.54)}
 #notice.notice-success::before{border:1px solid rgba(52,211,153,.88);box-shadow:0 0 14px rgba(52,211,153,.50),0 0 28px rgba(52,211,153,.26),inset 0 0 10px rgba(52,211,153,.14);animation-duration:1.6s}
-#notice.notice-error{background:rgba(26,10,13,.90);border-color:rgba(248,113,113,.50);color:#fecaca;box-shadow:0 0 12px rgba(248,113,113,.18),0 8px 24px rgba(0,0,0,.56)}
+#notice.notice-error{background:rgba(26,10,13,.95);border-color:rgba(248,113,113,.50);color:#fecaca;box-shadow:0 0 12px rgba(248,113,113,.18),0 8px 24px rgba(0,0,0,.56)}
 #notice.notice-error::before{border:1px solid rgba(248,113,113,.92);box-shadow:0 0 14px rgba(248,113,113,.56),0 0 28px rgba(248,113,113,.30),inset 0 0 10px rgba(248,113,113,.16);animation-duration:1.05s}
 #notice.notice-fade-out{opacity:0;transform:translate3d(0,6px,0)}
-#notice .notice-dot{display:inline-block;flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:#94a3b8;position:relative;z-index:1;will-change:opacity,transform;animation:noticeLedPulse 1.6s ease-in-out infinite}
+#notice.notice-fade-out::before,#notice.notice-hidden::before,#notice:empty::before{animation:none}
+#notice .notice-dot{display:inline-block;flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:#94a3b8;position:relative;z-index:1;will-change:opacity;transform:translate3d(0,0,0);animation:none}
+#notice.notice-visible .notice-dot{animation:noticeLedPulse 1.6s ease-in-out infinite}
 #notice.notice-loading .notice-dot{background:#facc15;box-shadow:0 0 6px rgba(250,204,21,.95),0 0 14px rgba(250,204,21,.65);animation-duration:1.35s}
 #notice.notice-success .notice-dot{background:#34d399;box-shadow:0 0 6px rgba(52,211,153,.95),0 0 14px rgba(52,211,153,.65);animation-duration:1.6s}
 #notice.notice-error .notice-dot{background:#f87171;box-shadow:0 0 6px rgba(248,113,113,.95),0 0 14px rgba(248,113,113,.70);animation-duration:1.05s}
+#notice.notice-fade-out .notice-dot,#notice.notice-hidden .notice-dot,#notice:empty .notice-dot{animation:none}
 #notice span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;position:relative;z-index:1}
 #notice button,#notice a{pointer-events:auto;position:relative;z-index:1}
-@keyframes noticeGlowPulse{0%,100%{opacity:.22;transform:translate3d(0,0,0) scale(1)}50%{opacity:1;transform:translate3d(0,0,0) scale(1.005)}}
-@keyframes noticeLedPulse{0%,100%{opacity:.42;transform:scale(.86)}50%{opacity:1;transform:scale(1.16)}}
+@keyframes noticeGlowPulse{0%,100%{opacity:.22}50%{opacity:1}}
+@keyframes noticeLedPulse{0%,100%{opacity:.42}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){#notice::before,#notice .notice-dot{animation:none}}
 .btn-reveal{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.4);color:var(--sky-soft);font-weight:500}
 .btn-reveal:hover{background:rgba(56,189,248,.3);border-color:rgba(56,189,248,.65);color:#E0F2FE}
@@ -377,15 +382,16 @@ dialog::backdrop{background:rgba(0,0,0,.65)}
 .export-dir-row{display:flex;align-items:center;gap:6px;margin:4px 0 8px}
 .export-dir-row input{flex:1;min-width:0;font:12px "JetBrains Mono",Consolas,monospace;color:#cbd5e1}
 .export-dir-row button{flex:0 0 auto}
-#notice:empty,[hidden],#left[hidden]{display:none}
+#notice:empty,#notice.notice-hidden,[hidden],#left[hidden]{display:none}
 a{color:var(--indigo-soft)}
 .btn-settings{padding:4px 7px;color:#cbd5e1}
 .btn-settings:hover{color:#fff}
 .btn-update-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;background:rgba(34,197,94,.16);border:1px solid rgba(52,211,153,.52);color:#86EFAC;font-weight:600;font-size:12px;line-height:1.3;flex:0 0 auto}
 .btn-update-pill:hover{background:rgba(34,197,94,.28);border-color:rgba(52,211,153,.82);color:#DCFCE7}
 .btn-update-pill[hidden]{display:none}
-.upd-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);flex:0 0 auto;box-shadow:0 0 0 0 rgba(34,197,94,.72);animation:updPulse 1.8s infinite}
-@keyframes updPulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.72)}70%{box-shadow:0 0 0 6px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.upd-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);flex:0 0 auto;box-shadow:0 0 8px rgba(34,197,94,.75);will-change:opacity;animation:updPulse 1.8s ease-in-out infinite}
+.btn-update-pill[hidden] .upd-dot{animation:none}
+@keyframes updPulse{0%,100%{opacity:.45}50%{opacity:1}}
 @media(prefers-reduced-motion:reduce){.upd-dot{animation:none}}
 .settings-upd-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
 .btn-update-go{background:rgba(34,197,94,.22);border-color:rgba(52,211,153,.55);color:#BBF7D0;font-weight:600}

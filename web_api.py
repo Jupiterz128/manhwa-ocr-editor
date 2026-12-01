@@ -265,39 +265,141 @@ def get_cleaner():
     return cleaner_inst
 
 
+_cache_lock = threading.RLock()
+_PROJECT_CACHE: dict[tuple[str, str], dict] = {}
+_MAX_PROJECT_CACHE = 4
+_BASE_IMAGE_CACHE: dict[tuple[str, int, int], Image.Image] = {}
+_MAX_BASE_IMAGE_CACHE = 4
+_IMAGE_BYTES_CACHE: dict[tuple, bytes] = {}
+_MAX_IMAGE_BYTES_CACHE = 8
+
+
+def _db_file_sig():
+    db_path = ROOT / 'projects.sqlite3'
+    wal_path = ROOT / 'projects.sqlite3-wal'
+    try:
+        st = db_path.stat()
+        s1 = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        s1 = (0, 0)
+    try:
+        st2 = wal_path.stat()
+        s2 = (st2.st_mtime_ns, st2.st_size)
+    except OSError:
+        s2 = (0, 0)
+    return (s1, s2)
+
+
+def _file_sig(path_str: str):
+    if not path_str:
+        return ('', 0, 0)
+    try:
+        p = Path(path_str).resolve()
+        st = p.stat()
+        return (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path_str), 0, 0)
+
+
+def _clone_pages(pages):
+    out = []
+    for p in pages:
+        p_copy = copy.copy(p)
+        p_copy.bubbles = [copy.deepcopy(b) for b in p.bubbles]
+        p_copy.clean_patches = [dict(pt) for pt in p.clean_patches]
+        out.append(p_copy)
+    return out
+
+
+def _clone_masks(masks):
+    return {k: (dict(v) if isinstance(v, dict) else copy.deepcopy(v)) for k, v in masks.items()}
+
+
+def _project_cache_get(key: str):
+    ck = (str(ROOT.resolve()), str(key))
+    sig = _db_file_sig()
+    with _cache_lock:
+        ent = _PROJECT_CACHE.get(ck)
+        if ent is not None and ent['sig'] == sig:
+            # Refresh LRU order
+            _PROJECT_CACHE[ck] = _PROJECT_CACHE.pop(ck)
+            return ent
+    return None
+
+
+def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pages, masks):
+    ck = (str(ROOT.resolve()), str(key))
+    sig = _db_file_sig()
+    ent = dict(
+        sig=sig,
+        name=name,
+        json_path=json_path,
+        font_preset=font_preset,
+        pages=_clone_pages(pages),
+        masks=_clone_masks(masks),
+    )
+    with _cache_lock:
+        _PROJECT_CACHE.pop(ck, None)
+        _PROJECT_CACHE[ck] = ent
+        while len(_PROJECT_CACHE) > _MAX_PROJECT_CACHE:
+            _PROJECT_CACHE.pop(next(iter(_PROJECT_CACHE)))
+
+
 def store():
     ROOT.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(ROOT / 'projects.sqlite3')
+    db = sqlite3.connect(ROOT / 'projects.sqlite3', timeout=15.0)
+    try:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA synchronous=NORMAL')
+    except sqlite3.DatabaseError:
+        pass
     db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT)')
     return db
 
 
-def load(key):
+def _load_full_record(key: str):
+    ent = _project_cache_get(key)
+    if ent is not None:
+        return ent
     with closing(store()) as db:
-        row = db.execute('SELECT state FROM projects WHERE id=?', (key,)).fetchone()
+        row = db.execute('SELECT name, state FROM projects WHERE id=?', (key,)).fetchone()
     if not row:
         raise HTTPException(404, 'ไม่พบโปรเจกต์')
-    data = json.loads(row[0])
+    name = row[0] or 'manhwa'
+    data = json.loads(row[1])
     pages = []
     for record in data['pages']:
         record['bubbles'] = [core.Bubble(**b) for b in record['bubbles']]
         pages.append(core.Page(**record))
-    return pages, data['masks']
+    masks = data.get('masks') or {}
+    jpath = str(data.get('json_path') or '')
+    fpreset = str(data.get('font_preset') or '').strip()
+    _project_cache_put(key, name, jpath, fpreset, pages, masks)
+    return _project_cache_get(key) or dict(
+        sig=_db_file_sig(), name=name, json_path=jpath, font_preset=fpreset, pages=pages, masks=masks
+    )
+
+
+def load(key):
+    ent = _load_full_record(key)
+    return _clone_pages(ent['pages']), _clone_masks(ent['masks'])
 
 
 def project_name(key):
+    ent = _project_cache_get(key)
+    if ent is not None and ent.get('name'):
+        return ent['name']
     with closing(store()) as db:
         row = db.execute('SELECT name FROM projects WHERE id=?', (key,)).fetchone()
     return row[0] if row and row[0] else 'manhwa'
 
 
 def project_json_path(key):
-    with closing(store()) as db:
-        row = db.execute('SELECT state FROM projects WHERE id=?', (key,)).fetchone()
-    if not row:
-        return ''
+    ent = _project_cache_get(key)
+    if ent is not None:
+        return str(ent.get('json_path') or '')
     try:
-        return str(json.loads(row[0]).get('json_path') or '')
+        return str(_load_full_record(key).get('json_path') or '')
     except Exception:
         return ''
 
@@ -308,16 +410,17 @@ def default_preset_name():
 
 
 def project_font_preset(key):
-    with closing(store()) as db:
-        row = db.execute('SELECT state FROM projects WHERE id=?', (key,)).fetchone()
-    if not row:
-        return default_preset_name()
-    try:
-        val = str(json.loads(row[0]).get('font_preset') or '').strip()
-        if val and val in load_font_presets():
-            return val
-    except Exception:
-        pass
+    ent = _project_cache_get(key)
+    val = ''
+    if ent is not None:
+        val = str(ent.get('font_preset') or '').strip()
+    else:
+        try:
+            val = str(_load_full_record(key).get('font_preset') or '').strip()
+        except Exception:
+            val = ''
+    if val and val in load_font_presets():
+        return val
     return default_preset_name()
 
 
@@ -342,10 +445,12 @@ def resolve_preset_font(preset_name, frame_type='normal'):
 
 
 def save(key, name, pages, masks, json_path=None, font_preset=None):
+    cached = _project_cache_get(key)
     if json_path is None:
-        json_path = project_json_path(key)
+        json_path = cached['json_path'] if cached is not None else project_json_path(key)
     if font_preset is None:
-        font_preset = project_font_preset(key)
+        font_preset = (cached['font_preset'] if (cached is not None and cached.get('font_preset')) else project_font_preset(key))
+    eff_name = name or (cached['name'] if cached is not None else '')
     state = json.dumps(
         dict(
             pages=[asdict(p) for p in pages],
@@ -354,12 +459,17 @@ def save(key, name, pages, masks, json_path=None, font_preset=None):
             font_preset=str(font_preset or default_preset_name()),
         ),
         ensure_ascii=False,
+        separators=(',', ':'),
     )
     with closing(store()) as db, db:
         db.execute(
             'INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state',
             (key, name, state),
         )
+        if not eff_name:
+            row = db.execute('SELECT name FROM projects WHERE id=?', (key,)).fetchone()
+            eff_name = row[0] if row and row[0] else 'manhwa'
+    _project_cache_put(key, eff_name, str(json_path or ''), str(font_preset or default_preset_name()), pages, masks)
 
 
 def _load_json_project_file(json_file: Path):
@@ -411,24 +521,64 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
         'pages': records,
         'studio_masks': masks,
     }
-    core.atomic_json(dest, payload)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    tmp = dest.with_name(dest.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        tmp.write_text(raw, encoding='utf-8')
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest.resolve()
 
 
+def _load_cached_pil_image(path_str: str) -> Image.Image:
+    sig = _file_sig(path_str)
+    with _cache_lock:
+        hit = _BASE_IMAGE_CACHE.get(sig)
+        if hit is not None:
+            _BASE_IMAGE_CACHE[sig] = _BASE_IMAGE_CACHE.pop(sig)
+            return hit.copy()
+    im = core.load_image(path_str)
+    with _cache_lock:
+        _BASE_IMAGE_CACHE.pop(sig, None)
+        _BASE_IMAGE_CACHE[sig] = im
+        while len(_BASE_IMAGE_CACHE) > _MAX_BASE_IMAGE_CACHE:
+            _BASE_IMAGE_CACHE.pop(next(iter(_BASE_IMAGE_CACHE)))
+    return im.copy()
+
+
 def _page_original_image(page):
-    return core.load_image(page.path)
+    return _load_cached_pil_image(page.path)
 
 
 def _page_clean_base_image(page):
     cpath = getattr(page, 'clean_path', '') or ''
     if cpath and Path(cpath).is_file():
-        return core.load_image(cpath)
-    return core.load_image(page.path)
+        return _load_cached_pil_image(cpath)
+    return _load_cached_pil_image(page.path)
 
 
 def _page_clean_image(page):
     base = _page_clean_base_image(page)
     return compose_page(base, page.clean_patches) if page.clean_patches else base
+
+
+def _page_image_state_sig(page, view: str):
+    if view == 'original':
+        return ('original', _file_sig(page.path))
+    cpath = getattr(page, 'clean_path', '') or ''
+    base_sig = _file_sig(cpath) if (cpath and Path(cpath).is_file()) else _file_sig(page.path)
+    patch_sig = tuple(
+        (
+            pt.get('bubble_id', ''),
+            tuple(pt.get('box') or ()),
+            len(pt.get('image') or ''),
+            (pt.get('image') or '')[:24],
+            (pt.get('image') or '')[-24:],
+        )
+        for pt in (page.clean_patches or ())
+    )
+    return ('clean', base_sig, patch_sig)
 
 
 def _has_clean_image(page):
@@ -1256,10 +1406,26 @@ def _overlay_mask(im, reg):
 def image(key: str, n: int, view: str = 'original', bid: str = ''):
     pages, masks = load(key)
     page, _ = find(pages, n, None)
-    im = _page_original_image(page)
-    if view in ('thai', 'clean'):
-        im = _page_clean_image(page)
-    elif view == 'mask':
+    headers = {'Cache-Control': 'no-store'}
+    if view in ('original', 'thai', 'clean'):
+        norm_view = 'original' if view == 'original' else 'clean'
+        img_ck = (str(ROOT.resolve()), key, n, norm_view, _page_image_state_sig(page, norm_view))
+        with _cache_lock:
+            cached_bytes = _IMAGE_BYTES_CACHE.get(img_ck)
+            if cached_bytes is not None:
+                _IMAGE_BYTES_CACHE[img_ck] = _IMAGE_BYTES_CACHE.pop(img_ck)
+                return Response(cached_bytes, media_type='image/png', headers=headers)
+        im = _page_original_image(page) if norm_view == 'original' else _page_clean_image(page)
+        buf = io.BytesIO()
+        im.save(buf, 'PNG', compress_level=1)
+        data = buf.getvalue()
+        with _cache_lock:
+            _IMAGE_BYTES_CACHE.pop(img_ck, None)
+            _IMAGE_BYTES_CACHE[img_ck] = data
+            while len(_IMAGE_BYTES_CACHE) > _MAX_IMAGE_BYTES_CACHE:
+                _IMAGE_BYTES_CACHE.pop(next(iter(_IMAGE_BYTES_CACHE)))
+        return Response(data, media_type='image/png', headers=headers)
+    if view == 'mask':
         im = _page_clean_base_image(page)
         for b in page.bubbles:
             reg = decode_region(masks[b.id]) if b.id in masks else auto_region(im, b)
@@ -1267,7 +1433,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
                 continue
             im.paste((109, 85, 240), reg.box, Image.fromarray((reg.mask * 0.55).astype('uint8')))
     elif view in ('mask_base','mask_alpha','mask_draft') and bid in (FREEHAND_MASK_ID, ''):
-        base = _page_clean_image(page).copy()
+        base = _page_clean_image(page)
         sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
         if view == 'mask_alpha':
             alpha_im = Image.new('RGBA', base.size)
@@ -1313,9 +1479,10 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
         preview_patch = sess.get('preview_patch') if sess else None
         patches = other + ([preview_patch] if preview_patch else [])
         im = compose_page(clean_src, patches) if patches else clean_src
+    else:
+        im = _page_original_image(page)
     buf = io.BytesIO()
     im.save(buf, 'PNG', compress_level=1)
-    headers = {'Cache-Control': 'no-store'}
     return Response(buf.getvalue(), media_type='image/png', headers=headers)
 
 
@@ -1915,35 +2082,41 @@ def save_txt_file(key: str, d: dict):
 @app.post('/api/{key}/save-json')
 def save_json_project(key: str, d: dict | None = None):
     d = d or {}
+    # Snapshot state briefly under lock (<1ms), then do file dialog / disk I/O OUTSIDE lock!
     with lock:
         pages, masks = load(key)
         title = project_name(key)
-        stem = Path(title).stem or 'manhwa_project'
         existing = project_json_path(key)
-        save_as = bool(d.get('save_as'))
-        if d.get('path'):
-            dest = Path(d['path'])
-        elif existing and not save_as:
-            dest = Path(existing)
-        else:
-            initial_dir = str(Path(existing).parent) if existing else ''
-            default_name = Path(existing).name if existing else f'{stem}.json'
-            dest = _pick_save_path(
-                default_name,
-                [('Manhwa OCR Project', '*.json')],
-                title='บันทึกโปรเจกต์ (.json)',
-                initial_dir=initial_dir,
-            )
-        if dest is None:
-            return dict(cancelled=True)
-        resolved = _write_json_project_file(dest, pages, masks, title, font_preset=project_font_preset(key))
-        save(key, title, pages, masks, json_path=str(resolved))
-        return dict(
-            cancelled=False,
-            path=str(resolved),
-            filename=resolved.name,
-            note=f'บันทึก JSON แล้ว ({resolved.name})',
+        active_preset = project_font_preset(key)
+    stem = Path(title).stem or 'manhwa_project'
+    save_as = bool(d.get('save_as'))
+    if d.get('path'):
+        dest = Path(d['path'])
+    elif existing and not save_as:
+        dest = Path(existing)
+    else:
+        initial_dir = str(Path(existing).parent) if existing else ''
+        default_name = Path(existing).name if existing else f'{stem}.json'
+        dest = _pick_save_path(
+            default_name,
+            [('Manhwa OCR Project', '*.json')],
+            title='บันทึกโปรเจกต์ (.json)',
+            initial_dir=initial_dir,
         )
+    if dest is None:
+        return dict(cancelled=True)
+    resolved = _write_json_project_file(dest, pages, masks, title, font_preset=active_preset)
+    resolved_str = str(resolved)
+    if resolved_str != existing:
+        with lock:
+            cur_pages, cur_masks = load(key)
+            save(key, title, cur_pages, cur_masks, json_path=resolved_str, font_preset=active_preset)
+    return dict(
+        cancelled=False,
+        path=resolved_str,
+        filename=resolved.name,
+        note=f'บันทึก JSON แล้ว ({resolved.name})',
+    )
 
 
 @app.post('/api/{key}/txt/import')
@@ -2111,22 +2284,47 @@ def action(key: str, n: int, action: str, d: dict):
                 else:
                     raise ValueError('เปิดโหมดแก้ Mask ก่อนระบาย')
             reg=sess['region']
-            previous=copy.copy(reg)
-            previous.mask=reg.mask.copy()
-            previous.safe=reg.safe.copy()
-            if sess.get('freehand'):
-                sess['undo'].append((previous, bool(sess.get('has_strokes'))))
-                del sess['undo'][:-50]
-                _paint_on_freehand_region(sess, d['points'], d['radius'], erase=bool(d.get('erase')))
+            strokes_batch = d.get('strokes')
+            if isinstance(strokes_batch, list) and strokes_batch:
+                stroke_items = strokes_batch
             else:
-                sess['undo'].append(previous)
-                del sess['undo'][:-50]
-                _paint_on_region(reg,d['points'],d['radius'],erase=bool(d.get('erase')),source=sess['source'])
+                stroke_items = [{'points': d['points'], 'radius': d['radius'], 'erase': bool(d.get('erase'))}]
+            for st_item in stroke_items:
+                previous=copy.copy(reg)
+                previous.mask=reg.mask.copy()
+                previous.safe=reg.safe.copy()
+                if sess.get('freehand'):
+                    sess['undo'].append((previous, bool(sess.get('has_strokes'))))
+                    del sess['undo'][:-50]
+                    _paint_on_freehand_region(sess, st_item['points'], st_item['radius'], erase=bool(st_item.get('erase')))
+                else:
+                    sess['undo'].append(previous)
+                    del sess['undo'][:-50]
+                    _paint_on_region(reg, st_item['points'], st_item['radius'], erase=bool(st_item.get('erase')), source=sess['source'])
             sess['preview_patch']=None
             return dict(has_preview=False,note='ปรับมาสก์แล้ว')
         pages, masks = load(key)
         lookup_bid = None if (is_freehand or action == 'mask_cancel') else effective_bid
         p, b = find(pages, n, lookup_bid)
+        if action == 'mask_cancel':
+            cancel_bid = FREEHAND_MASK_ID if is_freehand else (effective_bid or (b.id if b else ''))
+            if cancel_bid:
+                skey = (key, n, cancel_bid)
+                existing = mask_sessions.get(skey)
+                req_tok = d.get('session_token')
+                if (
+                    existing is not None
+                    and req_tok is not None
+                    and existing.get('session_token') is not None
+                    and existing.get('session_token') != req_tok
+                ):
+                    return dict(page=summary(p), has_preview=False, ignored=True, note='')
+                mask_sessions.pop(skey, None)
+            return dict(
+                page=summary(p),
+                has_preview=False,
+                note='ยกเลิกโหมดคลีนอิสระแล้ว' if is_freehand else 'ยกเลิกการแก้ Mask แล้ว (ไม่บันทึกทับ)',
+            )
         targets = [b] if b else p.bubbles
         im = _page_original_image(p)
         clean_src = _page_clean_base_image(p)
@@ -2483,8 +2681,9 @@ def action(key: str, n: int, action: str, d: dict):
                 note=f'Preview คลีนอิสระ ({method}) · ' + quality_note(quality),
             )
         elif action == 'mask_apply' and is_freehand:
-            mask_src = _page_clean_image(p)
-            sess = _get_or_init_freehand_session(key, n, mask_src)
+            sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
+            if sess is None:
+                sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
             reg = sess['region']
             if not sess.get('has_strokes') or not np.any(reg.mask):
                 mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
@@ -2538,9 +2737,11 @@ def action(key: str, n: int, action: str, d: dict):
             sess['preview_patch']=None
             return dict(note='สร้างมาสก์ร่างใหม่แล้ว')
         elif action == 'mask_undo' and b:
-            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-            mask_src = compose_page(clean_src, other) if other else clean_src
-            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
+            sess = mask_sessions.get((key, n, b.id))
+            if sess is None:
+                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+                mask_src = compose_page(clean_src, other) if other else clean_src
+                sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             had_preview = sess.get('preview_patch') is not None
             sess['preview_patch'] = None
             if sess['undo']:
@@ -2552,9 +2753,13 @@ def action(key: str, n: int, action: str, d: dict):
                 note = 'ไม่มีประวัติ Mask ให้ย้อน'
             return dict(page=summary(p), has_preview=False, note=note)
         elif action in ('mask_preview', 'mask_inpaint') and b:
-            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-            mask_src = compose_page(clean_src, other) if other else clean_src
-            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
+            sess = mask_sessions.get((key, n, b.id))
+            if sess is None:
+                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+                mask_src = compose_page(clean_src, other) if other else clean_src
+                sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
+            else:
+                mask_src = sess.get('source') or clean_src
             reg = sess['region']
             cleaner = get_cleaner()
             if action == 'mask_inpaint' or d.get('engine') == 'diffusion':
@@ -2563,9 +2768,10 @@ def action(key: str, n: int, action: str, d: dict):
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', b.id)
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
-            verify = None if reg.manual_edited else _make_verifier(reg)
+            method_req = d.get('method', 'auto')
+            verify = None if (reg.manual_edited or method_req == 'solid') else _make_verifier(reg)
             repaired, mask, method, quality = clean_checked(
-                cleaner, reg, method=d.get('method', 'auto'), color=d.get('color'), cancel=cancel, reader=verify
+                cleaner, reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
             )
             patch = encode_patch(reg.box, repaired, mask, method, b.id)
             patch['quality'] = quality
@@ -2577,16 +2783,19 @@ def action(key: str, n: int, action: str, d: dict):
                 note=f'Preview ({method}) · '+quality_note(quality),
             )
         elif action == 'mask_apply' and b:
-            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-            mask_src = compose_page(clean_src, other) if other else clean_src
-            sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
+            sess = mask_sessions.get((key, n, b.id))
+            if sess is None:
+                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
+                mask_src = compose_page(clean_src, other) if other else clean_src
+                sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             reg = sess['region']
             patch = sess.get('preview_patch')
             if patch is None:
                 cleaner = get_cleaner()
-                verify = None if reg.manual_edited else _make_verifier(reg)
+                method_req = d.get('method', 'auto')
+                verify = None if (reg.manual_edited or method_req == 'solid') else _make_verifier(reg)
                 repaired, mask, method, quality = clean_checked(
-                    cleaner, reg, method=d.get('method', 'auto'), color=d.get('color'), cancel=cancel, reader=verify
+                    cleaner, reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
                 )
                 patch = encode_patch(reg.box, repaired, mask, method, b.id)
                 patch['quality'] = quality
