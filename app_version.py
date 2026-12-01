@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 
-APP_VERSION = '4.0.0'
+APP_VERSION = '5.0.0'
 DEFAULT_UPDATE_MANIFEST_URL = ''
 UPDATE_CONFIG_FILENAME = 'update_config.json'
 UPDATE_URL_ENV_VAR = 'MANHWA_UPDATE_URL'
@@ -23,7 +23,7 @@ def parse_semver(version: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, i
 
     Returns `(core_tuple, is_release_flag, prerelease_tuple)` where stable releases
     (`is_release_flag == 1`) sort strictly higher than pre-releases (`0`) of the
-    same core version (e.g. `4.0.1-rc.1 < 4.0.1`).
+    same core version (e.g. `5.0.1-rc.1 < 5.0.1`).
     """
     if not isinstance(version, str) or not version.strip():
         raise ValueError(f'Invalid version string: {version!r}')

@@ -112,15 +112,18 @@
                 report.clean_layers++;
             }
         }
-        var ptScale = 72.0 / (document.resolution || 72.0);
+        var docRes = (document.resolution && document.resolution > 0) ? document.resolution : 72.0;
+        var ptScale = 72.0 / docRes;
+        report.resolution = docRes;
         var textGroup=null;
         if(job.texts.length) {textGroup=document.layerSets.add();textGroup.name='TEXT - Thai';}
         var black=new SolidColor();black.rgb.red=0;black.rgb.green=0;black.rgb.blue=0;
         for(var t=0;t<job.texts.length;t++) {
             cancelled();var data=job.texts[t], rect=data.box;
-            var fitWidth=data.text_size ? data.text_size[0] : rect[2]-rect[0];
-            var fitHeight=data.text_size ? data.text_size[1] : rect[3]-rect[1];
-            var tol = isRoundTrip ? 4 : 0;
+            var sizePx=Number(data.font_size) || 24;
+            var sizePt=sizePx * ptScale;
+            var targetCx=(data.center && data.center.length===2) ? Number(data.center[0]) : (rect[0]+rect[2])/2;
+            var targetCy=(data.center && data.center.length===2) ? Number(data.center[1]) : (rect[1]+rect[3])/2;
             var layer=textGroup.artLayers.add();layer.name=data.name;layer.kind=LayerKind.TEXT;
             var item=layer.textItem;item.kind=TextType.POINTTEXT;
             item.contents=data.text.replace(/\n/g,'\r');item.font=job.font;
@@ -131,22 +134,19 @@
             item.autoKerning=AutoKernType.METRICS;item.language=Language.ENGLISHUK;
             item.useAutoLeading=true;item.autoLeadingAmount=120;
             item.antiAliasMethod=AntiAlias.SHARP;
-            item.position=[(rect[0]+rect[2])/2,rect[1]+data.font_size];
-            var size=data.font_size, fits=false;
-            for(var step=0;step<40;step++) {
-                cancelled();item.size=new UnitValue(size * ptScale,'pt');
-                b=bounds(layer);
-                if(b[2]-b[0]<=fitWidth+tol && b[3]-b[1]<=fitHeight+tol) {fits=true;break;}
-                if(size<=8) break;
-                var ratio=Math.min((fitWidth+tol)/Math.max(1,b[2]-b[0]),(fitHeight+tol)/Math.max(1,b[3]-b[1]));
-                size=Math.max(8,Math.floor(Math.min(size-.5,size*ratio*.97)*2)/2);
+            item.position=[targetCx,rect[1]+sizePx];
+            // Strictly preserve the exact font size (px -> pt using document.resolution) without auto-shrinking.
+            item.size=new UnitValue(sizePt,'pt');
+            var b=bounds(layer);
+            if(b[2]>b[0] && b[3]>b[1]) {
+                layer.translate(targetCx-(b[0]+b[2])/2,targetCy-(b[1]+b[3])/2);
             }
-            if(!fits && !isRoundTrip) throw new Error('Text does not fit: '+data.name);
-            layer.translate((rect[0]+rect[2]-b[0]-b[2])/2,(rect[1]+rect[3]-b[1]-b[3])/2);
-            if(data.rotation) {
+            if(data.rotation && Math.abs(data.rotation)>=0.05) {
                 layer.rotate(data.rotation,AnchorPosition.MIDDLECENTER);
                 b=bounds(layer);
-                layer.translate((rect[0]+rect[2]-b[0]-b[2])/2,(rect[1]+rect[3]-b[1]-b[3])/2);
+                if(b[2]>b[0] && b[3]>b[1]) {
+                    layer.translate(targetCx-(b[0]+b[2])/2,targetCy-(b[1]+b[3])/2);
+                }
             }
             b=bounds(layer);
             if(item.font!==job.font || !item.useAutoLeading) throw new Error('Text style was not preserved: '+data.name);
@@ -155,7 +155,7 @@
                 throw new Error('Character settings were not preserved: '+data.name);
             applyTextFX(document,layer,data);
             report.text_layers.push({id:data.id,name:layer.name,text:item.contents,font:item.font,
-                font_size:item.size.as('pt'),auto_leading:item.useAutoLeading,color:item.color.rgb.hexValue,bounds:b,box:rect,rotation:data.rotation || 0,
+                font_size:sizePx,font_size_pt:item.size.as('pt'),resolution:docRes,auto_leading:item.useAutoLeading,color:item.color.rgb.hexValue,bounds:b,box:rect,rotation:data.rotation || 0,
                 tracking:item.tracking,kerning:String(item.autoKerning),antialias:String(item.antiAliasMethod),
                 horizontal_scale:item.horizontalScale,vertical_scale:item.verticalScale,baseline_shift:item.baselineShift.as('pt'),
                 language:String(item.language),auto_leading_amount:item.autoLeadingAmount});

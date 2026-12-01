@@ -5,7 +5,7 @@ from pathlib import Path
 from text_layout import translation_template,export_source_script,detect_and_parse_translations
 from app_ui import BG,FIELD,WHITE,SELECT,style_text_scrollbar
 
-COMPONENT_VERSION='4.0'
+COMPONENT_VERSION='5.0'
 
 
 class TextImportDialog:

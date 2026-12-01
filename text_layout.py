@@ -15,7 +15,7 @@ from PIL import Image
 from bubble_cleaner import prepare_region, bounded_box
 from frame_geometry import valid_quad, quad_angle, quad_bounds, box_quad, map_points
 
-COMPONENT_VERSION='4.0'
+COMPONENT_VERSION='5.0'
 FONT_NAME='TH Sarabun New Bold'
 FONT_POSTSCRIPT='THSarabunNew-Bold'
 FONT_CHOICES=[
@@ -2494,7 +2494,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     overflow_fallback=False
 
     if c_size>0 or c_width>0:
-        target_size=int(np.clip(c_size if c_size>0 else 24,6,200))
+        target_size=int(np.clip(c_size if c_size>0 else 24,6,220))
         anchor=max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
         base_w=c_width if c_width>0 else max(int(round((bubble.box[2]-bubble.box[0])*.92)),anchor[2]-anchor[0],ed_w)
         base_w=max(28,min(image.width-8,int(round(base_w))))

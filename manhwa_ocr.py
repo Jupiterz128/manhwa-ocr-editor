@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manhwa OCR Editor 4.0 — local OCR, CLEAN, MTP exchange and lossless SmartStitch.
+"""Manhwa OCR Editor 5.0 — local OCR, CLEAN, MTP exchange and lossless SmartStitch.
 Run: python manhwa_ocr.py. See README_TH.md for installation and model sources.
 OCR packages load lazily; opening/editing a project never needs a cloud key.
 """
@@ -33,7 +33,7 @@ from bubble_cleaner import (auto_region, Cleaner, CleanRegion, prepare_region, e
                             compose_page, export_cleaned, encode_region, decode_region, lama_model_path)
 from frame_geometry import box_quad, frame_quad, valid_quad, quad_bounds, move_line, translation, ocr_crop, psd_stem, outline_read, auto_tilt, quad_angle
 
-APP_VERSION = '4.0'
+APP_VERSION = '5.0'
 REVIEW_THRESHOLD = 0.90
 DEFAULT_FONT_CHOICE = 'TH Sarabun New Bold'
 DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ManhwaOCREditor'
@@ -75,7 +75,7 @@ def verify_clean_components():
         module=importlib.import_module(name)
         actual=getattr(module,'COMPONENT_VERSION','เก่า/ไม่ระบุ')
         if actual!=APP_VERSION:problems.append(name+'.py: '+str(actual))
-    if problems:raise RuntimeError('ไฟล์โปรแกรมคนละรุ่น ต้องวางไฟล์ทั้งหมดจาก ZIP 4.0 แล้วเปิด START_3_1.bat\n'+'\n'.join(problems))
+    if problems:raise RuntimeError('ไฟล์โปรแกรมคนละรุ่น ต้องวางไฟล์ทั้งหมดจาก ZIP 5.0 แล้วเปิดโปรแกรมใหม่\n'+'\n'.join(problems))
 
 
 def uid():
@@ -1987,7 +1987,7 @@ class ManhwaOCRApp:
     def __init__(self, root):
         self.root = root
         verify_clean_components()
-        root.title('Manhwa OCR Editor 4.0 — OCR / CLEAN / MTP / SmartStitch')
+        root.title('Manhwa OCR Editor 5.0 — OCR / CLEAN / MTP / SmartStitch')
         width=min(1880,root.winfo_screenwidth()-40)
         height=min(990,root.winfo_screenheight()-90)
         root.geometry(f'{width}x{height}+20+20')

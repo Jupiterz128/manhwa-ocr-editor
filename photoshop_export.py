@@ -16,7 +16,7 @@ from photopea_export import PhotopeaSession
 from bubble_cleaner import compose_page
 from text_layout import FONT_NAME, FONT_POSTSCRIPT, is_current, layout_text, resolve_font, validate_layer
 
-COMPONENT_VERSION='4.0'
+COMPONENT_VERSION='5.0'
 DEFAULT_PSD_BACKEND='photoshop'
 
 
@@ -147,8 +147,8 @@ def _apply_custom_fonts(folder,job,cancel=None):
             'choice':t.get('font_choice',''),
             'size':t['font_size'],
             'rot':float(t.get('rotation',0) or 0.0),
-            'cx':(float(t['box'][0])+float(t['box'][2]))*0.5,
-            'cy':(float(t['box'][1])+float(t['box'][3]))*0.5,
+            'cx':float(t['center'][0]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][0])+float(t['box'][2]))*0.5,
+            'cy':float(t['center'][1]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][1])+float(t['box'][3]))*0.5,
         } for t in custom],
     }
     jsx_code=r'''
@@ -157,13 +157,16 @@ function _writeJson(path, obj) {
   var f = new File(path); f.encoding = 'UTF-8';
   f.open('w'); f.write(obj); f.close();
 }
-var _prev = null, _doc = null, _dialogs = app.displayDialogs;
+var _prev = null, _doc = null, _dialogs = app.displayDialogs, _oldType = app.preferences.typeUnits;
 var _before = app.documents.length;
 var _warns = [], _ok = true, _err = '';
 try {
   if (_before) _prev = app.activeDocument;
   app.displayDialogs = DialogModes.NO;
+  app.preferences.typeUnits = TypeUnits.POINTS;
   _doc = app.open(new File(fontJob.psd));
+  var _docRes = (_doc.resolution && _doc.resolution > 0) ? _doc.resolution : 72.0;
+  var _ptScale = 72.0 / _docRes;
   var _grp = _doc.layerSets.getByName('TEXT - Thai');
   var _psMap = {}, _slugMap = {};
   for (var fi = 0; fi < app.fonts.length; fi++) {
@@ -186,7 +189,7 @@ try {
     var hasRot = Math.abs(it.rot || 0) >= 0.05;
     if (hasRot) lyr.rotate(-it.rot, AnchorPosition.MIDDLECENTER);
     lyr.textItem.font = target;
-    lyr.textItem.size = new UnitValue(it.size, 'px');
+    lyr.textItem.size = new UnitValue(it.size * _ptScale, 'pt');
     if (hasRot) lyr.rotate(it.rot, AnchorPosition.MIDDLECENTER);
     var bnd = lyr.bounds;
     var curCx = (bnd[0].as('px') + bnd[2].as('px')) / 2.0;
@@ -202,6 +205,7 @@ try {
 } finally {
   if (_doc) _doc.close(SaveOptions.DONOTSAVECHANGES);
   if (_prev) app.activeDocument = _prev;
+  app.preferences.typeUnits = _oldType;
   app.displayDialogs = _dialogs;
   var esc = function(s) { return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r|\n/g, ' '); };
   var wjson = [];
@@ -225,6 +229,14 @@ def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
     """Auto-layout a bubble whose translation/font/frame changed or wasn't laid out yet."""
     previous=copy.deepcopy(bubble.text_layer) if isinstance(bubble.text_layer,dict) else {}
     chosen=getattr(bubble,'font_choice',None) or FONT_NAME
+    preserved_size=int(getattr(bubble,'custom_size',0) or 0)
+    if (
+        preserved_size<=0
+        and previous
+        and (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported'))
+        and previous.get('font_size')
+    ):
+        preserved_size=int(round(float(previous['font_size'])))
     layer=layout_text(
         work_im,
         bubble,
@@ -232,7 +244,7 @@ def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
         font_choice=chosen,
         original=image,
         cleaned=clean_im,
-        custom_size=getattr(bubble,'custom_size',0),
+        custom_size=preserved_size,
         custom_width=getattr(bubble,'custom_width',0),
         text_offset=getattr(bubble,'text_offset',[]),
         custom_rotation=getattr(bubble,'custom_rotation',None),
@@ -244,6 +256,28 @@ def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
         layer['color']=previous['color']
     if previous.get('hidden'):
         layer['hidden']=True
+    # Never shrink user-configured font_size or lose explicit line breaks / center position during export sync.
+    if previous and (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')):
+        if previous.get('font_size'):
+            layer['font_size']=float(previous['font_size'])
+            layer['custom_size']=round(float(previous['font_size']))
+        if previous.get('editor_box'):
+            layer['editor_box']=list(previous['editor_box'])
+        if previous.get('box'):
+            layer['box']=list(previous['box'])
+        if previous.get('text_size'):
+            layer['text_size']=list(previous['text_size'])
+        if previous.get('rotation') is not None:
+            layer['rotation']=previous['rotation']
+        if previous.get('custom_rotation') is not None:
+            layer['custom_rotation']=previous['custom_rotation']
+        prev_txt=str(previous.get('text') or '')
+        cur_tr=(bubble.translation or '').strip().replace('\r\n','\n').replace('\r','\n')
+        if prev_txt and ''.join(prev_txt.split())==''.join(cur_tr.split()):
+            layer['text']=prev_txt
+        for flag in ('manual_position','manual_size','psd_imported','psd_font_size'):
+            if flag in previous:
+                layer[flag]=previous[flag]
     bubble.text_layer=layer
     return layer
 
@@ -316,7 +350,10 @@ def prepare_job(folder,image,page,include_text=True):
             else:
                 layer=b.text_layer
             validate_layer(layer)
-            job['texts'].append(dict(layer,id=b.id,name=f'TEXT {index+1:03d} - {b.id}'))
+            export_item=dict(layer,id=b.id,name=f'TEXT {index+1:03d} - {b.id}')
+            box=export_item['box']
+            export_item['center']=[(float(box[0])+float(box[2]))*0.5,(float(box[1])+float(box[3]))*0.5]
+            job['texts'].append(export_item)
     return job
 
 

@@ -66,7 +66,7 @@ ROOT = core.DATA_DIR / 'studio4'
 WEB = Path(__file__).with_name('web')
 VALID_OCR_LANGS = ('ko+en', 'en', 'zh+en', 'zh_tw+en')
 VALID_OCR_ENGINES = ('rapid', 'paddle', 'easy', 'auto')
-app = FastAPI(title='Manhwa OCR Editor 4.0', docs_url=None, redoc_url=None)
+app = FastAPI(title='Manhwa OCR Editor 5.0', docs_url=None, redoc_url=None)
 lock = threading.RLock()
 cancel = threading.Event()
 jobs = {}
@@ -405,7 +405,7 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
     payload = {
         'format': 'manhwa-ocr-project',
         'version': 5,
-        'studio_version': '4.0',
+        'studio_version': '5.0',
         'name': title,
         'font_preset': str(font_preset or default_preset_name()),
         'pages': records,
@@ -1424,7 +1424,7 @@ def text_update(im, page, b, d, font_preset=None):
             or 0
         ) if (previous and (previous.get('psd_imported') or getattr(b, 'engine', '') == 'PSD')) else 0.0
         prev_manual_sz = None
-        if previous and (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('font_size'):
+        if previous and (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('font_size'):
             prev_manual_sz = int(round(float(previous['font_size'])))
         layer = layout_text(
             clean_work, b, original=im, cleaned=clean_work,
@@ -1433,14 +1433,29 @@ def text_update(im, page, b, d, font_preset=None):
             prefer_single_line=merged_to_single_line,
             editor_width=ed_width,
         )
-        if (previous.get('manual_position') or previous.get('psd_imported')) and previous.get('editor_box'):
+        if (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('editor_box'):
+            new_text_box = layer.get('box')
             if previous.get('manual_position'):
                 layer['manual_position'] = True
+            if previous.get('manual_size'):
+                layer['manual_size'] = True
             if previous.get('psd_imported'):
                 layer['psd_imported'] = True
-            for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size', 'psd_font_size'):
+            for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size', 'psd_font_size', 'psd_font_size_pt', 'psd_dpi'):
                 if field in previous:
                     layer[field] = previous[field]
+            # If new text / line breaks grew larger than old editor_box, expand around existing center.
+            if 'box' not in d and isinstance(new_text_box, list) and len(new_text_box) == 4:
+                ped = list(previous['editor_box'])
+                pw, ph = ped[2] - ped[0], ped[3] - ped[1]
+                fs_cur = float(layer.get('font_size', 24) or 24)
+                pad_xy = max(12.0, round(fs_cur * 0.25))
+                nw = max(pw, float(new_text_box[2] - new_text_box[0]) + pad_xy * 2.0)
+                nh = max(ph, float(new_text_box[3] - new_text_box[1]) + pad_xy * 2.0)
+                if nw > pw + 0.5 or nh > ph + 0.5:
+                    pcx = (ped[0] + ped[2]) / 2.0
+                    pcy = (ped[1] + ped[3]) / 2.0
+                    layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
         if previous.get('manual_effects'):
             for field in ('stroke', 'gradient', 'outer_glow', 'manual_effects'):
                 if field in previous:
@@ -1503,6 +1518,8 @@ def text_update(im, page, b, d, font_preset=None):
     )
     if 'box' in d:
         layer['manual_position'] = True
+    if 'font_size' in d:
+        layer['manual_size'] = True
     if 'wrapped' in d and d['wrapped'] is not None:
         wrapped = str(d['wrapped'])
         w_compact = ''.join(wrapped.split())
@@ -2799,7 +2816,7 @@ def main():
             import webview
 
             main_window = webview.create_window(
-                'Manhwa OCR Editor 4.0',
+                'Manhwa OCR Editor 5.0',
                 url,
                 width=1280,
                 height=720,

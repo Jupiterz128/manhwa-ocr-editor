@@ -1326,6 +1326,7 @@ function applyTypographySizeLive(b,rawVal){
   if(!item.text_layer)item.text_layer={};
   item.text_layer.font_size=v;
   item.text_layer.auto_leading=true;
+  expandBoxToFitActualText(item);
  }
  if($('size'))$('size').value=v;
  if($('sizeValue'))$('sizeValue').value=v;
@@ -1344,6 +1345,7 @@ function applyTypographySize(b,rawVal,commit=false,beforeSnap=null){
   if(!item.text_layer)item.text_layer={};
   item.text_layer.font_size=v;
   item.text_layer.auto_leading=true;
+  expandBoxToFitActualText(item);
  }
  if($('size'))$('size').value=v;
  if($('sizeValue'))$('sizeValue').value=v;
@@ -2121,6 +2123,72 @@ function measureTextInkOffset(text,fontFamily,fontSize,alignment='center',rotDeg
  }
  return res;
 }
+function measureActualTextSize(text,fontFamily,fontSize){
+ if(!text||!String(text).trim()||!fontSize)return null;
+ const ctx=getMetricsCtx();
+ if(!ctx)return null;
+ const scale=fontSize<64?2:1;
+ const sz=fontSize*scale;
+ const lh=sz*1.2;
+ ctx.font=sz+'px '+fontFamily;
+ ctx.textBaseline='alphabetic';
+ ctx.textAlign='left';
+ const lines=String(text).replace(/\r\n/g,'\n').replace(/\r/g,'\n').split('\n');
+ const ms=lines.map(line=>ctx.measureText(line||' '));
+ const maxW=Math.max(0,...ms.map((m,i)=>{
+  if(!lines[i])return 0;
+  const inkW=(Number.isFinite(m.actualBoundingBoxLeft)?m.actualBoundingBoxLeft:0)+(Number.isFinite(m.actualBoundingBoxRight)?m.actualBoundingBoxRight:m.width);
+  return Math.max(m.width,inkW);
+ }));
+ let minY=Infinity, maxY=-Infinity;
+ for(let i=0;i<lines.length;i++){
+  if(!lines[i]||!lines[i].trim())continue;
+  const m=ms[i];
+  const fA=Number.isFinite(m.fontBoundingBoxAscent)?m.fontBoundingBoxAscent:sz*0.8;
+  const fD=Number.isFinite(m.fontBoundingBoxDescent)?m.fontBoundingBoxDescent:sz*0.2;
+  const aA=Number.isFinite(m.actualBoundingBoxAscent)?m.actualBoundingBoxAscent:fA;
+  const aD=Number.isFinite(m.actualBoundingBoxDescent)?m.actualBoundingBoxDescent:fD;
+  const yBase=i*lh+(lh+fA-fD)/2;
+  minY=Math.min(minY,yBase-aA);
+  maxY=Math.max(maxY,yBase+aD);
+ }
+ const rawW=maxW/scale;
+ const lineBlockH=lines.length*fontSize*1.2;
+ const rawH=(Number.isFinite(minY)&&Number.isFinite(maxY))?Math.max(lineBlockH,(maxY-minY)/scale):lineBlockH;
+ if(!Number.isFinite(rawW)||!Number.isFinite(rawH)||rawW<=0||rawH<=0)return null;
+ return {w:rawW,h:rawH};
+}
+function expandBoxToFitActualText(b){
+ if(!b||!b.text_layer)return false;
+ const l=b.text_layer;
+ const txt=String(l.text||b.translation||'');
+ if(!txt.trim())return false;
+ const fs=Number(l.font_size)||24;
+ const measured=measureActualTextSize(txt,family(b.font_choice),fs);
+ if(!measured)return false;
+ const rect=bounds(b);
+ const curW=rect[2]-rect[0], curH=rect[3]-rect[1];
+ const padX=Math.max(12,Math.round(fs*0.25));
+ const padY=Math.max(12,Math.round(fs*0.25));
+ const needW=Math.ceil(measured.w+padX*2);
+ const needH=Math.ceil(measured.h+padY*2);
+ if(needW<=curW&&needH<=curH)return false;
+ const cx=(rect[0]+rect[2])/2, cy=(rect[1]+rect[3])/2;
+ const nextW=Math.max(curW,needW);
+ const nextH=Math.max(curH,needH);
+ const nextRect=[cx-nextW/2,cy-nextH/2,cx+nextW/2,cy+nextH/2];
+ l.editor_box=nextRect;
+ const rot=Number(l.rotation)||0;
+ if(Math.abs(rot)<1e-6){
+  l.box=[...nextRect];
+ }else{
+  const rad=rot*Math.PI/180, cs=Math.abs(Math.cos(rad)), sn=Math.abs(Math.sin(rad));
+  const rw=nextW*cs+nextH*sn, rh=nextW*sn+nextH*cs;
+  l.box=[cx-rw/2,cy-rh/2,cx+rw/2,cy+rh/2];
+ }
+ l.text_size=[nextW,nextH];
+ return true;
+}
 function applyTextPlacement(fillLabel,strokeLabel,glowLabel,b,rect,textMode){
  if(!fillLabel)return;
  const l=b?.text_layer||{};
@@ -2707,9 +2775,14 @@ function mountInspectorOnce(){
   const prevRaw=String(b.text_layer.text||b.translation||'');
   const nextVal=$('thai').value;
   const mergedToSingleLine=prevRaw.includes('\n')&&!nextVal.trim().includes('\n');
+  const hadBox=!!(b.text_layer.editor_box||b.text_layer.box);
   b.translation=nextVal;
   b.text_layer.text=nextVal;
-  queueEdit(mergedToSingleLine?{translation:nextVal,prefer_single_line:true}:{translation:nextVal});
+  const expanded=hadBox&&expandBoxToFitActualText(b);
+  const payload=mergedToSingleLine?{translation:nextVal,prefer_single_line:true}:{translation:nextVal};
+  if(expanded)payload.box=bounds(b);
+  if(hadBox&&nextVal.trim()&&nextVal.trim().includes('\n'))payload.wrapped=nextVal.trim();
+  queueEdit(payload);
   sidebar();draw();updateTextBarVisibility();
  };
  $('source').oninput=()=>{const b=bubble();if(!b)return;b.text=$('source').value;queueEdit({text:b.text});sidebar()};
@@ -4930,7 +5003,7 @@ async function openSettingsModal(focusKey=false){
  const uSec=el('section');uSec.className='settings-sec';
  const uTitle=el('h3','3. อัปเดตโปรแกรม');
  const uRow=el('div');uRow.className='settings-status-row';
- const uVerLbl=el('span','เวอร์ชันปัจจุบัน: v'+(updateInfo?.current_version||'4.0.0'));
+ const uVerLbl=el('span','เวอร์ชันปัจจุบัน: v'+(updateInfo?.current_version||'5.0.0'));
  uVerLbl.id='settingsAppVersion';
  const uBadge=el('span');uBadge.id='settingsUpdateStatus';
  uRow.append(uVerLbl,uBadge);
@@ -4956,7 +5029,7 @@ async function openSettingsModal(focusKey=false){
  uActions.append(checkBtn,openUpdBtn);
  uSec.append(uTitle,uRow,uMsg,uActions);
  function renderUpdateSection(st){
-  const cur=st?.current_version||'4.0.0';
+  const cur=st?.current_version||'5.0.0';
   uVerLbl.textContent='เวอร์ชันปัจจุบัน: v'+cur;
   if(!st){
    uBadge.className='settings-badge off';
@@ -5029,8 +5102,8 @@ async function checkForAppUpdate(silent=true){
  }catch(err){
   const fallback={
    ok:false,configured:true,has_update:false,update_available:false,
-   current_version:updateInfo?.current_version||'4.0.0',
-   latest_version:updateInfo?.current_version||'4.0.0',
+   current_version:updateInfo?.current_version||'5.0.0',
+   latest_version:updateInfo?.current_version||'5.0.0',
    status:'offline',is_git_repo:!!updateInfo?.is_git_repo,
    message:'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์อัปเดตได้ในขณะนี้',changelog:[]
   };
@@ -5042,8 +5115,8 @@ async function checkForAppUpdate(silent=true){
 }
 async function openUpdateModal(){
  if(!updateInfo)await checkForAppUpdate(true);
- const st=updateInfo||{current_version:'4.0.0',latest_version:'4.0.0',has_update:false,changelog:[],is_git_repo:false};
- const cur=st.current_version||'4.0.0';
+ const st=updateInfo||{current_version:'5.0.0',latest_version:'5.0.0',has_update:false,changelog:[],is_git_repo:false};
+ const cur=st.current_version||'5.0.0';
  const latest=st.latest_version||cur;
  const sizeLabel=formatUpdateSizeMb(st.size_bytes,st.size_mb)||'~0.50 MB';
  const m=modal('↑ อัปเดต Manhwa OCR Editor');

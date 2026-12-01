@@ -1,4 +1,4 @@
-"""Read-only PSD importer for Manhwa OCR Editor 4.0 (PSD Round-Trip).
+"""Read-only PSD importer for Manhwa OCR Editor 5.0 (PSD Round-Trip).
 
 Reads customer `.psd` files without ever modifying them on disk:
 1. Clean image (`clean`): finds the `inpaint` layer (case-insensitive); falls back
@@ -7,8 +7,10 @@ Reads customer `.psd` files without ever modifying them on disk:
    (including hidden layers `visible == False`, such as `Background`); falls back
    to the clean image only when no other image layer exists.
 3. Editable Text Layers: extracts all visible `TypeLayer`s with text, bbox,
-   scaled font size (`FontSize * transform scale`), font name, fill color,
-   ParagraphRun justification, rotation angle, and Layer Styles (`Stroke` / `GradientOverlay`).
+   scaled canvas-pixel font size (`EngineData.FontSize * transform scale`, plus
+   document DPI metadata for 1:1 round-trip across 72/96/150/300 DPI), font name,
+   fill color, ParagraphRun justification, rotation angle, and Layer Styles
+   (`Stroke` / `GradientOverlay` / `OuterGlow`).
 """
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ from text_layout import (
 )
 from text_style_sampler import effects
 
-COMPONENT_VERSION = '4.0'
+COMPONENT_VERSION = '5.0'
 
 _THAI_RE = re.compile(r'[\u0e00-\u0e7f]')
 _CJK_HANGUL_RE = re.compile(r'[\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]')
@@ -555,8 +557,41 @@ def _compute_text_geometry(
     return bubble_box, box_aabb, editor_box, text_size
 
 
+def _extract_psd_dpi(psd) -> float:
+    """Return document DPI from PSD ResolutionInfo (16.16 fixed-point PPI; defaults to 72.0)."""
+    try:
+        from psd_tools.constants import Resource
+        ri = psd.image_resources.get_data(Resource.RESOLUTION_INFO)
+    except Exception:
+        ri = None
+    if ri is None:
+        return 72.0
+    raw = getattr(ri, 'vertical', 0) or getattr(ri, 'horizontal', 0)
+    try:
+        dpi = float(raw) / 65536.0
+    except Exception:
+        dpi = 72.0
+    if not math.isfinite(dpi) or dpi <= 1.0 or dpi > 2400.0:
+        return 72.0
+    return dpi
+
+
+def font_size_px_to_pt(size_px: float, dpi: float = 72.0) -> float:
+    """Convert canvas pixel font size (`px`) to Photoshop document points (`pt`) for a given DPI."""
+    res = float(dpi) if (dpi and math.isfinite(float(dpi)) and float(dpi) > 0) else 72.0
+    return float(size_px) * (72.0 / res)
+
+
+def font_size_pt_to_px(size_pt: float, dpi: float = 72.0, transform_scale: float = 1.0) -> float:
+    """Convert Photoshop document points (`pt`) to canvas pixels (`px`) for a given DPI and transform scale."""
+    res = float(dpi) if (dpi and math.isfinite(float(dpi)) and float(dpi) > 0) else 72.0
+    scale = float(transform_scale) if (transform_scale and math.isfinite(float(transform_scale)) and float(transform_scale) > 0) else 1.0
+    return float(size_pt) * (res / 72.0) * scale
+
+
 def _extract_type_layers(psd) -> list[core.Bubble]:
     width, height = int(psd.width), int(psd.height)
+    doc_dpi = _extract_psd_dpi(psd)
     type_layers = [layer for layer in psd.descendants() if layer.kind == 'type' and layer.is_visible()]
     if not type_layers:
         return []
@@ -596,7 +631,11 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
 
         ss = _dominant_style_sheet(engine_dict, resource_dict)
         raw_font_size = float(ss.get('FontSize', 24.0) or 24.0)
+        # In PSD TySh EngineData, `FontSize * transform_scale_y` is stored in canvas-pixel units
+        # (72-DPI reference space) across 72/96/150/300 DPI documents, matching Photoshop's UI
+        # `size_pt = size_px * (72 / doc_dpi)` and Photopea's `UnitValue(size_px, 'px')` 1:1.
         font_size = round(max(6.0, min(220.0, raw_font_size * scale_y)), 2)
+        font_size_pt = round(font_size_px_to_pt(font_size, doc_dpi), 2)
 
         font_idx = int(_unwrap(ss.get('Font', 0)) or 0)
         font_set = resource_dict.get('FontSet') if _is_map(resource_dict) else None
@@ -661,6 +700,8 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'manual_font': matched_font,
                 'psd_imported': True,
                 'psd_font_size': font_size,
+                'psd_font_size_pt': font_size_pt,
+                'psd_dpi': round(doc_dpi, 2),
                 'psd_layer_name': str(getattr(layer, 'name', '') or ''),
                 'psd_font_name': raw_font_name,
                 'stroke': fx_style['stroke'],

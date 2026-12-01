@@ -1,4 +1,4 @@
-"""Code-only auto-updater for Manhwa OCR Editor 4.0.
+"""Code-only auto-updater for Manhwa OCR Editor 5.0.
 
 Safety guarantees:
 - Non-blocking manifest check with short timeout; never crashes when unconfigured/offline.

@@ -41,19 +41,21 @@ def _start_static_server(directory: Path):
 
 class AppVersionTests(unittest.TestCase):
     def test_semver_comparison_and_prerelease(self):
-        self.assertTrue(app_version.is_newer_version('4.0.1', '4.0.0'))
-        self.assertTrue(app_version.is_newer_version('v4.1.0', '4.0.9'))
+        self.assertEqual(app_version.APP_VERSION, '5.0.0')
+        self.assertTrue(app_version.is_newer_version('5.0.1', '5.0.0'))
+        self.assertTrue(app_version.is_newer_version('v5.1.0', '5.0.9'))
+        self.assertTrue(app_version.is_newer_version('6.0.0', '5.99.99'))
         self.assertTrue(app_version.is_newer_version('5.0.0', '4.99.99'))
-        self.assertTrue(app_version.is_newer_version('4.0.1', '4.0.1-rc.1'))
-        self.assertTrue(app_version.is_newer_version('4.0.1-rc.2', '4.0.1-rc.1'))
-        self.assertTrue(app_version.is_newer_version('4.0.1-beta.1', '4.0.0'))
+        self.assertTrue(app_version.is_newer_version('5.0.1', '5.0.1-rc.1'))
+        self.assertTrue(app_version.is_newer_version('5.0.1-rc.2', '5.0.1-rc.1'))
+        self.assertTrue(app_version.is_newer_version('5.0.1-beta.1', '5.0.0'))
 
-        self.assertFalse(app_version.is_newer_version('4.0.0', '4.0.0'))
-        self.assertFalse(app_version.is_newer_version('4.0', '4.0.0'))
-        self.assertFalse(app_version.is_newer_version('3.9.9', '4.0.0'))
-        self.assertFalse(app_version.is_newer_version('4.0.0-alpha.1', '4.0.0'))
-        self.assertFalse(app_version.is_newer_version('not-a-version', '4.0.0'))
-        self.assertFalse(app_version.is_newer_version('', '4.0.0'))
+        self.assertFalse(app_version.is_newer_version('5.0.0', '5.0.0'))
+        self.assertFalse(app_version.is_newer_version('5.0', '5.0.0'))
+        self.assertFalse(app_version.is_newer_version('4.9.9', '5.0.0'))
+        self.assertFalse(app_version.is_newer_version('5.0.0-alpha.1', '5.0.0'))
+        self.assertFalse(app_version.is_newer_version('not-a-version', '5.0.0'))
+        self.assertFalse(app_version.is_newer_version('', '5.0.0'))
 
     def test_manifest_url_resolution_priority(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -645,8 +647,8 @@ class GitRepoGuardTests(unittest.TestCase):
         with self.assertRaises(app_updater.UpdateError) as ctx:
             app_updater.download_and_prepare_update(
                 {
-                    'version': '4.0.9',
-                    'download_url': 'https://example.com/ManhwaOCREditor_Update_4.0.9.zip',
+                    'version': '5.0.9',
+                    'download_url': 'https://example.com/ManhwaOCREditor_Update_5.0.9.zip',
                     'sha256': 'b' * 64,
                     'size_bytes': 1024,
                 },
@@ -672,12 +674,12 @@ class ReleaseBuilderUpdateArtifactsTests(unittest.TestCase):
 
             report = bfr.build_friend_release(
                 output_zip=friend_zip,
-                version='4.0.1',
+                version='5.0.1',
                 changelog=changelog,
                 manifest_url=manifest_url,
             )
 
-            update_zip = out_dir / 'ManhwaOCREditor_Update_4.0.1.zip'
+            update_zip = out_dir / 'ManhwaOCREditor_Update_5.0.1.zip'
             version_json = out_dir / 'version.json'
 
             self.assertTrue(friend_zip.is_file())
@@ -692,7 +694,7 @@ class ReleaseBuilderUpdateArtifactsTests(unittest.TestCase):
                 self.assertIn('app_updater.py', f_names)
                 cfg = json.loads(zf.read('update_config.json').decode('utf-8'))
                 self.assertEqual(cfg['manifest_url'], manifest_url)
-                self.assertIn("APP_VERSION = '4.0.1'", zf.read('app_version.py').decode('utf-8'))
+                self.assertIn("APP_VERSION = '5.0.1'", zf.read('app_version.py').decode('utf-8'))
 
             # 2) Update ZIP is lightweight code-only (~0.3-0.8 MB) and 100% whitelisted
             self.assertLess(report['update_size_mb'], 2.0)
@@ -703,7 +705,7 @@ class ReleaseBuilderUpdateArtifactsTests(unittest.TestCase):
                         app_updater.is_whitelisted_update_path(name),
                         f'Update ZIP contains non-whitelisted entry: {name}',
                     )
-                self.assertIn("APP_VERSION = '4.0.1'", uzf.read('app_version.py').decode('utf-8'))
+                self.assertIn("APP_VERSION = '5.0.1'", uzf.read('app_version.py').decode('utf-8'))
                 # Heavy assets and installer .bat must NOT be inside code-only update ZIP
                 self.assertFalse(any(n.startswith('assets/') for n in u_names))
                 self.assertFalse(any(n.endswith('.bat') for n in u_names))
@@ -711,17 +713,17 @@ class ReleaseBuilderUpdateArtifactsTests(unittest.TestCase):
             # 3) version.json matches exact sha256, size_bytes, download_url, changelog
             manifest = json.loads(version_json.read_text(encoding='utf-8'))
             actual_sha = hashlib.sha256(update_zip.read_bytes()).hexdigest().lower()
-            self.assertEqual(manifest['version'], '4.0.1')
+            self.assertEqual(manifest['version'], '5.0.1')
             self.assertEqual(
                 manifest['download_url'],
-                'https://cdn.example.com/manhwa/ManhwaOCREditor_Update_4.0.1.zip',
+                'https://cdn.example.com/manhwa/ManhwaOCREditor_Update_5.0.1.zip',
             )
             self.assertEqual(manifest['sha256'], actual_sha)
             self.assertEqual(manifest['size_bytes'], update_zip.stat().st_size)
             self.assertEqual(manifest['changelog'], changelog)
 
             # Ensure working tree app_version.py was NOT mutated
-            self.assertEqual(app_version.APP_VERSION, '4.0.0')
+            self.assertEqual(app_version.APP_VERSION, '5.0.0')
 
 
 @unittest.skipUnless(os.environ.get('TEST_STUDIO_BROWSER') == '1', 'opt-in Chromium browser test')

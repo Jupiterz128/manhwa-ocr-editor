@@ -121,7 +121,7 @@ FORBIDDEN_TOP_LEVEL_OR_PATTERNS = (
     'token.json',
 )
 
-REQUIREMENTS_FRIEND_TXT = """# Manhwa OCR Editor 4.0 — Desktop Friend Edition
+REQUIREMENTS_FRIEND_TXT = """# Manhwa OCR Editor 5.0 — Desktop Friend Edition
 # PyTorch (CUDA or CPU) is installed separately by ติดตั้งครั้งแรก.bat.
 Pillow>=10.4,<13
 numpy>=1.26,<3
@@ -236,7 +236,7 @@ if errorlevel 1 (
 )
 
 echo ========================================================================
-echo   Manhwa OCR Editor 4.0 — ติดตั้งครั้งแรกอัตโนมัติ (Auto GPU / CPU)
+echo   Manhwa OCR Editor 5.0 — ติดตั้งครั้งแรกอัตโนมัติ (Auto GPU / CPU)
 echo ========================================================================
 echo.
 
@@ -415,6 +415,7 @@ exit /b 0
 OPEN_APP_BAT = """@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
+title Manhwa OCR Editor 5.0
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
@@ -424,6 +425,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+
+echo กำลังเปิด Manhwa OCR Editor 5.0 ...
 
 if not exist ".\\.venv\\Scripts\\python.exe" (
   echo ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน
@@ -450,7 +453,7 @@ exit /b %ERRORLEVEL%
 """
 
 QUICKSTART_TXT = """1. แตกไฟล์ ZIP ทั้งหมดลงโฟลเดอร์ใหม่ (แนะนำโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR) แล้วดับเบิลคลิก "ติดตั้งครั้งแรก.bat" (โปรแกรมจะสร้าง .venv และเลือกติดตั้งรุ่น GPU หรือ CPU ให้อัตโนมัติ ไม่ต้องลง Python เอง)
-2. เมื่อติดตั้งเสร็จ ให้ดับเบิลคลิก "เปิดโปรแกรม.bat" เพื่อเปิดหน้าต่าง Manhwa OCR Editor 4.0 แบบเต็มจอ
+2. เมื่อติดตั้งเสร็จ ให้ดับเบิลคลิก "เปิดโปรแกรม.bat" เพื่อเปิดหน้าต่าง Manhwa OCR Editor 5.0 แบบเต็มจอ
 3. ลากภาพการ์ตูนหรือไฟล์ .mtp/.json เข้าหน้าต่าง แล้วใช้ 1 OCR -> 2 Mask -> 3 Clean -> จัดฟอนต์ -> Export PSD ได้ครบทุกอย่างโดยไม่ต้องใส่ API Key
 4. สำหรับจอโน้ตบุ๊กขนาดเล็ก กดปุ่ม ◧ / ◨ หรือแถบ ‹ / › เพื่อพับแผงซ้าย-ขวา และกดปุ่ม ⚙ มุมบนขวาเพื่อปรับขนาด UI (85% / 90% / 100%) ได้ทันที
 5. หากต้องการใช้ปุ่ม "✧ Gemini แปลทั้งหน้า" ให้กดปุ่ม ⚙ ตั้งค่า มุมบนขวา แล้วกรอก Gemini API Key ของตัวเองและกดบันทึก
@@ -741,7 +744,7 @@ def build_friend_release(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description='Build Manhwa OCR Editor 4.0 Friend ZIP, Code-Only Update ZIP, and version.json.'
+        description='Build Manhwa OCR Editor 5.0 Friend ZIP, Code-Only Update ZIP, and version.json.'
     )
     parser.add_argument(
         '--output',

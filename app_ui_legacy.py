@@ -4,7 +4,7 @@ from tkinter import ttk, scrolledtext, font as tkfont
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageTk
 from text_layout import FONT_CHOICES
 
-COMPONENT_VERSION='4.0'
+COMPONENT_VERSION='5.0'
 BG='#191a1a'
 PANEL='#0b1218'
 FIELD='#080d12'

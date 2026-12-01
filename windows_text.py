@@ -10,7 +10,7 @@ import threading
 import uuid
 from PIL import Image
 
-COMPONENT_VERSION='4.0'
+COMPONENT_VERSION='5.0'
 
 WINDOWS_FONT_EXTS=frozenset({'.ttf','.otf','.ttc'})
 _FONT_SCAN_LOCK=threading.RLock()

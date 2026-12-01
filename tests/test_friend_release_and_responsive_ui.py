@@ -116,7 +116,7 @@ class SettingsAndOptionalKeyTests(unittest.TestCase):
             import manhwa_ocr
             self.assertTrue(callable(diffusion_cleaner.repair))
             self.assertTrue(callable(bubble_cleaner.auto_region))
-            self.assertEqual(manhwa_ocr.APP_VERSION, '4.0')
+            self.assertEqual(manhwa_ocr.APP_VERSION, '5.0')
 
 
 class FriendReleaseBuilderTests(unittest.TestCase):
@@ -204,6 +204,7 @@ class FriendReleaseBuilderTests(unittest.TestCase):
             open_bat = (extracted / 'เปิดโปรแกรม.bat').read_text(encoding='utf-8')
             self.assertIn('chcp 65001', open_bat)
             self.assertIn('PYTHONUTF8=1', open_bat)
+            self.assertIn('Manhwa OCR Editor 5.0', open_bat)
             self.assertIn('web_api.py', open_bat)
             self.assertIn(r'.\.venv\Scripts\python.exe', open_bat)
             self.assertIn('ยังไม่ได้ติดตั้ง หรือติดตั้งไม่สมบูรณ์ กรุณารัน ติดตั้งครั้งแรก.bat ก่อน', open_bat)
@@ -217,7 +218,9 @@ class FriendReleaseBuilderTests(unittest.TestCase):
                     f'เปิดโปรแกรม.bat must not fall back to system python: {line}',
                 )
 
-            guide = (extracted / 'วิธีใช้งานเบื้องต้น.txt').read_text(encoding='utf-8').strip().splitlines()
+            guide_txt = (extracted / 'วิธีใช้งานเบื้องต้น.txt').read_text(encoding='utf-8')
+            self.assertIn('Manhwa OCR Editor 5.0', guide_txt)
+            guide = guide_txt.strip().splitlines()
             self.assertEqual(len(guide), 5)
 
             py_compile.compile(str(extracted / 'prepare_friend_models.py'), doraise=True)

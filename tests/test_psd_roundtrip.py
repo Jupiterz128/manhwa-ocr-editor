@@ -15,7 +15,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from psd_tools import PSDImage
 from psd_tools.api.layers import PixelLayer, TypeLayer
-from psd_tools.constants import Compression, Tag
+from psd_tools.constants import Compression, Resource, Tag
+from psd_tools.psd.image_resources import ImageResource, ResoulutionInfo
 from psd_tools.psd.descriptor import (
     Bool,
     Descriptor,
@@ -216,7 +217,13 @@ def _make_type_layer(
     return tl
 
 
-def _make_customer_psd(dest: Path, *, include_inpaint: bool = True, inpaint_name: str = 'inpaint') -> tuple[Image.Image, Image.Image]:
+def _make_customer_psd(
+    dest: Path,
+    *,
+    include_inpaint: bool = True,
+    inpaint_name: str = 'inpaint',
+    dpi: int = 72,
+) -> tuple[Image.Image, Image.Image]:
     """Create a realistic customer PSD: hidden original + visible `inpaint` + Thai TypeLayers."""
     ex = PSDImage.open(str(TEMPLATE_PSD))
     template_tl = next(l for l in ex.descendants() if l.kind == 'type')
@@ -317,6 +324,17 @@ def _make_customer_psd(dest: Path, *, include_inpaint: bool = True, inpaint_name
         visible=False,
     )
     psd.append(tl_hidden)
+
+    fixed_dpi = int(round(float(dpi) * 65536))
+    ri = ResoulutionInfo(
+        horizontal=fixed_dpi,
+        horizontal_unit=1,
+        width_unit=2,
+        vertical=fixed_dpi,
+        vertical_unit=1,
+        height_unit=2,
+    )
+    psd.image_resources[Resource.RESOLUTION_INFO] = ImageResource(key=Resource.RESOLUTION_INFO, data=ri)
 
     psd.save(str(dest))
     return orig, (clean if include_inpaint else orig)
@@ -722,6 +740,142 @@ class PsdRoundTripTests(unittest.TestCase):
         self.assertIn("api('open-psd'", js)
         self.assertIn("api('open-psd-folder'", js)
         self.assertIn("if(pages.some(p=>p.source_psd))view='thai'", js)
+
+    def test_6_no_auto_shrink_in_export_scripts_and_exact_dpi_conversion_math(self):
+        # 1) Photopea scripts must read doc.resolution, use UnitValue(sizePx, 'px'), and NEVER auto-shrink.
+        sample_payload = {
+            'font': 'THSarabunNew-Bold',
+            'source_psd': True,
+            'inpaint_layer_name': 'inpaint',
+            'has_inpaint_replace': False,
+            'patches': [],
+            'texts': [{
+                'id': 'b1',
+                'name': 'TEXT 001 - b1',
+                'text': 'บรรทัด1\nบรรทัด2\nบรรทัด3',
+                'font': 'THSarabunNew-Bold',
+                'font_size': 89.0,
+                'box': [100.0, 100.0, 220.0, 160.0],
+                'center': [160.0, 130.0],
+                'color': [0, 0, 0],
+                'alignment': 'center',
+                'rotation': 0.0,
+            }],
+        }
+        p1 = ppa._photopea_build_pass1_script(sample_payload)
+        p2 = ppa._photopea_build_pass2_script(sample_payload)
+        self.assertIn('mainDoc.resolution', p1)
+        self.assertIn("new UnitValue(sizePx, 'px')", p1)
+        self.assertIn('doc.resolution', p2)
+        self.assertNotIn('fitW', p2)
+        self.assertNotIn('fitH', p2)
+        self.assertNotIn('trial', p2)
+
+        # 2) Photoshop Desktop JSX must read document.resolution, convert px -> pt via 72/docRes, and NEVER auto-shrink.
+        jsx = (Path(__file__).resolve().parents[1] / 'photoshop_export.jsx').read_text(encoding='utf-8')
+        self.assertIn('document.resolution', jsx)
+        self.assertIn('72.0 / docRes', jsx)
+        self.assertIn("new UnitValue(sizePt,'pt')", jsx)
+        self.assertNotIn('Text does not fit', jsx)
+        self.assertNotIn('fitWidth', jsx)
+        self.assertNotIn('for(var step=0;step<40;step++)', jsx)
+
+        # 3) Exact px <-> pt DPI conversion helpers across 72 / 96 / 150 / 300 DPI
+        for dpi in (72.0, 96.0, 150.0, 300.0):
+            for size_px in (89.0, 46.0, 78.0, 52.0):
+                size_pt = psd_import.font_size_px_to_pt(size_px, dpi)
+                self.assertAlmostEqual(size_pt, size_px * (72.0 / dpi), places=5)
+                back_px = psd_import.font_size_pt_to_px(size_pt, dpi, transform_scale=1.0)
+                self.assertAlmostEqual(back_px, size_px, places=5)
+
+    def test_7_dpi_72_96_300_roundtrip_preserves_89px_and_3line_46px_without_shrinking(self):
+        for dpi in (72, 96, 300):
+            with self.subTest(dpi=dpi), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_psd = root / f'client_{dpi}dpi.psd'
+                _make_customer_psd(src_psd, include_inpaint=True, inpaint_name='inpaint', dpi=dpi)
+
+                with patch.object(studio, 'ROOT', root / 'studio_data'):
+                    open_res = studio.open_psd_project({'path': str(src_psd)})
+                    key = open_res['key']
+                    st0 = studio.state(key)
+                    b_first = st0['pages'][0]['bubbles'][0]
+                    self.assertAlmostEqual(b_first['text_layer']['psd_dpi'], float(dpi), delta=0.5)
+                    self.assertAlmostEqual(b_first['text_layer']['font_size'], 30.0, delta=0.5)
+
+                    # A) Newly added small frame enlarged to 89px (much larger than original 120x60 box)
+                    added_big = studio.action(key, 0, 'add_bubble', {'box': [80, 60, 200, 120]})
+                    big_id = added_big['id']
+                    studio.action(key, 0, 'edit', {
+                        'id': big_id,
+                        'translation': 'ขยาย 89px!',
+                    })
+                    studio.action(key, 0, 'edit', {
+                        'id': big_id,
+                        'box': [80.0, 60.0, 200.0, 120.0],
+                        'font_size': 89,
+                    })
+
+                    # B) Small frame split into 3 lines at 46px (taller than old 60px box)
+                    added_3l = studio.action(key, 0, 'add_bubble', {'box': [340, 240, 480, 300]})
+                    three_id = added_3l['id']
+                    studio.action(key, 0, 'edit', {
+                        'id': three_id,
+                        'translation': 'บรรทัดแรก',
+                    })
+                    studio.action(key, 0, 'edit', {
+                        'id': three_id,
+                        'box': [340.0, 240.0, 480.0, 300.0],
+                        'font_size': 46,
+                    })
+                    studio.action(key, 0, 'edit', {
+                        'id': three_id,
+                        'translation': 'บรรทัดหนึ่ง\nบรรทัดสอง\nบรรทัดสาม',
+                    })
+
+                    pages, _ = studio.load(key)
+                    pg = pages[0]
+                    b_big = next(b for b in pg.bubbles if b.id == big_id)
+                    b_3l = next(b for b in pg.bubbles if b.id == three_id)
+
+                    self.assertAlmostEqual(b_big.text_layer['font_size'], 89.0, delta=0.5)
+                    self.assertAlmostEqual(b_3l.text_layer['font_size'], 46.0, delta=0.5)
+                    self.assertEqual(b_3l.text_layer['text'].count('\n'), 2)
+                    # Backend expanded editor_box vertically around original center cy=270 when 3 lines grew taller than 60px
+                    ed3 = b_3l.text_layer['editor_box']
+                    self.assertGreater(ed3[3] - ed3[1], 100.0)
+                    self.assertAlmostEqual((ed3[1] + ed3[3]) * 0.5, 270.0, delta=1.5)
+
+                    # Verify prepare_job preserves exact 89px and 46px + exact centers + 3 lines
+                    job = pe.prepare_job(root / 'stage', studio._page_original_image(pg), pg, include_text=True)
+                    t_big = next(t for t in job['texts'] if t['id'] == big_id)
+                    t_3l = next(t for t in job['texts'] if t['id'] == three_id)
+                    self.assertAlmostEqual(t_big['font_size'], 89.0, delta=0.5)
+                    self.assertAlmostEqual(t_3l['font_size'], 46.0, delta=0.5)
+                    self.assertEqual(t_3l['text'].count('\n'), 2)
+                    self.assertEqual(t_big['center'], [140.0, 90.0])
+
+                    # Simulate round-trip PSD write and verify via psd-tools + psd_import re-import
+                    _simulate_psd_roundtrip_writer(job)
+                    out_psd = PSDImage.open(job['output'])
+                    self.assertAlmostEqual(psd_import._extract_psd_dpi(out_psd), float(dpi), delta=0.5)
+                    reimp = psd_import.import_psd_file(Path(job['output']), root / 'reimp')
+                    rb_big = next(b for b in reimp.bubbles if '89px' in b.translation)
+                    rb_3l = next(b for b in reimp.bubbles if 'บรรทัดสาม' in b.translation)
+                    self.assertAlmostEqual(rb_big.text_layer['font_size'], 89.0, delta=1.0)
+                    self.assertAlmostEqual(rb_3l.text_layer['font_size'], 46.0, delta=1.0)
+                    self.assertEqual(rb_3l.translation.count('\n'), 2)
+
+    def test_8_version_5_0_0_and_ui_box_expansion_wired(self):
+        import app_version
+        self.assertEqual(app_version.APP_VERSION, '5.0.0')
+        html = (Path(__file__).resolve().parents[1] / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('Manhwa OCR Editor 5.0', html)
+        self.assertIn('v5.0', html)
+        js = (Path(__file__).resolve().parents[1] / 'web' / 'studio.js').read_text(encoding='utf-8')
+        self.assertIn('function expandBoxToFitActualText(', js)
+        self.assertIn('expandBoxToFitActualText(item);', js)
+        self.assertIn('expandBoxToFitActualText(b);', js)
 
 
 if __name__ == '__main__':

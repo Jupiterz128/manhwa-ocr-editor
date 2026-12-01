@@ -209,19 +209,24 @@ def _photopea_build_pass1_script(payload):
             }
         }
 
+        var docRes = (mainDoc.resolution && mainDoc.resolution > 0) ? mainDoc.resolution : 72.0;
+        out.resolution = docRes;
         if (job.texts.length) {
             var grp = mainDoc.layerSets.add();
             grp.name = 'TEXT - Thai';
             for (var t = 0; t < job.texts.length; t++) {
                 var data = job.texts[t];
                 var rect = data.box;
+                var sizePx = Number(data.font_size) || 24;
+                var targetCx = (data.center && data.center.length === 2) ? Number(data.center[0]) : (rect[0] + rect[2]) / 2;
                 var lyr = grp.artLayers.add();
                 lyr.name = data.name;
                 lyr.kind = LayerKind.TEXT;
                 var item = lyr.textItem;
                 item.contents = (data.text || '').split('\n').join('\r');
                 item.font = data.font || job.font;
-                item.size = data.font_size;
+                // Photopea's UnitValue(sizePx, 'px') writes exact canvas-pixel FontSize regardless of doc.resolution (72/96/150/300 DPI).
+                item.size = new UnitValue(sizePx, 'px');
                 var ink = new SolidColor();
                 ink.rgb.red = data.color[0];
                 ink.rgb.green = data.color[1];
@@ -229,7 +234,7 @@ def _photopea_build_pass1_script(payload):
                 item.color = ink;
                 item.useAutoLeading = true; item.autoLeadingAmount = 120;
                 item.justification = data.alignment === 'left' ? Justification.LEFT : data.alignment === 'right' ? Justification.RIGHT : Justification.CENTER;
-                item.position = [(rect[0] + rect[2]) / 2, rect[1] + data.font_size];
+                item.position = [targetCx, rect[1] + sizePx];
                 out.text_count++;
             }
         }
@@ -256,42 +261,21 @@ def _photopea_build_pass2_script(payload):
     var report = { ok: false, backend: 'photopea', photoshop: 'Photopea', clean_layers: job.has_inpaint_replace ? 1 : job.patches.length, text_layers: [] };
     try {
         var doc = app.activeDocument;
+        var docRes = (doc.resolution && doc.resolution > 0) ? doc.resolution : 72.0;
+        report.resolution = docRes;
         if (job.texts.length) {
             var grp = doc.layerSets.getByName('TEXT - Thai');
             for (var t = 0; t < job.texts.length; t++) {
                 var data = job.texts[t];
                 var rect = data.box;
-                var fitW = data.text_size ? data.text_size[0] : (rect[2] - rect[0]);
-                var fitH = data.text_size ? data.text_size[1] : (rect[3] - rect[1]);
                 var lyr = grp.artLayers.getByName(data.name);
                 var item = lyr.textItem;
-                var size = data.font_size;
+                // Strictly preserve the exact font size (px) chosen in Studio UI — never auto-shrink to fit old box bounds.
+                var size = Number(data.font_size) || 24;
+                var sizePt = size * (72.0 / docRes);
                 var b = bpx(lyr);
-                if (size > 8 && (b[2]-b[0] > fitW+2 || b[3]-b[1] > fitH+2)) {
-                    var low = 8, high = size;
-                    var bestBounds = null;
-                    for (var step = 0; step < 5 && high-low >= 0.5; step++) {
-                        var trial = step === 0 ? Math.max(8, Math.floor(size*Math.min(
-                            fitW/(b[2]-b[0]), fitH/(b[3]-b[1]))*2)/2) : Math.floor(low+high)/2;
-                        if (step && trial <= low) break;
-                        item.size = trial;
-                        size = trial;
-                        b = bpx(lyr);
-                        if (b[2]-b[0] <= fitW+2 && b[3]-b[1] <= fitH+2) {
-                            low = trial;
-                            bestBounds = b;
-                        } else {
-                            high = trial;
-                        }
-                    }
-                    if (size !== low) {
-                        item.size = low;
-                        size = low;
-                        b = bestBounds || bpx(lyr);
-                    }
-                }
-                var targetCx = (rect[0] + rect[2]) / 2;
-                var targetCy = (rect[1] + rect[3]) / 2;
+                var targetCx = (data.center && data.center.length === 2) ? Number(data.center[0]) : (rect[0] + rect[2]) / 2;
+                var targetCy = (data.center && data.center.length === 2) ? Number(data.center[1]) : (rect[1] + rect[3]) / 2;
                 if (b[2] > b[0] && b[3] > b[1]) {
                     lyr.translate(targetCx - (b[0] + b[2]) / 2, targetCy - (b[1] + b[3]) / 2);
                 }
@@ -311,6 +295,8 @@ def _photopea_build_pass2_script(payload):
                     text: item.contents,
                     font: item.font,
                     font_size: size,
+                    font_size_pt: sizePt,
+                    resolution: docRes,
                     auto_leading: true,
                     color: colHex,
                     bounds: b,
@@ -642,12 +628,16 @@ class PhotopeaSession:
                 raise RuntimeError('Photopea สร้างเลเยอร์ไม่สำเร็จ: '+str(pass1.get('error','')))
 
             if payload['texts']:
-                # Wait until Photopea's Thai HarfBuzz shaper finishes rasterizing bounds.
+                # Wait until Photopea's Thai HarfBuzz shaper finishes rasterizing bounds for every text layer.
                 check_script=(
                     '(function(){'
                     'var g=app.activeDocument.layerSets.getByName("TEXT - Thai");'
-                    'var b=g.artLayers[0].bounds;'
-                    'app.echoToOE("B:"+b[0].value+","+b[1].value+","+b[2].value+","+b[3].value);'
+                    'var ok=1;'
+                    'for(var i=0;i<g.artLayers.length;i++){'
+                    'var b=g.artLayers[i].bounds;'
+                    'if(!((b[2].value-b[0].value)>0 && (b[3].value-b[1].value)>0)){ok=0;break;}'
+                    '}'
+                    'app.echoToOE("B:"+ok);'
                     '})();'
                 )
                 for _ in range(40):
@@ -655,8 +645,7 @@ class PhotopeaSession:
                         raise InterruptedError('หยุดส่งออกแล้ว')
                     rc=self._run_script(check_script)
                     echo=next((e[2:] for e in rc.get('echoes',[]) if e.startswith('B:')),'')
-                    parts=[float(x) for x in echo.split(',')] if echo else []
-                    if len(parts)==4 and (parts[2]-parts[0])>0 and (parts[3]-parts[1])>0:
+                    if echo=='1':
                         break
                     self._page.wait_for_timeout(250)
 
