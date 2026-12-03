@@ -1214,8 +1214,8 @@ function positionTextBar(){
   const anchor=$('overlay').querySelector('.bubble.selected')?.getBoundingClientRect();
   if(!anchor)return;
   x=(anchor.left+anchor.right-width)/2;
-  y=anchor.bottom+44;
-  if(y+height>vp.bottom-56&&anchor.top-44-height>=vp.top+52)y=anchor.top-44-height;
+  y=anchor.bottom+76;
+  if(y+height>vp.bottom-56&&anchor.top-76-height>=vp.top+52)y=anchor.top-76-height;
  }
  x=clamp(x,textBarPin?8:vp.left+8,(textBarPin?innerWidth:vp.right)-width-8);
  y=clamp(y,textBarPin?8:vp.top+8,(textBarPin?innerHeight:vp.bottom)-height-8);
@@ -2789,13 +2789,95 @@ function attachSelectionHandles(div,b){
   let a=el('i');a.className='handle';a.dataset.handle=handle;Object.assign(a.style,{left:hx+'%',top:hy+'%',cursor:handle+'-resize'});div.append(a)
  }
  if(isTextTransform(b)){
-  for(const corner of ['nw','ne','se','sw']){
-   let rz=el('i');rz.className='rot-zone';rz.dataset.rot=corner;rz.title='ลากเพื่อหมุนข้อความ (กด Shift ค้างเพื่อ Snap ทีละ 15°)';div.append(rz)
+  for(const [corner,shortCorner] of [['nw','tl'],['ne','tr'],['se','br'],['sw','bl']]){
+   let rz=el('i');
+   rz.className='rot-zone';
+   rz.dataset.rot=corner;
+   rz.dataset.corner=shortCorner;
+   rz.title='ลากเพื่อหมุนข้อความ (กด Shift ค้างเพื่อล็อกทีละ 15° · ดับเบิลคลิกเพื่อรีเซ็ต 0°)';
+   let guide=el('i');
+   guide.className='rot-guide';
+   guide.setAttribute('aria-hidden','true');
+   rz.append(guide);
+   div.append(rz);
   }
  }
 }
+const rotBadge=$('rotBadge');
+let nearRotBubbleEl=null;
+function clearRotNear(){
+ if(nearRotBubbleEl){
+  nearRotBubbleEl.classList.remove('rot-near');
+  nearRotBubbleEl=null;
+ }
+}
+function updateRotNearProximity(clientX,clientY){
+ if(!showRotateGuides||!move||maskEdit||cropMode||spaceHeld||drag||selectedIds.size!==1){
+  clearRotNear();
+  return;
+ }
+ const b=bubble();
+ if(!b||!isTextTransform(b)){clearRotNear();return}
+ const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
+ if(!node){clearRotNear();return}
+ const r=node.getBoundingClientRect();
+ const pad=82;
+ const isNear=clientX>=r.left-pad&&clientX<=r.right+pad&&clientY>=r.top-pad&&clientY<=r.bottom+pad;
+ if(isNear){
+  if(nearRotBubbleEl!==node){
+   clearRotNear();
+   node.classList.add('rot-near');
+   nearRotBubbleEl=node;
+  }
+ }else{
+  clearRotNear();
+ }
+}
+function showRotBadge(rot,clientX,clientY,snapped=false){
+ if(!rotBadge)return;
+ const deg=Object.is(rot,-0)?0:rot;
+ rotBadge.textContent=deg+'°';
+ rotBadge.dataset.snapped=snapped?'1':'0';
+ rotBadge.classList.toggle('snapped',!!snapped);
+ rotBadge.hidden=false;
+ const bw=rotBadge.offsetWidth||44, bh=rotBadge.offsetHeight||24;
+ const vw=window.innerWidth||1280, vh=window.innerHeight||720;
+ let x=clientX+18, y=clientY-bh-14;
+ if(x+bw>vw-8)x=clientX-bw-18;
+ if(y<8)y=clientY+18;
+ x=Math.max(8,Math.min(vw-bw-8,x));
+ y=Math.max(8,Math.min(vh-bh-8,y));
+ rotBadge.style.transform=`translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+}
+function hideRotBadge(){
+ if(!rotBadge)return;
+ rotBadge.hidden=true;
+ rotBadge.dataset.snapped='0';
+ rotBadge.classList.remove('snapped');
+}
+function resetBubbleRotationToZero(){
+ if(!move||maskEdit||cropMode)return false;
+ const b=bubble();
+ if(!b||!isTextTransform(b))return false;
+ const curRot=layer().rotation||0;
+ if(curRot===0){
+  info('องศาข้อความเป็น 0° อยู่แล้ว');
+  return true;
+ }
+ const before=captureTransform(b);
+ layer().rotation=0;
+ if($('rotation'))$('rotation').value=0;
+ applyLiveBubbleStyle();
+ scheduleTextBar();
+ pushTransformHistory(before,captureTransform(b),'รีเซ็ตองศาข้อความ');
+ queueEdit({box:bounds(b),rotation:0});
+ run(flush);
+ info('รีเซ็ตองศาข้อความเป็น 0° แล้ว');
+ return true;
+}
 function syncSelectionHandlesOnly(){
  const ov=$('overlay');if(!ov)return;
+ clearRotNear();
  ov.querySelectorAll('.handle,.rot-zone').forEach(x=>x.remove());
  if(move&&!maskEdit&&selectedIds.size===1){
   const b=bubble();
@@ -2859,7 +2941,7 @@ function draw(){
  st.style.width=w+'px';st.style.height=h+'px';
  updateOverscrollPadding();
  $('percent').textContent=Math.round(zoom*100)+'%';
- let ov=$('overlay');ov.replaceChildren();
+ let ov=$('overlay');clearRotNear();ov.replaceChildren();
  const showText=!maskEdit&&(view==='thai'||compareOriginal);
  const singleSel=selectedIds.size===1;
  p.bubbles.forEach((b,idx)=>{
@@ -4676,7 +4758,11 @@ $('viewport').onpointerdown=e=>{
   if(!handleEl&&rotEl&&isTextTransform(b)){
    let rect=bounds(b), cx=(rect[0]+rect[2])/2, cy=(rect[1]+rect[3])/2;
    let startAngle=Math.atan2(p[1]-cy,p[0]-cx)*180/Math.PI;
-   drag={kind:'rotate',cx,cy,startAngle,baseRot:layer().rotation||0,before};
+   const baseRot=layer().rotation||0;
+   const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
+   drag={kind:'rotate',cx,cy,startAngle,baseRot,lastRot:baseRot,moved:false,before,node,rotEl};
+   node?.classList.add('rotating');
+   rotEl.classList.add('active-rot');
    $('viewport').setPointerCapture(e.pointerId);return
   }
   const hName=handleEl?.dataset.handle||'';
@@ -4747,7 +4833,7 @@ $('viewport').onpointermove=e=>{
   v.scrollTop=drag.sy+drag.p[1]-e.clientY;
   return;
  }
- updateCursor(e);if(!drag)return;let p=point(e);
+ updateCursor(e);if(!drag){updateRotNearProximity(e.clientX,e.clientY);return}let p=point(e);
  if(drag.kind==='draw'){
   drag.end=p;let c=$('paint'),ctx=c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
@@ -4799,13 +4885,23 @@ $('viewport').onpointermove=e=>{
  }
  if(drag.kind==='rotate'){
   let cur=Math.atan2(p[1]-drag.cy,p[0]-drag.cx)*180/Math.PI;
-  let rot=drag.baseRot+(cur-drag.startAngle);
+  let delta=cur-drag.startAngle;
+  while(delta>180)delta-=360;while(delta<-180)delta+=360;
+  let rot=drag.baseRot+delta;
   while(rot>180)rot-=360;while(rot<-180)rot+=360;
   rot=e.shiftKey?Math.round(rot/15)*15:Math.round(rot);
   if(rot===-180)rot=180;
+  if(Object.is(rot,-0))rot=0;
+  if(rot!==drag.lastRot||Math.abs(delta)>=0.5)drag.moved=true;
   layer().rotation=rot;
   if($('rotation'))$('rotation').value=rot;
-  applyLiveBubbleStyle();return
+  if(drag.node&&rot!==drag.lastRot){
+   drag.node.style.transform='rotate('+rot+'deg)';
+   updateCoordInfo();
+  }
+  drag.lastRot=rot;
+  showRotBadge(rot,e.clientX,e.clientY,e.shiftKey);
+  return
  }
  const dx=p[0]-drag.p[0],dy=p[1]-drag.p[1],k=drag.handle;
  const W=page().width,H=page().height;
@@ -4949,9 +5045,16 @@ $('viewport').onpointerup=e=>{
   return;
  }
  if(d.kind==='rotate'){
+  d.node?.classList.remove('rotating');
+  d.rotEl?.classList.remove('active-rot');
+  hideRotBadge();
   textBar?.classList.remove('dragging-hide');textBarPin=null;scheduleTextBar();
-  pushTransformHistory(d.before,captureTransform(bubble()),'การหมุนข้อความ');
-  queueEdit({box:bounds(bubble()),rotation:layer().rotation});run(flush);return
+  if(d.moved&&(layer().rotation||0)!==d.baseRot){
+   applyLiveBubbleStyle();
+   pushTransformHistory(d.before,captureTransform(bubble()),'การหมุนข้อความ');
+   queueEdit({box:bounds(bubble()),rotation:layer().rotation});run(flush);
+  }
+  return
  }
  if(d.kind==='moveBox'){
   textBar?.classList.remove('dragging-hide');textBarPin=null;scheduleTextBar();
@@ -4991,8 +5094,20 @@ $('viewport').onpointercancel=()=>{
   replayMaskCanvas();
   return;
  }
+ if(drag?.kind==='rotate'){
+  drag.node?.classList.remove('rotating');
+  drag.rotEl?.classList.remove('active-rot');
+  hideRotBadge();
+ }
  drag=null;textBar?.classList.remove('dragging-hide');$('paint').width=1;run(async()=>{if(key){pages=(await api(key+'/state')).pages;refresh()}})
 };
+$('viewport').addEventListener('dblclick',e=>{
+ const hitRot=e.target?.closest?.('.rot-zone')||document.elementFromPoint(e.clientX,e.clientY)?.closest?.('.rot-zone');
+ if(!hitRot)return;
+ e.preventDefault();
+ e.stopPropagation();
+ resetBubbleRotationToZero();
+});
 $('viewport').addEventListener('wheel',e=>{
  if(e.altKey&&!(e.ctrlKey||e.metaKey)){
   e.preventDefault();
@@ -5016,6 +5131,24 @@ $('viewport').addEventListener('wheel',e=>{
 const PANEL_STORAGE_PREFIX='studio-panel-collapsed-';
 const UI_SCALE_KEY='studio-ui-scale';
 const VALID_UI_SCALES=['85','90','100'];
+const ROTATE_GUIDES_KEY='manhwa_show_rotate_guides';
+let showRotateGuides=true;
+function applyRotateGuidesSetting(show,persist=true){
+ showRotateGuides=!!show;
+ document.documentElement.dataset.rotateGuides=showRotateGuides?'on':'off';
+ if(!showRotateGuides)clearRotNear();
+ if(persist){
+  try{localStorage.setItem(ROTATE_GUIDES_KEY,showRotateGuides?'1':'0')}catch{}
+ }
+ const cb=$('toggleRotateGuides');
+ if(cb)cb.checked=showRotateGuides;
+ const badge=$('rotateGuidesStatus');
+ if(badge){
+  badge.className='settings-badge '+(showRotateGuides?'ok':'off');
+  badge.textContent=showRotateGuides?'เปิด':'ปิด';
+ }
+ return showRotateGuides;
+}
 function setPanelCollapsed(which,collapsed,persist=true){
  let node=$(which);if(!node)return;
  const isHidden=!!collapsed;
@@ -5082,6 +5215,7 @@ async function openSettingsModal(focusKey=false){
  let status={configured:false,file_configured:false,source:'none',masked:'',key_path:''};
  try{status=await api('settings/gemini')}catch{}
  const m=modal('⚙ ตั้งค่า (Settings)');
+ const wrap=el('div');wrap.id='settingsModal';
  // Section 1: Gemini API Key (Optional)
  const gSec=el('section');gSec.className='settings-sec';
  const gTitle=el('h3','1. Gemini API Key (ไม่บังคับ)');
@@ -5148,9 +5282,35 @@ async function openSettingsModal(focusKey=false){
  const sNote=el('p','เหมาะสำหรับจอโน้ตบุ๊ก (1280×720 / 1366×768 / 150% DPI) ปรับขนาดแถบเครื่องมือและแผงข้างทันทีโดยไม่กระทบสเกลภาพในแคนวาส');
  sNote.className='settings-note';
  sSec.append(sTitle,sGroup,sNote);
- // Section 3: App Auto-Update
+ // Section 3: Rotate Guides Toggle
+ const rSec=el('section');rSec.className='settings-sec';
+ const rTitle=el('h3','3. เครื่องมือช่วยหมุนข้อความ (โหมด Move)');
+ const rRow=el('label');rRow.className='settings-toggle-row';
+ const rLbl=el('span');rLbl.className='settings-toggle-label';
+ const rTxt=el('span','แสดงไอคอนไกด์หมุนข้อความ 4 มุม');
+ const rBadge=el('span',showRotateGuides?'เปิด':'ปิด');
+ rBadge.id='rotateGuidesStatus';
+ rBadge.className='settings-badge '+(showRotateGuides?'ok':'off');
+ rLbl.append(rTxt,rBadge);
+ const rSw=el('span');rSw.className='toggle-switch';
+ const rInput=el('input');
+ rInput.type='checkbox';
+ rInput.id='toggleRotateGuides';
+ rInput.setAttribute('role','switch');
+ rInput.checked=showRotateGuides;
+ rInput.onchange=()=>{
+  const on=applyRotateGuidesSetting(rInput.checked,true);
+  info(on?'เปิดแสดงไอคอนไกด์หมุนข้อความ 4 มุมแล้ว':'ซ่อนไอคอนไกด์หมุนข้อความแล้ว (โซนหมุนยังใช้งานได้ปกติ)');
+ };
+ const rTrack=el('span');rTrack.className='toggle-track';rTrack.setAttribute('aria-hidden','true');
+ rSw.append(rInput,rTrack);
+ rRow.append(rLbl,rSw);
+ const rNote=el('p','เปิด: แสดงลูกศรโค้งจางๆ รอบ 4 มุมเมื่อชี้เมาส์ใกล้กรอบ · ปิด: ซ่อนไอคอนให้รอบกรอบโล่งสไตล์ Photoshop (โซนหมุน 46×46px และเคอร์เซอร์ยังทำงานปกติ)');
+ rNote.className='settings-note';
+ rSec.append(rTitle,rRow,rNote);
+ // Section 4: App Auto-Update
  const uSec=el('section');uSec.className='settings-sec';
- const uTitle=el('h3','3. อัปเดตโปรแกรม');
+ const uTitle=el('h3','4. อัปเดตโปรแกรม');
  const uRow=el('div');uRow.className='settings-status-row';
  const uVerLbl=el('span','เวอร์ชันปัจจุบัน: v'+(updateInfo?.current_version||'5.0.0'));
  uVerLbl.id='settingsAppVersion';
@@ -5212,7 +5372,8 @@ async function openSettingsModal(focusKey=false){
  }
  const actions=el('div');actions.className='modal-actions';
  actions.append(btn('ปิด',()=>$('dialog').close()));
- m.append(gSec,sSec,uSec,actions);
+ wrap.append(gSec,sSec,rSec,uSec,actions);
+ m.append(wrap);
  renderStatus(status);
  renderUpdateSection(updateInfo);
  if(!updateInfo){
@@ -6058,12 +6219,16 @@ document.onkeydown=e=>{
  }
 };
 applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
+{
+ const savedRotGuides=localStorage.getItem(ROTATE_GUIDES_KEY);
+ applyRotateGuidesSetting(savedRotGuides!=='0'&&savedRotGuides!=='false',false);
+}
 restorePanels();
 refresh();
 run(async()=>{await loadPresets();let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
 setTimeout(()=>{if(!drag&&!maskEdit)checkForAppUpdate(true)},1500);
 
-$('viewport').addEventListener('pointerleave',()=>{cursorPoint=null;updateCursor();if(!eyedropDrag&&eyedropLoupe)eyedropLoupe.hidden=true});
+$('viewport').addEventListener('pointerleave',()=>{cursorPoint=null;clearRotNear();updateCursor();if(!eyedropDrag&&eyedropLoupe)eyedropLoupe.hidden=true});
 document.addEventListener('pointermove',e=>{
  lastPointer={x:e.clientX,y:e.clientY};
  if(e.isTrusted&&!e.altKey&&altHeld&&!eyedropDrag)releaseAltEyedropper();

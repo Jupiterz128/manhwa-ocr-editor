@@ -31,7 +31,8 @@ class CanvasUXStaticTests(unittest.TestCase):
         self.assertIn('Space+Drag', js)
         self.assertIn('Alt + ล้อเมาส์', html)
         self.assertIn('.handle{position:absolute;width:14px;height:14px;', css)
-        self.assertIn('.rot-zone[data-rot=nw]{left:-38px;top:-38px}', css)
+        self.assertIn('.rot-zone{position:absolute;width:46px;height:46px;z-index:6;', css)
+        self.assertIn('.rot-zone[data-rot=nw]{left:-69px;top:-69px;', css)
         self.assertIn('#viewport.hand,#viewport.hand *{cursor:grab!important}', css)
         # Text preview layer uses white-space:pre (POINTTEXT parity — never auto-wraps on zoom)
         self.assertIn('.bubble{position:absolute;pointer-events:auto;white-space:pre;', css)
@@ -292,10 +293,10 @@ class CanvasUXBrowserTests(unittest.TestCase):
                         self.assertEqual(xs, sorted(xs), f'Task bar controls out of order: {order}')
                         self.assertTrue(all(item['w'] > 0 for item in order), f'Zero-width control: {order}')
 
-                        # Verify positioned ~44px below selected bubble (clearing lower rotate zones) and inside viewport
+                        # Verify positioned ~76px below selected bubble (clearing lower 46x46 rotate zones) and inside viewport
                         bar_bb = text_bar.bounding_box()
                         sel_bb = tab.locator('.bubble.selected').bounding_box()
-                        self.assertAlmostEqual(bar_bb['y'], sel_bb['y'] + sel_bb['height'] + 44, delta=3)
+                        self.assertAlmostEqual(bar_bb['y'], sel_bb['y'] + sel_bb['height'] + 76, delta=3)
                         self.assertGreaterEqual(bar_bb['x'], vp_box['x'])
                         self.assertLessEqual(bar_bb['x'] + bar_bb['width'], vp_box['x'] + vp_box['width'])
 
@@ -396,7 +397,12 @@ class CanvasUXBrowserTests(unittest.TestCase):
                         self.assertEqual(after_drag_opacity, '1')
                         new_sel_bb = tab.locator('.bubble.selected').bounding_box()
                         new_bar_bb = text_bar.bounding_box()
-                        self.assertAlmostEqual(new_bar_bb['y'], new_sel_bb['y'] + new_sel_bb['height'] + 44, delta=3)
+                        below_y = new_sel_bb['y'] + new_sel_bb['height'] + 76
+                        above_y = new_sel_bb['y'] - 76 - new_bar_bb['height']
+                        self.assertTrue(
+                            abs(new_bar_bb['y'] - below_y) <= 3 or abs(new_bar_bb['y'] - above_y) <= 3,
+                            f'Task bar not positioned at 76px clearance: bar={new_bar_bb}, sel={new_sel_bb}',
+                        )
 
                         # === TEST 2B: Corner Handle vs Rotate Zone Safety Spacing in Move (V) Mode ===
                         geom_check = tab.evaluate(
@@ -439,8 +445,8 @@ class CanvasUXBrowserTests(unittest.TestCase):
                             self.assertGreaterEqual(info['hh'], 13.5, f'{corner} handle too small: {info}')
                             self.assertGreater(info['hz'], info['rz'], f'{corner} handle z-index must exceed rot-zone: {info}')
                             self.assertFalse(info['overlaps'], f'{corner} rot-zone overlaps handle: {info}')
-                            self.assertGreaterEqual(info['gapX'], 12.0, f'{corner} rot-zone X gap < 12px: {info}')
-                            self.assertGreaterEqual(info['gapY'], 12.0, f'{corner} rot-zone Y gap < 12px: {info}')
+                            self.assertGreaterEqual(info['gapX'], 15.5, f'{corner} rot-zone X gap < 16px: {info}')
+                            self.assertGreaterEqual(info['gapY'], 15.5, f'{corner} rot-zone Y gap < 16px: {info}')
                             self.assertTrue(info['handleTarget'], f'{corner} handle center not hit: {info}')
                             self.assertIn('resize', info['handleCursor'])
                             self.assertFalse(info['moatIsRot'], f'{corner} 6px safety moat must NOT trigger rotate: {info}')
