@@ -137,6 +137,9 @@
             item.position=[targetCx,rect[1]+sizePx];
             // Strictly preserve the exact font size (px -> pt using document.resolution) without auto-shrinking.
             item.size=new UnitValue(sizePt,'pt');
+            if(data.color_spans && data.color_spans.length) {
+                applyTextColorSpans(document,layer,data,false,sizePt,job.font);
+            }
             var b=bounds(layer);
             if(b[2]>b[0] && b[3]>b[1]) {
                 layer.translate(targetCx-(b[0]+b[2])/2,targetCy-(b[1]+b[3])/2);

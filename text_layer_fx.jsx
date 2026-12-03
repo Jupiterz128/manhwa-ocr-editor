@@ -152,3 +152,110 @@ function applyTextFX(doc, layer, data, photopea) {
     cmd.putReference(c("null"), ref); cmd.putObject(c("T   "), c("Lefx"), fx);
     executeAction(c("setd"), cmd, DialogModes.NO);
 }
+
+function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
+    var spans = data && data.color_spans;
+    if (!spans || !spans.length) return;
+    var txt = String(data.text || "").split("\n").join("\r");
+    var totalLen = txt.length;
+    if (totalLen <= 0) return;
+
+    function parseRgb(col, fallback) {
+        if (col && typeof col === "object" && typeof col.length === "number" && col.length >= 3) {
+            return [Number(col[0]) || 0, Number(col[1]) || 0, Number(col[2]) || 0];
+        }
+        if (typeof col === "string") {
+            var hex = col.replace(/^#/, "");
+            if (hex.length === 3) hex = hex.charAt(0)+hex.charAt(0)+hex.charAt(1)+hex.charAt(1)+hex.charAt(2)+hex.charAt(2);
+            if (hex.length === 6) return [parseInt(hex.slice(0, 2), 16) || 0, parseInt(hex.slice(2, 4), 16) || 0, parseInt(hex.slice(4, 6), 16) || 0];
+        }
+        return fallback || [0, 0, 0];
+    }
+
+    var baseRgb = parseRgb(data.color, [0, 0, 0]);
+    var clean = [];
+    for (var i = 0; i < spans.length; i++) {
+        var sp = spans[i];
+        if (!sp) continue;
+        var st = Math.max(0, Math.min(totalLen, Math.round(Number(sp.start) || 0)));
+        var en = Math.max(0, Math.min(totalLen, Math.round(Number(sp.end) || 0)));
+        if (en > st) clean.push({ start: st, end: en, rgb: parseRgb(sp.color, baseRgb) });
+    }
+    if (!clean.length) return;
+    for (var a = 0; a < clean.length; a++) {
+        for (var b = a + 1; b < clean.length; b++) {
+            if (clean[b].start < clean[a].start) {
+                var tmp = clean[a]; clean[a] = clean[b]; clean[b] = tmp;
+            }
+        }
+    }
+
+    var runs = [];
+    var cursor = 0;
+    for (var k = 0; k < clean.length; k++) {
+        var cur = clean[k];
+        if (cur.start > cursor) {
+            runs.push({ from: cursor, to: cur.start, rgb: baseRgb });
+        }
+        var sPos = Math.max(cursor, cur.start);
+        if (cur.end > sPos) {
+            runs.push({ from: sPos, to: cur.end, rgb: cur.rgb });
+            cursor = cur.end;
+        }
+    }
+    if (cursor < totalLen) {
+        runs.push({ from: cursor, to: totalLen + 1, rgb: baseRgb });
+    } else if (runs.length) {
+        runs[runs.length - 1].to = totalLen + 1;
+    }
+    if (runs.length <= 1 && runs.length && runs[0].rgb[0] === baseRgb[0] && runs[0].rgb[1] === baseRgb[1] && runs[0].rgb[2] === baseRgb[2]) {
+        return;
+    }
+
+    doc.activeLayer = layer;
+    var c = function(key) { return photopea ? stringIDToTypeID(key.replace(/ +$/, "")) : charIDToTypeID(key); };
+    var list = new ActionList();
+    for (var rIdx = 0; rIdx < runs.length; rIdx++) {
+        var run = runs[rIdx];
+        var rangeDesc = new ActionDescriptor();
+        rangeDesc.putInteger(c("From"), run.from);
+        rangeDesc.putInteger(c("T   "), run.to);
+        var styleDesc = new ActionDescriptor();
+        styleDesc.putString(stringIDToTypeID("fontPostScriptName"), String(fontPs || layer.textItem.font));
+        styleDesc.putUnitDouble(c("Sz  "), c(photopea ? "#Pxl" : "#Pnt"), Number(sizeVal) || 24);
+        styleDesc.putBoolean(stringIDToTypeID("autoLeading"), true);
+        if (!photopea) {
+            styleDesc.putDouble(c("HrzS"), 100);
+            styleDesc.putDouble(c("VrtS"), 100);
+            styleDesc.putInteger(c("Trck"), 0);
+            styleDesc.putUnitDouble(c("Bsln"), c("#Pnt"), 0);
+        }
+        var colDesc = new ActionDescriptor();
+        colDesc.putDouble(c("Rd  "), run.rgb[0]);
+        colDesc.putDouble(c("Grn "), run.rgb[1]);
+        colDesc.putDouble(c("Bl  "), run.rgb[2]);
+        styleDesc.putObject(c("Clr "), c("RGBC"), colDesc);
+        rangeDesc.putObject(c("TxtS"), c("TxtS"), styleDesc);
+        list.putObject(c("Txtt"), rangeDesc);
+    }
+
+    var tk = new ActionDescriptor();
+    tk.putString(c("Txt "), txt);
+    tk.putList(c("Txtt"), list);
+    var cmd = new ActionDescriptor();
+    var setRef = new ActionReference();
+    setRef.putEnumerated(c("TxLr"), c("Ordn"), c("Trgt"));
+    cmd.putReference(c("null"), setRef);
+    cmd.putObject(c("T   "), c("TxLr"), tk);
+    executeAction(c("setd"), cmd, DialogModes.NO);
+
+    var item = layer.textItem;
+    item.justification = data.alignment === "left" ? Justification.LEFT : data.alignment === "right" ? Justification.RIGHT : Justification.CENTER;
+    item.useAutoLeading = true;
+    item.autoLeadingAmount = 120;
+    if (!photopea) {
+        item.autoKerning = AutoKernType.METRICS;
+        item.language = Language.ENGLISHUK;
+        item.antiAliasMethod = AntiAlias.SHARP;
+    }
+}

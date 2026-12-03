@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import subprocess
 import threading
+import traceback
 import uuid
 import webbrowser
 from contextlib import closing, nullcontext
@@ -57,7 +58,7 @@ from text_layout import (
     save_font_presets,
     validate_layer,
 )
-from text_style_sampler import effects, sample_style
+from text_style_sampler import effects, normalize_color_spans, remap_color_spans, sample_style
 from windows_text import (
     extract_font_face_ttf,
     is_allowed_windows_font_path,
@@ -84,151 +85,172 @@ main_window = None
 _active_server = None
 
 
-def _pick_save_path(default_name, filetypes, title='บันทึกไฟล์', initial_dir=''):
-    """Open native Windows Save As dialog via pywebview (preferred) or Tk fallback."""
-    if main_window is not None:
-        try:
-            import webview
+def _invoke_pywebview_dialog(dialog_kind, *, directory='', allow_multiple=False, save_filename='', filetypes=()):
+    """Run pywebview's native dialog on the WinForms STA UI thread so it never silently fails from FastAPI threads."""
+    if main_window is None:
+        return False, None
+    try:
+        import webview
 
-            dialog_type = getattr(getattr(webview, 'FileDialog', None), 'SAVE', None) or getattr(webview, 'SAVE_DIALOG', 30)
-            ft = tuple(f'{label} ({pat})' for label, pat in filetypes)
-            chosen = main_window.create_file_dialog(
-                dialog_type, directory=str(initial_dir or ''), save_filename=default_name, file_types=ft
+        fd_enum = getattr(webview, 'FileDialog', None)
+        if dialog_kind == 'save':
+            dialog_type = getattr(fd_enum, 'SAVE', None) or getattr(webview, 'SAVE_DIALOG', 30)
+        elif dialog_kind == 'folder':
+            dialog_type = getattr(fd_enum, 'FOLDER', None) or getattr(webview, 'FOLDER_DIALOG', 20)
+        else:
+            dialog_type = getattr(fd_enum, 'OPEN', None) or getattr(webview, 'OPEN_DIALOG', 10)
+
+        ft = tuple(f'{label} ({pat})' for label, pat in (filetypes or ()))
+        if ft and dialog_kind != 'folder':
+            ft = ft + ('All files (*.*)',)
+
+        def _call_dialog():
+            if dialog_kind == 'save':
+                return main_window.create_file_dialog(
+                    dialog_type, directory=str(directory or ''), save_filename=save_filename, file_types=ft
+                )
+            if dialog_kind == 'folder':
+                return main_window.create_file_dialog(dialog_type, directory=str(directory or ''))
+            return main_window.create_file_dialog(
+                dialog_type, directory=str(directory or ''), allow_multiple=bool(allow_multiple), file_types=ft
             )
-            if isinstance(chosen, (list, tuple)):
-                chosen = chosen[0] if chosen else ''
-            return Path(chosen) if chosen else None
-        except Exception:
-            pass
-    import tkinter as tk
-    from tkinter import filedialog
 
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes('-topmost', True)
+        # On Windows (WinForms), pywebview's create_file_dialog does NOT marshal to the STA UI thread,
+        # causing OpenFileDialog/OpenFolderDialog to fail with ThreadStateException and return None silently.
+        if os.name == 'nt':
+            try:
+                from webview.platforms import winforms as _wf
+                form = _wf.BrowserView.instances.get(getattr(main_window, 'uid', None))
+                if form is not None and getattr(form, 'InvokeRequired', False):
+                    from System import Func, Type
+                    holder = [None, None]
+
+                    def _on_ui():
+                        try:
+                            holder[0] = _call_dialog()
+                        except Exception as inner_exc:
+                            holder[1] = inner_exc
+
+                    form.Invoke(Func[Type](_on_ui))
+                    if holder[1] is not None:
+                        raise holder[1]
+                    return True, holder[0]
+            except ImportError:
+                pass
+
+        return True, _call_dialog()
     except Exception:
-        pass
-    try:
-        ext = Path(default_name).suffix or ''
-        chosen = filedialog.asksaveasfilename(
-            parent=root,
-            title=title,
-            initialdir=str(initial_dir) if initial_dir else None,
-            initialfile=default_name,
-            defaultextension=ext,
-            filetypes=list(filetypes) + [('All files', '*.*')],
-        )
+        traceback.print_exc()
+        return False, None
+
+
+def _run_tk_dialog_sta(mode, *, title='', initial_dir='', filetypes=(), default_name=''):
+    """Run a native Windows file/folder dialog in an isolated STA main-thread subprocess (UTF-8 / Thai-safe)."""
+    cfg = {
+        'mode': mode,
+        'title': str(title or ''),
+        'initial_dir': str(initial_dir or ''),
+        'filetypes': [[str(a), str(b)] for a, b in (filetypes or ())],
+        'default_name': str(default_name or ''),
+    }
+    helper = (
+        'import json, sys, tkinter as tk\n'
+        'from pathlib import Path\n'
+        'from tkinter import filedialog\n'
+        'cfg = json.loads(sys.stdin.read())\n'
+        'root = tk.Tk()\n'
+        'root.withdraw()\n'
+        'try:\n'
+        '    root.attributes("-topmost", True)\n'
+        'except Exception:\n'
+        '    pass\n'
+        'try:\n'
+        '    m = cfg["mode"]\n'
+        '    ft = [tuple(x) for x in cfg["filetypes"]] + [("All files", "*.*")]\n'
+        '    idir = cfg["initial_dir"] or None\n'
+        '    if m == "save":\n'
+        '        ext = Path(cfg["default_name"]).suffix or ""\n'
+        '        res = filedialog.asksaveasfilename(parent=root, title=cfg["title"], initialdir=idir, '
+        'initialfile=cfg["default_name"], defaultextension=ext, filetypes=ft)\n'
+        '        out = {"path": str(res or "")}\n'
+        '    elif m == "open_one":\n'
+        '        res = filedialog.askopenfilename(parent=root, title=cfg["title"], initialdir=idir, filetypes=ft)\n'
+        '        out = {"path": str(res or "")}\n'
+        '    elif m == "open_multi":\n'
+        '        res = filedialog.askopenfilenames(parent=root, title=cfg["title"], initialdir=idir, filetypes=ft)\n'
+        '        out = {"paths": [str(p) for p in res] if res else []}\n'
+        '    else:\n'
+        '        res = filedialog.askdirectory(parent=root, title=cfg["title"], initialdir=idir)\n'
+        '        out = {"path": str(res or "")}\n'
+        '    sys.stdout.write(json.dumps(out, ensure_ascii=False))\n'
+        'finally:\n'
+        '    root.destroy()\n'
+    )
+    env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+    proc = subprocess.run(
+        [sys.executable, '-c', helper],
+        input=json.dumps(cfg, ensure_ascii=False),
+        text=True,
+        encoding='utf-8',
+        capture_output=True,
+        env=env,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or '').strip()
+        raise RuntimeError(f'เปิดหน้าต่างเลือกไฟล์ Windows ไม่สำเร็จ: {err_msg}')
+    data = json.loads(proc.stdout or '{}')
+    if mode == 'open_multi':
+        return [Path(p) for p in (data.get('paths') or []) if p]
+    raw = str(data.get('path') or '').strip()
+    return Path(raw) if raw else None
+
+
+def _pick_save_path(default_name, filetypes, title='บันทึกไฟล์', initial_dir=''):
+    """Open native Windows Save As dialog via pywebview STA UI thread (preferred) or STA subprocess."""
+    ok, chosen = _invoke_pywebview_dialog(
+        'save', directory=initial_dir, save_filename=default_name, filetypes=filetypes
+    )
+    if ok:
+        if isinstance(chosen, (list, tuple)):
+            chosen = chosen[0] if chosen else ''
         return Path(chosen) if chosen else None
-    finally:
-        root.destroy()
+    return _run_tk_dialog_sta('save', title=title, initial_dir=initial_dir, filetypes=filetypes, default_name=default_name)
 
 
 def _pick_open_path(filetypes, title='เปิดไฟล์โปรเจกต์', initial_dir=''):
-    """Open native Windows Open File dialog via pywebview or Tk fallback."""
-    if main_window is not None:
-        try:
-            import webview
-
-            dialog_type = getattr(getattr(webview, 'FileDialog', None), 'OPEN', None) or getattr(webview, 'OPEN_DIALOG', 10)
-            ft = tuple(f'{label} ({pat})' for label, pat in filetypes)
-            chosen = main_window.create_file_dialog(
-                dialog_type, directory=str(initial_dir or ''), allow_multiple=False, file_types=ft
-            )
-            if isinstance(chosen, (list, tuple)):
-                chosen = chosen[0] if chosen else ''
-            return Path(chosen) if chosen else None
-        except Exception:
-            pass
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes('-topmost', True)
-    except Exception:
-        pass
-    try:
-        chosen = filedialog.askopenfilename(
-            parent=root,
-            title=title,
-            initialdir=str(initial_dir) if initial_dir else None,
-            filetypes=list(filetypes) + [('All files', '*.*')],
-        )
+    """Open native Windows Open File dialog via pywebview STA UI thread or STA subprocess."""
+    ok, chosen = _invoke_pywebview_dialog(
+        'open', directory=initial_dir, allow_multiple=False, filetypes=filetypes
+    )
+    if ok:
+        if isinstance(chosen, (list, tuple)):
+            chosen = chosen[0] if chosen else ''
         return Path(chosen) if chosen else None
-    finally:
-        root.destroy()
+    return _run_tk_dialog_sta('open_one', title=title, initial_dir=initial_dir, filetypes=filetypes)
 
 
 def _pick_open_paths(filetypes, title='เปิดไฟล์', initial_dir=''):
-    """Open native Windows multi-file picker via pywebview (preferred) or Tk fallback."""
-    if main_window is not None:
-        try:
-            import webview
-
-            dialog_type = getattr(getattr(webview, 'FileDialog', None), 'OPEN', None) or getattr(webview, 'OPEN_DIALOG', 10)
-            ft = tuple(f'{label} ({pat})' for label, pat in filetypes)
-            chosen = main_window.create_file_dialog(
-                dialog_type, directory=str(initial_dir or ''), allow_multiple=True, file_types=ft
-            )
-            if isinstance(chosen, (list, tuple)):
-                return [Path(p) for p in chosen if p]
-            return [Path(chosen)] if chosen else []
-        except Exception:
-            pass
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes('-topmost', True)
-    except Exception:
-        pass
-    try:
-        chosen = filedialog.askopenfilenames(
-            parent=root,
-            title=title,
-            initialdir=str(initial_dir) if initial_dir else None,
-            filetypes=list(filetypes) + [('All files', '*.*')],
-        )
-        return [Path(p) for p in chosen if p] if chosen else []
-    finally:
-        root.destroy()
+    """Open native Windows multi-file picker via pywebview STA UI thread (preferred) or STA subprocess."""
+    ok, chosen = _invoke_pywebview_dialog(
+        'open', directory=initial_dir, allow_multiple=True, filetypes=filetypes
+    )
+    if ok:
+        if isinstance(chosen, (list, tuple)):
+            return [Path(p) for p in chosen if p]
+        return [Path(chosen)] if chosen else []
+    return _run_tk_dialog_sta('open_multi', title=title, initial_dir=initial_dir, filetypes=filetypes)
 
 
 def _pick_folder_path(title='เลือกโฟลเดอร์ปลายทาง', initial_dir=''):
-    """Open native Windows Folder picker via pywebview or Tk fallback."""
-    if main_window is not None:
-        try:
-            import webview
-
-            dialog_type = getattr(getattr(webview, 'FileDialog', None), 'FOLDER', None) or getattr(webview, 'FOLDER_DIALOG', 20)
-            chosen = main_window.create_file_dialog(dialog_type, directory=str(initial_dir or ''))
-            if isinstance(chosen, (list, tuple)):
-                chosen = chosen[0] if chosen else ''
-            return Path(chosen) if chosen else None
-        except Exception:
-            pass
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes('-topmost', True)
-    except Exception:
-        pass
-    try:
-        chosen = filedialog.askdirectory(
-            parent=root,
-            title=title,
-            initialdir=str(initial_dir) if initial_dir else None,
-        )
+    """Open native Windows Folder picker via pywebview STA UI thread or STA subprocess."""
+    ok, chosen = _invoke_pywebview_dialog('folder', directory=initial_dir)
+    if ok:
+        if isinstance(chosen, (list, tuple)):
+            chosen = chosen[0] if chosen else ''
         return Path(chosen) if chosen else None
-    finally:
-        root.destroy()
+    return _run_tk_dialog_sta('folder', title=title, initial_dir=initial_dir)
 
 
 def _reveal_in_explorer(target: Path | str):
@@ -624,10 +646,19 @@ async def local_only(request: Request, call_next):
     try:
         return await call_next(request)
     except (ValueError, RuntimeError, OSError) as exc:
+        traceback.print_exc()
         body = {'detail': str(exc)}
         if getattr(exc, 'line', None) is not None:
             body['line'] = exc.line
         return JSONResponse(body, status_code=400)
+    except Exception as exc:
+        traceback.print_exc()
+        return JSONResponse({'detail': f'เกิดข้อผิดพลาดในเซิร์ฟเวอร์: {exc}'}, status_code=500)
+
+
+@app.get('/api/runtime')
+def runtime_info():
+    return dict(desktop=bool(main_window is not None))
 
 
 @app.get('/api/projects')
@@ -670,7 +701,11 @@ def create(files: list[UploadFile] = File(...)):
                     title = j_title
                     preset = j_preset
             elif ext == '.psd':
-                pages.append(psd_import.import_psd_file(dest, dest.parent / 'psd_assets'))
+                try:
+                    pages.append(psd_import.import_psd_file(dest, dest.parent / 'psd_assets'))
+                except Exception as exc:
+                    traceback.print_exc()
+                    raise RuntimeError(f'เปิดไฟล์ .psd ไม่สำเร็จ ({dest.name}): {exc}') from exc
             else:
                 with Image.open(dest) as im:
                     im.verify()
@@ -729,6 +764,8 @@ def open_psd_project(d: dict | None = None):
         else:
             raise ValueError(f'ไม่พบไฟล์หรือโฟลเดอร์: {chosen}')
     else:
+        if main_window is None and d.get('allow_browser_fallback'):
+            return dict(cancelled=False, use_browser_picker=True)
         picked = _pick_open_paths([('Photoshop Document', '*.psd')], title='เปิดไฟล์ .psd (เลือกได้หลายหน้า)')
         if not picked:
             return dict(cancelled=True)
@@ -748,10 +785,13 @@ def open_psd_project(d: dict | None = None):
     if not title:
         title = psd_files[0].name if len(psd_files) == 1 else f'{psd_files[0].parent.name} ({len(psd_files)} หน้า PSD)'
     try:
-        pages = [
-            psd_import.import_psd_file(psd_file, folder / f'psd_{idx:03d}')
-            for idx, psd_file in enumerate(psd_files)
-        ]
+        pages = []
+        for idx, psd_file in enumerate(psd_files):
+            try:
+                pages.append(psd_import.import_psd_file(psd_file, folder / f'psd_{idx:03d}'))
+            except Exception as exc:
+                traceback.print_exc()
+                raise RuntimeError(f'เปิดไฟล์ .psd ไม่สำเร็จ ({psd_file.name}): {exc}') from exc
         save(key, title, pages, {}, json_path='', font_preset=preset)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
@@ -775,6 +815,8 @@ def open_psd_folder_project(d: dict | None = None):
     if raw:
         chosen = Path(raw).resolve()
     else:
+        if main_window is None and d.get('allow_browser_fallback'):
+            return dict(cancelled=False, use_browser_picker=True)
         chosen = _pick_folder_path(
             title='เลือกโฟลเดอร์ที่มีไฟล์ .psd',
             initial_dir=str(d.get('initial_dir') or ''),
@@ -1986,6 +2028,7 @@ def text_update(im, page, b, d, font_preset=None):
             'alignment',
             'wrapped',
             'color',
+            'color_spans',
             'hidden',
             'style',
         )
@@ -2047,6 +2090,12 @@ def text_update(im, page, b, d, font_preset=None):
             for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
                 if field in previous:
                     layer[field] = previous[field]
+        if previous and previous.get('color_spans') and 'color_spans' not in d:
+            layer['color_spans'] = remap_color_spans(
+                previous.get('color_spans'),
+                prev_layer_text or prev_translation,
+                layer.get('text') or b.translation,
+            )
     elif manual_font_set or font_synced:
         # Update font immediately on existing text_layer without resetting user's editor_box or font_size!
         info = resolve_font(normalize_font_choice(b.font_choice or FONT_NAME))
@@ -2115,7 +2164,10 @@ def text_update(im, page, b, d, font_preset=None):
             valid_targets.add(''.join(str(layer['text']).split()))
         if w_compact not in valid_targets:
             raise ValueError('ข้อความพรีวิวไม่ตรงกับคำแปล')
+        old_wrapped = str(layer.get('text') or '')
         layer['text'] = wrapped
+        if layer.get('color_spans') and 'color_spans' not in d:
+            layer['color_spans'] = remap_color_spans(layer['color_spans'], old_wrapped, wrapped)
     b.custom_size = round(size)
     b.custom_rotation = angle
     for k in ('color', 'hidden'):
@@ -2123,6 +2175,12 @@ def text_update(im, page, b, d, font_preset=None):
             layer[k] = d[k]
     if 'style' in d:
         layer.update(effects(d['style']), manual_effects=True)
+        if isinstance(d['style'], dict) and 'color_spans' in d['style'] and 'color_spans' not in d:
+            layer['color_spans'] = normalize_color_spans(d['style']['color_spans'], len(str(layer.get('text') or '')))
+    if 'color_spans' in d:
+        layer['color_spans'] = normalize_color_spans(d['color_spans'], len(str(layer.get('text') or '')))
+    elif layer.get('color_spans'):
+        layer['color_spans'] = normalize_color_spans(layer['color_spans'], len(str(layer.get('text') or '')))
     validate_layer(layer)
     b.text_layer = layer
 

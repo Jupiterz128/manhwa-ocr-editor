@@ -79,6 +79,121 @@ def _parse_color_rgb(val):
     return None
 
 
+def normalize_color_spans(raw_spans, text_len=None):
+    """Normalize inline color spans to sorted, non-overlapping, merged `{start, end, color}` dicts."""
+    if not isinstance(raw_spans, (list, tuple)) or not raw_spans:
+        return []
+    limit = int(text_len) if (text_len is not None and isinstance(text_len, (int, float)) and not isinstance(text_len, bool)) else None
+    if limit is not None and limit <= 0:
+        return []
+
+    parsed = []
+    for item in raw_spans:
+        if not isinstance(item, dict):
+            continue
+        st = item.get('start')
+        en = item.get('end')
+        if isinstance(st, bool) or isinstance(en, bool) or not isinstance(st, (int, float)) or not isinstance(en, (int, float)):
+            continue
+        s_i = int(round(float(st)))
+        e_i = int(round(float(en)))
+        if limit is not None:
+            s_i = max(0, min(limit, s_i))
+            e_i = max(0, min(limit, e_i))
+        else:
+            s_i = max(0, s_i)
+            e_i = max(0, e_i)
+        if e_i <= s_i:
+            continue
+        rgb = _parse_color_rgb(item.get('color'))
+        if rgb is None:
+            continue
+        hx = '#' + ''.join(f'{c:02x}' for c in rgb)
+        parsed.append((s_i, e_i, hx))
+
+    if not parsed:
+        return []
+
+    # Apply spans in order so later spans cleanly override earlier overlapping ranges.
+    segments = []
+    for s_i, e_i, hx in parsed:
+        next_segs = []
+        for cs, ce, chx in segments:
+            if ce <= s_i or cs >= e_i:
+                next_segs.append((cs, ce, chx))
+            else:
+                if cs < s_i:
+                    next_segs.append((cs, s_i, chx))
+                if ce > e_i:
+                    next_segs.append((e_i, ce, chx))
+        next_segs.append((s_i, e_i, hx))
+        segments = next_segs
+
+    segments.sort(key=lambda t: (t[0], t[1]))
+    merged = []
+    for s_i, e_i, hx in segments:
+        if merged and merged[-1]['end'] == s_i and merged[-1]['color'] == hx:
+            merged[-1]['end'] = e_i
+        else:
+            merged.append({'start': s_i, 'end': e_i, 'color': hx})
+    return merged
+
+
+def remap_color_spans(raw_spans, old_text, new_text):
+    """Safely remap and clamp `color_spans` when text is edited or re-wrapped."""
+    old_s = str(old_text or '')
+    new_s = str(new_text or '')
+    if not raw_spans or not new_s:
+        return []
+    clean = normalize_color_spans(raw_spans, len(old_s) if old_s else None)
+    if not clean:
+        return []
+    if old_s == new_s:
+        return normalize_color_spans(clean, len(new_s))
+
+    # Fast exact non-whitespace correspondence when only line-breaks/spaces changed (e.g., auto-wrap).
+    old_nonws = [idx for idx, ch in enumerate(old_s) if not ch.isspace()]
+    new_nonws = [idx for idx, ch in enumerate(new_s) if not ch.isspace()]
+    if old_nonws and len(old_nonws) == len(new_nonws) and ''.join(old_s[i] for i in old_nonws) == ''.join(new_s[i] for i in new_nonws):
+        remapped = []
+        for sp in clean:
+            # Find non-ws characters inside [start, end)
+            inside = [k for k, oi in enumerate(old_nonws) if sp['start'] <= oi < sp['end']]
+            if not inside:
+                continue
+            ns = new_nonws[inside[0]]
+            ne = new_nonws[inside[-1]] + 1
+            remapped.append({'start': ns, 'end': ne, 'color': sp['color']})
+        return normalize_color_spans(remapped, len(new_s))
+
+    # General text edit: common prefix / common suffix shift + safe clamp.
+    pre = 0
+    max_pre = min(len(old_s), len(new_s))
+    while pre < max_pre and old_s[pre] == new_s[pre]:
+        pre += 1
+    suf = 0
+    max_suf = min(len(old_s) - pre, len(new_s) - pre)
+    while suf < max_suf and old_s[len(old_s) - 1 - suf] == new_s[len(new_s) - 1 - suf]:
+        suf += 1
+    old_tail = len(old_s) - suf
+    delta = len(new_s) - len(old_s)
+
+    def _map_pos(pos, is_end):
+        if pos <= pre:
+            return pos
+        if pos >= old_tail:
+            return pos + delta
+        return pre if not is_end else max(pre, min(len(new_s), pre + max(0, delta)))
+
+    adjusted = []
+    for sp in clean:
+        ns = _map_pos(sp['start'], False)
+        ne = _map_pos(sp['end'], True)
+        if ne > ns:
+            adjusted.append({'start': ns, 'end': ne, 'color': sp['color']})
+    return normalize_color_spans(adjusted, len(new_s))
+
+
 def _normalize_stops(raw_stops, fallback_start, fallback_end):
     cleaned = []
     if isinstance(raw_stops, (list, tuple)):

@@ -148,6 +148,10 @@ def _apply_custom_fonts(folder,job,cancel=None):
             'choice':t.get('font_choice',''),
             'size':t['font_size'],
             'rot':float(t.get('rotation',0) or 0.0),
+            'text':str(t.get('text') or ''),
+            'color':list(t.get('color') or [0,0,0]),
+            'alignment':str(t.get('alignment') or 'center'),
+            'color_spans':list(t.get('color_spans') or []),
             'cx':float(t['center'][0]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][0])+float(t['box'][2]))*0.5,
             'cy':float(t['center'][1]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][1])+float(t['box'][3]))*0.5,
         } for t in custom],
@@ -191,6 +195,9 @@ try {
     if (hasRot) lyr.rotate(-it.rot, AnchorPosition.MIDDLECENTER);
     lyr.textItem.font = target;
     lyr.textItem.size = new UnitValue(it.size * _ptScale, 'pt');
+    if (it.color_spans && it.color_spans.length) {
+      applyTextColorSpans(_doc, lyr, it, false, it.size * _ptScale, target);
+    }
     if (hasRot) lyr.rotate(it.rot, AnchorPosition.MIDDLECENTER);
     var bnd = lyr.bounds;
     var curCx = (bnd[0].as('px') + bnd[2].as('px')) / 2.0;
@@ -215,7 +222,8 @@ try {
 }
 '''
     script=Path(folder)/'apply_fonts.jsx'
-    script.write_text('\ufeffvar fontJob = '+json.dumps(font_job,ensure_ascii=True)+';\n'+jsx_code,encoding='utf-8')
+    fx_src=Path(__file__).with_name('text_layer_fx.jsx').read_text('utf-8')
+    script.write_text('\ufeffvar fontJob = '+json.dumps(font_job,ensure_ascii=True)+';\n'+fx_src+'\n'+jsx_code,encoding='utf-8')
     run_script(script,cancel)
     rep_path=Path(font_job['report'])
     if rep_path.is_file():

@@ -32,7 +32,7 @@ from text_layout import (
     resolve_font,
     validate_layer,
 )
-from text_style_sampler import effects
+from text_style_sampler import effects, normalize_color_spans
 
 COMPONENT_VERSION = '5.0'
 
@@ -480,6 +480,53 @@ def _dominant_style_sheet(engine_dict: Any, resource_dict: Any) -> Any:
     return {}
 
 
+def _extract_color_spans(
+    engine_dict: Any,
+    resource_dict: Any,
+    raw_text: str,
+    cleaned_text: str,
+    base_color: list[int],
+) -> list[dict]:
+    """Extract per-range inline colors from PSD EngineData `StyleRun` when a layer uses multiple fill colors."""
+    if not cleaned_text or not _is_map(engine_dict):
+        return []
+    style_run = engine_dict.get('StyleRun')
+    if not _is_map(style_run):
+        return []
+    run_array = style_run.get('RunArray') or []
+    run_lengths = style_run.get('RunLengthArray') or []
+    if not (_is_seq(run_array) and _is_seq(run_lengths) and len(run_array) > 1 and len(run_array) == len(run_lengths)):
+        return []
+
+    norm_raw = str(raw_text or '').replace('\r\n', '\n').replace('\r', '\n').replace('\x03', '\n')
+    lead_idx = norm_raw.find(cleaned_text)
+    if lead_idx < 0:
+        lead_idx = len(norm_raw) - len(norm_raw.lstrip('\n').lstrip())
+    base_rgb = [int(c) for c in (base_color or [0, 0, 0])[:3]]
+
+    spans = []
+    pos = 0
+    clen = len(cleaned_text)
+    for run_entry, raw_len in zip(run_array, run_lengths):
+        rlen = int(raw_len or 0)
+        if rlen <= 0:
+            continue
+        sheet = run_entry.get('StyleSheet') if _is_map(run_entry) else None
+        ss = sheet.get('StyleSheetData') if _is_map(sheet) else None
+        run_rgb = _extract_fill_color(ss) if (_is_map(ss) and 'FillColor' in ss) else base_rgb
+        if run_rgb != base_rgb:
+            s_i = max(0, min(clen, pos - lead_idx))
+            e_i = max(0, min(clen, (pos + rlen) - lead_idx))
+            if e_i > s_i:
+                spans.append({
+                    'start': s_i,
+                    'end': e_i,
+                    'color': '#' + ''.join(f'{c:02x}' for c in run_rgb),
+                })
+        pos += rlen
+    return normalize_color_spans(spans, clen)
+
+
 def _extract_alignment(engine_dict: Any) -> str:
     para_run = engine_dict.get('ParagraphRun') if _is_map(engine_dict) else None
     if _is_map(para_run):
@@ -617,10 +664,10 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
             continue
         if _THAI_RE.search(cleaned):
             any_thai = True
-        raw_items.append((layer, cleaned))
+        raw_items.append((layer, cleaned, raw_text))
 
     bubbles: list[core.Bubble] = []
-    for layer, text in raw_items:
+    for layer, text, raw_text in raw_items:
         engine_dict = getattr(layer, 'engine_dict', None) or {}
         resource_dict = getattr(layer, 'resource_dict', None) or {}
         transform = tuple(float(v) for v in (getattr(layer, 'transform', None) or (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
@@ -658,6 +705,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
 
         font_choice, font_ps, matched_font = _match_installed_font(raw_font_name)
         color = _extract_fill_color(ss)
+        color_spans = _extract_color_spans(engine_dict, resource_dict, raw_text, text, color)
         alignment = _extract_alignment(engine_dict)
         fx_style, has_fx = _extract_layer_effects(layer)
 
@@ -706,6 +754,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'rotation': angle_deg,
                 'custom_rotation': custom_rot,
                 'color': color,
+                'color_spans': color_spans,
                 'alignment': alignment,
                 'auto_leading': True,
                 'manual_font': matched_font,

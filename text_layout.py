@@ -1507,6 +1507,9 @@ def scale_text_layer(image,bubble,old_layer,sx,sy,shift_y):
     if c_width>0:out['custom_width']=c_width
     if c_off:out['text_offset']=c_off
     out.update({k:old_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','manual_effects') if k in old_layer})
+    if old_layer.get('color_spans'):
+        from text_style_sampler import remap_color_spans
+        out['color_spans']=remap_color_spans(old_layer['color_spans'],old_layer.get('text',''),out.get('text',''))
     return out
 
 
@@ -2372,6 +2375,9 @@ def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,
             style['gradient'] = sampled['gradient']
     layer.update(style)
     layer['manual_effects'] = manual
+    if previous.get('color_spans'):
+        from text_style_sampler import remap_color_spans
+        layer['color_spans'] = remap_color_spans(previous.get('color_spans'), previous.get('text', ''), layer.get('text', ''))
     return layer
 
 

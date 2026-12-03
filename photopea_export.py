@@ -102,7 +102,7 @@ window.__ppRunScript = async (script, uploadUrl, timeoutMs) => {
 
 
 def _photopea_build_pass1_script(payload):
-    return 'var job = ' + json.dumps(payload, ensure_ascii=True) + ';\n' + r'''
+    return Path(__file__).with_name('text_layer_fx.jsx').read_text('utf-8') + '\nvar job = ' + json.dumps(payload, ensure_ascii=True) + ';\n' + r'''
 (function () {
     function findImageLayerCI(container, targetName) {
         var want = String(targetName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
@@ -261,6 +261,9 @@ def _photopea_build_pass1_script(payload):
                 item.useAutoLeading = true; item.autoLeadingAmount = 120;
                 item.justification = data.alignment === 'left' ? Justification.LEFT : data.alignment === 'right' ? Justification.RIGHT : Justification.CENTER;
                 item.position = [targetCx, rect[1] + sizePx];
+                if (data.color_spans && data.color_spans.length) {
+                    applyTextColorSpans(mainDoc, lyr, data, true, sizePx, data.font || job.font);
+                }
                 out.text_count++;
             }
         }
