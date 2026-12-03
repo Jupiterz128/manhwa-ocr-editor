@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), el=(tag,txt)=>Object.assign(document.createElement(tag),{textContent:txt??''});
 const btn=(text,fn)=>{let b=el('button',text);b.onclick=()=>run(fn);return b};
-let key='',pages=[],fonts=[],availableFonts=[],fontPresets={},presetsVersion=0,presetsLoadPromise=null,selectedPreset=localStorage.getItem('studio-preset')||'',n=0,id='',view='original',zoom=1,move=false,drawFrame=false,maskEdit=false,maskFreehand=false,maskPreviewOn=false,hasMaskPreview=false,prevView='clean',prevMove=false,compareOriginal=false,origImgKey='',origVersion=0,cropMode=false,cropRect=null,cropRafId=0,cropBarFrame=0,erase=false,revision=0,busy=false,jsonPath='';
+let key='',pages=[],fonts=[],availableFonts=[],fontPresets={},presetsVersion=0,presetsLoadPromise=null,selectedPreset=localStorage.getItem('studio-preset')||'',n=0,id='',view='original',zoom=1,move=false,drawFrame=false,maskEdit=false,maskFreehand=false,maskPreviewOn=false,hasMaskPreview=false,prevView='clean',prevMove=false,compareOriginal=false,origImgKey='',origVersion=0,cropMode=false,cropRect=null,cropRafId=0,cropBarFrame=0,brushMode=false,brushBarFrame=0,erase=false,revision=0,busy=false,jsonPath='';
 const FREEHAND_MASK_ID='__freehand__';
 const selectedIds=new Set();
 let altDupHeld=false;
@@ -432,6 +432,7 @@ async function project(k,title){
  await flush();
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
+ if(brushMode){await brushWriteChain.catch(()=>{});exitBrushMode(false,true)}
  let st=await api(k+'/state');key=k;localStorage.setItem('studio-project',k);pages=st.pages;
  if(Array.isArray(st.fonts)&&st.fonts.length){availableFonts=[...st.fonts];fonts=[...st.fonts]}
  jsonPath=st.json_path||'';
@@ -539,6 +540,7 @@ async function selectPage(i){
  if(pending||pendingBatch)await flush();
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
+ if(brushMode){await brushWriteChain.catch(()=>{});exitBrushMode(false,true)}
  n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';
  const origEl=$('artOrig');
  if(origEl&&origEl.getAttribute('src'))origEl.removeAttribute('src');
@@ -809,15 +811,19 @@ function updateCursor(e,immediate=false){
  if(e)cursorPoint=[e.clientX,e.clientY];
  const vp=$('viewport'),pan=spaceHeld&&!!page();
  const panning=pan&&drag?.kind==='pan';
- const painting=maskEdit&&!pan&&!maskPreviewOn;
+ const eyedropOn=isEyedropperActive();
+ const painting=(maskEdit&&!pan&&!maskPreviewOn)||(brushMode&&!pan&&!eyedropOn);
  const hidden=!painting||!cursorPoint;
  document.body.classList.toggle('mask-editing',maskEdit);
+ document.body.classList.toggle('brush-editing',brushMode);
  if(cursorState.hand!==pan){vp.classList.toggle('hand',pan);cursorState.hand=pan}
  if(cursorState.panning!==panning){vp.classList.toggle('panning',panning);cursorState.panning=panning}
  if(cursorState.painting!==painting){vp.classList.toggle('painting',painting);cursorState.painting=painting}
+ cursor.classList.toggle('color-brush',brushMode&&!maskEdit);
+ if(brushMode&&!maskEdit)cursor.style.setProperty('--brush-ring-color',brushColor);
  if(cursorState.hidden!==hidden){cursor.hidden=hidden;cursorState.hidden=hidden;if(!hidden)immediate=true}
  if(hidden)return;
- const size=2*Number($('radius').value)*zoom;
+ const size=brushMode&&!maskEdit?Math.max(4,brushSize*zoom):(2*Number($('radius').value)*zoom);
  if(Math.abs(cursorState.size-size)>0.01){
   cursorState.size=size;
   cursor.style.width=size+'px';
@@ -1060,7 +1066,12 @@ function image(){
    setArtFromCacheOrFetch(artKey,fetchUrl,version,normView==='clean');
   }
   c.style.opacity='1';
-  c.width=1;c.dataset.ready='';
+  if(brushMode){
+   const p=page();
+   if(p&&(c.width!==p.width||c.height!==p.height)){c.width=p.width;c.height=p.height}
+  }else{
+   c.width=1;c.dataset.ready='';
+  }
  }
  syncCompareButton();
  updateCursor()
@@ -1146,7 +1157,7 @@ function syncFontOptions(force=false){
 }
 
 function textBarShouldShow(){
- return !maskEdit&&!cropMode&&!drawFrame&&!compareOriginal&&move&&view==='thai'&&isTextTransform(bubble());
+ return !maskEdit&&!cropMode&&!brushMode&&!drawFrame&&!compareOriginal&&move&&view==='thai'&&isTextTransform(bubble());
 }
 
 function syncTextBarValues(){
@@ -1192,7 +1203,7 @@ function updateTextBarVisibility(){
 }
 
 let vpRectCache=null, topBarBottomCache=0;
-const barSizeCache={mask:null,text:null,crop:null};
+const barSizeCache={mask:null,text:null,crop:null,brush:null};
 function getViewportRect(force=false){
  if(!force&&vpRectCache&&vpRectCache.width>0&&vpRectCache.height>0)return vpRectCache;
  vpRectCache=maskViewport.getBoundingClientRect();
@@ -1201,7 +1212,7 @@ function getViewportRect(force=false){
  return vpRectCache;
 }
 function invalidateViewportRectCache(){vpRectCache=null;topBarBottomCache=0}
-window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
+window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleBrushBar()},{passive:true});
 
 function positionTextBar(){
  textBarFrame=0;
@@ -1735,6 +1746,7 @@ async function startCropMode(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(maskEdit)cancelMaskEdit(true);
+ if(brushMode)exitBrushMode(false,true);
  // Synchronous Frame-0 UI activation (zero blocking wait or full #overlay rebuild!)
  drawFrame=false;
  compareOriginal=false;
@@ -1798,6 +1810,159 @@ async function applyCropMode(){
 }
 
 maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
+const BRUSH_COLOR_KEY='manhwa_brush_color';
+const BRUSH_SIZE_KEY='manhwa_brush_size';
+const brushBar=$('brushBar'), brushColorInput=$('brushColor'), brushColorHex=$('brushColorHex'), brushSizeInput=$('brushSize'), brushSizeVal=$('brushSizeVal');
+let brushColor='#FFFFFF', brushSize=24, pendingBrushPoints=[], brushPaintRafId=0, brushWriteChain=Promise.resolve(), brushInFlightWrites=0;
+
+function normalizeBrushHex(raw,fallback='#FFFFFF'){
+ if(typeof raw!=='string')return fallback;
+ let s=raw.trim().replace(/^#/,'');
+ if(s.length===3)s=s[0]+s[0]+s[1]+s[1]+s[2]+s[2];
+ if(!/^[0-9a-fA-F]{6}$/.test(s))return fallback;
+ return '#'+s.toUpperCase();
+}
+function setBrushColor(hex,persist=true){
+ brushColor=normalizeBrushHex(hex,'#FFFFFF');
+ if(brushColorInput)brushColorInput.value=brushColor.toLowerCase();
+ if(brushColorHex)brushColorHex.textContent=brushColor;
+ if(brushMode)cursor.style.setProperty('--brush-ring-color',brushColor);
+ if(persist){
+  try{localStorage.setItem(BRUSH_COLOR_KEY,brushColor)}catch{}
+ }
+ return brushColor;
+}
+function setBrushSize(sz,persist=true){
+ const nVal=Number(sz);
+ brushSize=Number.isFinite(nVal)?Math.max(1,Math.min(200,Math.round(nVal))):24;
+ if(brushSizeInput)brushSizeInput.value=String(brushSize);
+ if(brushSizeVal)brushSizeVal.textContent=String(brushSize);
+ if(persist){
+  try{localStorage.setItem(BRUSH_SIZE_KEY,String(brushSize))}catch{}
+ }
+ if(brushMode)updateCursor();
+ return brushSize;
+}
+function scheduleBrushBar(){
+ if(brushBar&&brushMode&&!brushBarFrame)brushBarFrame=requestAnimationFrame(positionBrushBar);
+}
+function positionBrushBar(){
+ brushBarFrame=0;
+ if(!brushBar||!brushMode)return;
+ const vp=getViewportRect();
+ const topBottom=topBarBottomCache||(vp.top+44);
+ const w=barSizeCache.brush?.width||brushBar.offsetWidth||440;
+ const h=barSizeCache.brush?.height||brushBar.offsetHeight||38;
+ const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
+ const x=clamp(vp.left+(vp.width-w)/2,vp.left+8,vp.right-w-8);
+ const y=clamp(topBottom+8,vp.top+8,vp.bottom-h-56);
+ brushBar.style.transform='translate3d('+Math.round(x)+'px,'+Math.round(y)+'px,0)';
+ brushBar.classList.add('visible');
+}
+function drawBrushStrokePath(ctx,pts,size,color,startPt=null){
+ if(!ctx||!pts||!pts.length)return;
+ const diam=Math.max(1,Math.min(200,Math.round(size)));
+ ctx.save();
+ ctx.globalCompositeOperation='source-over';
+ ctx.fillStyle=color;
+ ctx.strokeStyle=color;
+ ctx.lineWidth=diam;
+ ctx.lineCap='round';
+ ctx.lineJoin='round';
+ ctx.beginPath();
+ const first=startPt||pts[0];
+ if((!startPt&&pts.length===1)||(startPt&&pts.length===1&&pts[0][0]===startPt[0]&&pts[0][1]===startPt[1])){
+  ctx.arc(first[0],first[1],diam*0.5,0,Math.PI*2);
+  ctx.fill();
+ }else{
+  ctx.moveTo(first[0],first[1]);
+  const fromIdx=startPt?0:1;
+  for(let i=fromIdx;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.stroke();
+ }
+ ctx.restore();
+}
+function flushPendingBrushPoints(targetDrag=drag){
+ if(brushPaintRafId){cancelAnimationFrame(brushPaintRafId);brushPaintRafId=0}
+ if(!targetDrag||targetDrag.kind!=='brushPaint'||!pendingBrushPoints.length)return;
+ const ctx=getPaintCtx();
+ if(!ctx){pendingBrushPoints=[];return}
+ const batch=pendingBrushPoints;
+ pendingBrushPoints=[];
+ drawBrushStrokePath(ctx,batch,targetDrag.size,targetDrag.color,targetDrag.lastDrawn);
+ targetDrag.lastDrawn=batch[batch.length-1];
+}
+function scheduleBrushPaintFrame(){
+ if(!brushPaintRafId)brushPaintRafId=requestAnimationFrame(()=>flushPendingBrushPoints());
+}
+function startBrushMode(){
+ if(!page()){info('เปิดภาพก่อนใช้แปรง Brush','','error');return}
+ if(brushMode){exitBrushMode(true,false);return}
+ closeSfxMenu();
+ cancelEyedropper();
+ releaseAltEyedropper();
+ releaseAltDuplicate();
+ if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(maskEdit)cancelMaskEdit(true);
+ drawFrame=false;
+ move=false;
+ compareOriginal=false;
+ brushMode=true;
+ if(view==='original')view='thai';
+ document.body.classList.add('brush-editing');
+ const c=$('paint'), p=page();
+ if(c&&p){
+  c.width=p.width;c.height=p.height;c.style.opacity='1';
+  const ctx=getPaintCtx();
+  if(ctx)ctx.clearRect(0,0,c.width,c.height);
+ }
+ bars();
+ positionBrushBar();
+ image();
+ draw();
+ updateCursor(null,true);
+ info('โหมด Brush (Hardness 100%) — ระบายทับภาพคลีนได้เลย · Alt+คลิก ดูดสี · [/] ปรับขนาด · B/Esc/V กลับโหมด Move','','success');
+ if(pending||pendingBatch)flush().catch(()=>{});
+}
+function exitBrushMode(toMove=true,silent=false){
+ if(!brushMode)return;
+ if(brushPaintRafId){cancelAnimationFrame(brushPaintRafId);brushPaintRafId=0}
+ if(brushBarFrame){cancelAnimationFrame(brushBarFrame);brushBarFrame=0}
+ pendingBrushPoints=[];
+ if(drag?.kind==='brushPaint')drag=null;
+ brushMode=false;
+ document.body.classList.remove('brush-editing','brush-painting');
+ if(brushBar){brushBar.classList.remove('visible');brushBar.inert=true}
+ if(brushInFlightWrites===0){
+  const c=$('paint');
+  if(c&&!maskEdit){c.width=1;c.style.opacity='1';c.dataset.ready=''}
+ }
+ if(toMove)move=true;
+ releaseAltEyedropper();
+ bars();
+ syncSelectionHandlesOnly();
+ updateCursor();
+ if(!silent)info('ออกจากโหมด Brush แล้ว (กลับสู่โหมด Move)','','success');
+}
+function initBrushControls(){
+ let savedCol=null, savedSz=null;
+ try{savedCol=localStorage.getItem(BRUSH_COLOR_KEY);savedSz=localStorage.getItem(BRUSH_SIZE_KEY)}catch{}
+ setBrushColor(savedCol||'#FFFFFF',false);
+ setBrushSize(savedSz!==null&&savedSz!==''?savedSz:24,false);
+ if(brushColorInput){
+  brushColorInput.oninput=()=>setBrushColor(brushColorInput.value,true);
+  brushColorInput.onchange=()=>setBrushColor(brushColorInput.value,true);
+ }
+ if(brushSizeInput){
+  brushSizeInput.oninput=()=>setBrushSize(brushSizeInput.value,true);
+  brushSizeInput.onchange=()=>setBrushSize(brushSizeInput.value,true);
+ }
+}
+
 const maskBarResize=new ResizeObserver(entries=>{
  for(const entry of entries){
   if(entry.target===maskViewport){
@@ -1807,19 +1972,23 @@ const maskBarResize=new ResizeObserver(entries=>{
    maskBar.style.setProperty('--mask-canvas-width',w);
    if(textBar)textBar.style.setProperty('--mask-canvas-width',w);
    if(cropBar)cropBar.style.setProperty('--mask-canvas-width',w);
+   if(brushBar)brushBar.style.setProperty('--mask-canvas-width',w);
   }else if(entry.target===maskBar&&maskBar.offsetWidth>0){
    barSizeCache.mask={width:maskBar.offsetWidth,height:maskBar.offsetHeight};
   }else if(entry.target===textBar&&textBar.offsetWidth>0){
    barSizeCache.text={width:textBar.offsetWidth,height:textBar.offsetHeight};
   }else if(entry.target===cropBar&&cropBar.offsetWidth>0){
    barSizeCache.crop={width:cropBar.offsetWidth,height:cropBar.offsetHeight};
+  }else if(entry.target===brushBar&&brushBar.offsetWidth>0){
+   barSizeCache.brush={width:brushBar.offsetWidth,height:brushBar.offsetHeight};
   }
  }
  scheduleMaskBar();
  scheduleTextBar();
  scheduleCropBar();
+ scheduleBrushBar();
 });
-maskBarResize.observe(maskViewport);maskBarResize.observe(maskBar);if(textBar)maskBarResize.observe(textBar);if(cropBar)maskBarResize.observe(cropBar);
+maskBarResize.observe(maskViewport);maskBarResize.observe(maskBar);if(textBar)maskBarResize.observe(textBar);if(cropBar)maskBarResize.observe(cropBar);if(brushBar)maskBarResize.observe(brushBar);
 
 let barsMounted=false;
 const viewButtons=new Map();
@@ -1853,6 +2022,7 @@ function mountStaticBars(){
   addFrameBtns:Array.from(document.querySelectorAll('[data-cmd=addFrame]')),
   maskEditBtn:document.querySelector('[data-cmd=maskEdit]'),
   freehandBtn:document.querySelector('[data-cmd=freehandClean]'),
+  brushBtn:document.querySelector('[data-cmd=brushMode]'),
   cropModeBtn:document.querySelector('[data-cmd=cropMode]'),
   viewport:$('viewport'),
   eraser:$('eraser'),
@@ -1873,10 +2043,11 @@ function bars(){
   r.maskToggle.hidden=!hasMaskPreview;
   r.maskToggle.textContent=maskPreviewOn?'สลับไปดู Mask (แก้เพิ่ม)':'สลับไปดู Preview';
  }
- r.moveBtn?.classList.toggle('active',move&&!cropMode);
+ r.moveBtn?.classList.toggle('active',move&&!cropMode&&!brushMode);
  for(let i=0;i<r.addFrameBtns.length;i++)r.addFrameBtns[i].classList.toggle('active',drawFrame);
  r.maskEditBtn?.classList.toggle('active',maskEdit&&!maskFreehand);
  r.freehandBtn?.classList.toggle('active',maskEdit&&maskFreehand);
+ r.brushBtn?.classList.toggle('active',brushMode);
  r.cropModeBtn?.classList.toggle('active',cropMode);
  r.viewport.classList.toggle('crosshair',drawFrame||maskEdit);
  r.viewport.classList.toggle('crop-active',cropMode);
@@ -1884,6 +2055,11 @@ function bars(){
   cropBar.inert=!cropMode;
   if(!cropMode)cropBar.classList.remove('visible');
   else scheduleCropBar();
+ }
+ if(brushBar){
+  brushBar.inert=!brushMode;
+  if(!brushMode)brushBar.classList.remove('visible');
+  else scheduleBrushBar();
  }
  if(!cropMode&&cropOverlay)cropOverlay.hidden=true;
  r.eraser.classList.toggle('active',erase);r.brush.classList.toggle('active',!erase);
@@ -2027,6 +2203,28 @@ async function applyTransformSnap(snap,toastMsg){
   origVersion++;origImgKey='';revision++;clearBitmapCache(key,n);
   refresh();info(toastMsg);return;
  }
+ if(snap.brushUndoPatchId){
+  const res=await api(key+'/page/'+n+'/brush-undo',{patch_id:snap.brushUndoPatchId});
+  if(res?.page)pages[n]=res.page;
+  clearBitmapCache(key,n);
+  revision++;
+  if(brushMode&&!maskEdit){
+   const c=$('paint');const ctx=getPaintCtx();
+   if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+  }
+  image();info(toastMsg);return;
+ }
+ if(snap.brushRedoPatchId){
+  const res=await api(key+'/page/'+n+'/brush-redo',{patch_id:snap.brushRedoPatchId});
+  if(res?.page)pages[n]=res.page;
+  clearBitmapCache(key,n);
+  revision++;
+  if(brushMode&&!maskEdit){
+   const c=$('paint');const ctx=getPaintCtx();
+   if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+  }
+  image();info(toastMsg);return;
+ }
  if(snap.restoreBubbles){
   const res=await api(key+'/page/'+n+'/restore_bubbles',{items:snap.restoreBubbles});
   pages[n]=res.page;
@@ -2130,14 +2328,16 @@ async function applyTransformSnap(snap,toastMsg){
  info(toastMsg)
 }
 async function performUndo(){
+ await brushWriteChain.catch(()=>{});
  const h=pageHistory();
- if(!h.undo.length){info('ไม่มีรายการปรับตำแหน่งให้ย้อนกลับ');return}
+ if(!h.undo.length){info('ไม่มีรายการให้ย้อนกลับ');return}
  const entry=h.undo.pop();
  h.redo.push(entry);
  lastArrowPush={time:0,id:''};
  await applyTransformSnap(entry.before,'Undo: ย้อน'+entry.label)
 }
 async function performRedo(){
+ await brushWriteChain.catch(()=>{});
  const h=pageHistory();
  if(!h.redo.length){info('ไม่มีรายการให้ทำซ้ำ (Redo)');return}
  const entry=h.redo.pop();
@@ -4073,19 +4273,20 @@ function sampleCanvasAt(clientX,clientY,clampToEdge=false){
  return {rgb:rgbArr,hex:rgbToHexUpper(rgbArr),ix:fx,iy:fy,buf};
 }
 function isColorPickContext(){
- return gradModalOpen||strokeModalOpen||outerGlowModalOpen||eyedropMode==='button';
+ return brushMode||gradModalOpen||strokeModalOpen||outerGlowModalOpen||eyedropMode==='button';
 }
 function isEyedropperActive(){
- return !maskEdit&&!spaceHeld&&!busy&&!!page()&&!!bubble()&&(eyedropMode==='button'||(altHeld&&isColorPickContext()));
+ return !maskEdit&&!spaceHeld&&!busy&&!!page()&&(brushMode||!!bubble())&&(eyedropMode==='button'||(altHeld&&isColorPickContext()));
 }
 function canUseAltEyedropper(targetNode){
- if(busy||maskEdit||spaceHeld||!page()||!bubble()||$('dialog').open)return false;
+ if(busy||maskEdit||spaceHeld||!page()||(!brushMode&&!bubble())||$('dialog').open)return false;
  if(!isColorPickContext())return false;
  if(targetNode&&targetNode.closest&&targetNode.closest('textarea,input[type=text],input[type=search],input[type=url]'))return false;
  return true;
 }
 function activeEyedropTarget(){
  if(eyedropMode==='button'&&eyedropTarget)return eyedropTarget;
+ if(brushMode)return 'brush';
  if(outerGlowModalOpen)return 'outer_glow';
  if(strokeModalOpen)return 'stroke';
  if(gradModalOpen)return 'gradient';
@@ -4093,20 +4294,27 @@ function activeEyedropTarget(){
  return lastColorTarget==='stroke'?'stroke':'text';
 }
 function eyedropTargetLabel(target){
+ if(target==='brush')return 'ดูดสี → แปรง Brush';
  if(target==='gradient')return 'ดูดสี → Gradient Stop '+(gradSelectedIdx+1);
  if(target==='outer_glow')return 'ดูดสี → Outer Glow';
  if(target==='stroke')return 'ดูดสี → Stroke';
  return 'ดูดสี → สีข้อความ';
 }
 function eyedropPickedNote(target,hex){
+ if(target==='brush')return 'ดูดสีเข้าแปรง Brush → '+hex;
  if(target==='gradient')return 'ดูดสี Gradient Stop '+(gradSelectedIdx+1)+' → '+hex;
  if(target==='outer_glow')return 'ดูดสี Outer Glow → '+hex;
  if(target==='stroke')return 'ดูดสี Stroke → '+hex;
  return 'ดูดสีข้อความ → '+hex;
 }
 function applyEyedropSample(target,hex,commit=false,flushNow=false){
+ if(!hex)return;
+ if(target==='brush'){
+  setBrushColor(hex,true);
+  return;
+ }
  const b=bubble();
- if(!b||!hex)return;
+ if(!b)return;
  if(target==='gradient'){
   if(gradModalOpen&&gradDraft)applyGradientStopColor(hex);
   return;
@@ -4141,6 +4349,7 @@ function syncEyedropperUi(){
   b.setAttribute('aria-pressed',on?'true':'false');
  });
  if(!active&&eyedropLoupe)eyedropLoupe.hidden=true;
+ if(brushMode)updateCursor();
 }
 function renderLoupeFrame(){
  eyedropFrame=0;
@@ -4324,6 +4533,7 @@ function enterMaskModeInstant(freehand=false){
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
@@ -4485,6 +4695,7 @@ async function runSfxMaskCurrentPage(){
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
@@ -4554,6 +4765,7 @@ async function runSfxCleanAllPages(){
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
@@ -4810,7 +5022,7 @@ function reflow(b,w,h){
  return result.join('\n')
 }
 function canUseAltDuplicate(){
- return move&&!maskEdit&&!cropMode&&!drawFrame&&!spaceHeld&&!isColorPickContext()&&!$('dialog').open&&!!page();
+ return move&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame&&!spaceHeld&&!isColorPickContext()&&!$('dialog').open&&!!page();
 }
 function syncAltDuplicateUi(){
  const on=altDupHeld&&canUseAltDuplicate();
@@ -4875,6 +5087,20 @@ $('viewport').onpointerdown=e=>{
    $('viewport').setPointerCapture(e.pointerId);return;
   }
   drag={kind:'pan',p:[e.clientX,e.clientY],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop};
+  $('viewport').setPointerCapture(e.pointerId);return;
+ }
+ if(brushMode&&!maskEdit&&!cropMode&&!drawFrame){
+  if(e.button!==0)return;
+  e.preventDefault();
+  const c=$('paint'), pg=page();
+  if(c&&pg&&(c.width!==pg.width||c.height!==pg.height)){c.width=pg.width;c.height=pg.height;c.style.opacity='1'}
+  const stRect=$('stage').getBoundingClientRect(),invZoom=1/zoom;
+  const pt=[(e.clientX-stRect.left)*invZoom,(e.clientY-stRect.top)*invZoom];
+  drag={kind:'brushPaint',points:[pt],size:brushSize,color:brushColor,stageLeft:stRect.left,stageTop:stRect.top,invZoom,lastDrawn:null};
+  pendingBrushPoints=[pt];
+  document.body.classList.add('brush-painting');
+  updateCursor(e,true);
+  scheduleBrushPaintFrame();
   $('viewport').setPointerCapture(e.pointerId);return;
  }
  if(maskEdit&&hasMaskTarget()&&!(samplingPixel&&!spaceHeld)&&!drawFrame){
@@ -5000,6 +5226,25 @@ $('viewport').onpointermove=e=>{
   }
   cropRect=[x1,y1,x2,y2];
   scheduleCropRender();
+  return;
+ }
+ if(drag?.kind==='brushPaint'){
+  cursorPoint=[e.clientX,e.clientY];
+  if(!cursorRafId)cursorRafId=requestAnimationFrame(syncCursorTransform);
+  const coalesced=e.getCoalescedEvents?.();
+  const list=(coalesced&&coalesced.length)?coalesced:[e];
+  let prev=drag.points[drag.points.length-1];
+  for(let i=0;i<list.length;i++){
+   const ev=list[i];
+   const nx=(ev.clientX-drag.stageLeft)*drag.invZoom;
+   const ny=(ev.clientY-drag.stageTop)*drag.invZoom;
+   if(prev&&Math.hypot(nx-prev[0],ny-prev[1])<0.75)continue;
+   const pt=[nx,ny];
+   drag.points.push(pt);
+   pendingBrushPoints.push(pt);
+   prev=pt;
+  }
+  if(pendingBrushPoints.length)scheduleBrushPaintFrame();
   return;
  }
  if(drag?.kind==='maskPaint'){
@@ -5191,6 +5436,53 @@ $('viewport').onpointerup=e=>{
   }else info('ลากกรอบให้กว้างและสูงอย่างน้อย 12 px')
   return
  }
+ if(d.kind==='brushPaint'){
+  flushPendingBrushPoints(d);
+  document.body.classList.remove('brush-painting');
+  const projKey=key, pageIdx=n, strokePoints=d.points, strokeSize=d.size, strokeColor=d.color;
+  brushInFlightWrites++;
+  brushWriteChain=brushWriteChain.catch(()=>{}).then(async()=>{
+   try{
+    const res=await api(projKey+'/page/'+pageIdx+'/brush-stroke',{
+     points:strokePoints,
+     size:strokeSize,
+     color:strokeColor,
+     hardness:100
+    },{timeoutMs:30000});
+    if(res&&res.applied&&key===projKey&&n===pageIdx){
+     pages[pageIdx]=res.page;
+     if(res.patch_id){
+      pushHistoryEntry(
+       {brushUndoPatchId:res.patch_id},
+       {brushRedoPatchId:res.patch_id},
+       'การระบายแปรง Brush'
+      );
+     }
+     clearBitmapCache(projKey,pageIdx);
+     revision++;
+     const artEl=$('art');
+     const clearAfterLoad=()=>{
+      if(brushInFlightWrites===0&&!drag){
+       const c=$('paint');
+       if(c&&brushMode&&!maskEdit){
+        const ctx=getPaintCtx();
+        if(ctx)ctx.clearRect(0,0,c.width,c.height);
+       }else if(c&&!maskEdit){
+        c.width=1;c.style.opacity='1';c.dataset.ready='';
+       }
+      }
+     };
+     if(artEl)artEl.addEventListener('load',clearAfterLoad,{once:true});
+     image();
+    }
+   }catch(err){
+    info(err?.message||'บันทึกเส้นแปรงไม่สำเร็จ','','error');
+   }finally{
+    brushInFlightWrites=Math.max(0,brushInFlightWrites-1);
+   }
+  });
+  return;
+ }
  if(d.kind==='maskPaint'){
   flushPendingMaskPoints(d);
   document.body.classList.remove('mask-painting');
@@ -5292,6 +5584,15 @@ $('viewport').onpointercancel=()=>{
   textBar?.classList.remove('dragging-hide');
   return;
  }
+ if(drag?.kind==='brushPaint'){
+  if(brushPaintRafId){cancelAnimationFrame(brushPaintRafId);brushPaintRafId=0}
+  pendingBrushPoints=[];
+  drag=null;
+  document.body.classList.remove('brush-painting');
+  const c=$('paint');const ctx=getPaintCtx();
+  if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+  return;
+ }
  if(drag?.kind==='maskPaint'){
   if(paintRafId){cancelAnimationFrame(paintRafId);paintRafId=0}
   pendingPoints=[];
@@ -5320,8 +5621,17 @@ $('viewport').addEventListener('wheel',e=>{
   e.stopPropagation();
   if(e.deltaY===0)return;
   scale(zoom*(e.deltaY>0?.9:1.1),e.clientX,e.clientY);
-  if(maskEdit)updateCursor(e);
+  if(maskEdit||brushMode)updateCursor(e);
   if(isEyedropperActive())scheduleLoupeUpdate();
+  return;
+ }
+ if(brushMode&&(e.ctrlKey||e.metaKey)){
+  e.preventDefault();
+  e.stopPropagation();
+  if(e.deltaY===0)return;
+  const step=brushSize>=40?5:2;
+  setBrushSize(brushSize+(e.deltaY>0?-step:step),true);
+  updateCursor(e);
   return;
  }
  if(maskEdit&&(e.ctrlKey||e.metaKey)){
@@ -6018,8 +6328,10 @@ const commands={
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
  sfxMaskPage:['✨ สแกน Mask SFX หน้านี้ (ตรวจก่อนคลีน)',runSfxMaskCurrentPage,''],
  sfxCleanAll:['✨ สแกน + คลีน SFX ทั้งตอนอัตโนมัติ',runSfxCleanAllPages,''],
- move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly()}},'V'],
- addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);const hadMove=move;move=false;drawFrame=!drawFrame;bars();if(hadMove)syncSelectionHandlesOnly();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'','','success')},'N'],
+ move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode){exitBrushMode(true,true);return}drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly()}},'V'],
+ addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode)exitBrushMode(false,true);const hadMove=move;move=false;drawFrame=!drawFrame;bars();if(hadMove)syncSelectionHandlesOnly();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'','','success')},'N'],
+ brushMode:['แปรงระบายสี Brush (Hardness 100% · Alt+คลิก ดูดสี · [/] ปรับขนาด)',startBrushMode,'B'],
+ brushDone:['ออกจากโหมด Brush กลับสู่โหมด Move',()=>exitBrushMode(true,false),'V'],
  deleteFrame:['ลบกรอบที่เลือก (รองรับ Multi-Select)',()=>{const ids=getSelectedIds();if(!ids.length){info('เลือกกรอบก่อนลบ');return}return deleteBubblesByIds(ids)},'Del'],
  rapidBubble:['RapidOCR ช่องนี้',()=>{if(!bubble()){info('เลือกกรอบข้อความก่อนอ่าน RapidOCR');return}return command('ocr_bubble',false,{lang:ocrLang})},''],
  applyPreset:['จัดฟอนต์ตามโปรไฟล์',applyFontPreset,''],
@@ -6270,7 +6582,7 @@ $('eraser').onclick=()=>{erase=true;bars()};
 $('radius').oninput=()=>{$('radiusValue').value=$('radius').value;updateCursor()};
 $('maskToggle').onclick=()=>{if(!hasMaskPreview)return;maskPreviewOn=!maskPreviewOn;if(!maskPreviewOn&&restoreLocalMaskDraft()){bars();updateCursor();return}image();bars()};
 const KEY_TO_CODE={
- v:'KeyV',m:'KeyM',j:'KeyJ','่':'KeyJ',n:'KeyN',c:'KeyC',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
+ v:'KeyV',b:'KeyB','ิ':'KeyB',m:'KeyM',j:'KeyJ','่':'KeyJ',n:'KeyN',c:'KeyC',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
  '0':'Digit0','1':'Digit1','2':'Digit2','3':'Digit3',
  '[':'BracketLeft',']':'BracketRight','=':'Equal','-':'Minus','+':'NumpadAdd',
  ' ':'Space',tab:'Tab',delete:'Delete',backspace:'Backspace',escape:'Escape',enter:'Enter',
@@ -6282,6 +6594,7 @@ const SINGLE_KEY_COMMANDS={
  Digit2:'batchMask',
  Digit3:'batchClean',
  KeyV:'move',
+ KeyB:'brushMode',
  KeyN:'addFrame',
  KeyM:'maskEdit',
  KeyJ:'freehandClean',
@@ -6339,6 +6652,7 @@ document.onkeydown=e=>{
  if($('dialog').open)return;
  if(code==='Escape'){
   if(cropMode){e.preventDefault();cancelCropMode();return}
+  if(brushMode){e.preventDefault();exitBrushMode(true,false);return}
   if(drawFrame){e.preventDefault();drawFrame=false;bars();draw();info('');return}
   if(maskEdit){e.preventDefault();run(()=>cancelMaskEdit());return}
  }
@@ -6368,6 +6682,12 @@ document.onkeydown=e=>{
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
  if(code==='Delete'&&!mod&&!e.altKey){if(!cropMode){e.preventDefault();run(commands.deleteFrame[1])}return}
+ if(brushMode&&!mod&&!e.altKey&&(code==='BracketLeft'||code==='BracketRight')){
+  e.preventDefault();
+  const step=(e.shiftKey?10:(brushSize>=40?5:2))*(code==='BracketLeft'?-1:1);
+  setBrushSize(brushSize+step,true);
+  return;
+ }
  if(maskEdit&&!mod&&!e.altKey&&(code==='BracketLeft'||code==='BracketRight')){
   e.preventDefault();
   const r=$('radius');
@@ -6435,6 +6755,7 @@ applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
  applyRotateGuidesSetting(savedRotGuides!=='0'&&savedRotGuides!=='false',false);
 }
 initSfxControls();
+initBrushControls();
 restorePanels();
 refresh();
 run(async()=>{await loadPresets();let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
@@ -6477,9 +6798,10 @@ document.addEventListener('keydown',e=>{
  if(code==='Space'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('dialog').open&&!!page()&&!isTypingField(e.target)&&!(e.target===document&&isTypingField(document.activeElement))){
   e.preventDefault();
   if(!spaceHeld){
-   if(maskEdit&&drag?.kind==='maskPaint'&&cursorPoint){
+   if((maskEdit&&drag?.kind==='maskPaint'||brushMode&&drag?.kind==='brushPaint')&&cursorPoint){
+    const wasMaskPaint=drag?.kind==='maskPaint';
     $('viewport').onpointerup(e);
-    drag={kind:'pan',p:[...cursorPoint],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop,viaSpace:true,fromMaskPaint:true};
+    drag={kind:'pan',p:[...cursorPoint],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop,viaSpace:true,fromMaskPaint:wasMaskPaint};
    }
    spaceHeld=true;
    if(eyedropLoupe)eyedropLoupe.hidden=true;

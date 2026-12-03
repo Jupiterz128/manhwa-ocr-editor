@@ -573,10 +573,11 @@ def _page_image_state_sig(page, view: str):
     patch_sig = tuple(
         (
             pt.get('bubble_id', ''),
+            pt.get('patch_id', ''),
             tuple(pt.get('box') or ()),
-            len(pt.get('image') or ''),
-            (pt.get('image') or '')[:24],
-            (pt.get('image') or '')[-24:],
+            len(pt.get('png') or pt.get('image') or ''),
+            (pt.get('png') or pt.get('image') or '')[:24],
+            (pt.get('png') or pt.get('image') or '')[-24:],
         )
         for pt in (page.clean_patches or ())
     )
@@ -1283,6 +1284,65 @@ def find(pages, n, bid):
 
 
 FREEHAND_MASK_ID = '__freehand__'
+brush_redo_store = {}
+MAX_BRUSH_REDO_CACHE = 120
+
+
+def _parse_brush_color(raw):
+    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        return [max(0, min(255, int(round(float(raw[i]))))) for i in range(3)]
+    if isinstance(raw, str):
+        s = raw.strip().lstrip('#')
+        if len(s) == 3:
+            s = ''.join(ch * 2 for ch in s)
+        if len(s) == 6:
+            return [int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)]
+    return [255, 255, 255]
+
+
+def _render_brush_stroke_patch(im_size, points, size, color_rgb):
+    w, h = im_size
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if not len(pts) or not np.all(np.isfinite(pts)):
+        raise ValueError('พิกัดเส้นแปรงไม่ถูกต้อง')
+    diam = max(1, min(200, int(round(float(size)))))
+    rad = max(0.5, diam / 2.0)
+    pad = int(math.ceil(rad)) + 4
+    lo = np.floor(pts.min(axis=0)).astype(int) - pad
+    hi = np.ceil(pts.max(axis=0)).astype(int) + pad + 1
+    x0 = max(0, min(w - 1, int(lo[0])))
+    y0 = max(0, min(h - 1, int(lo[1])))
+    x1 = max(x0 + 1, min(w, int(hi[0])))
+    y1 = max(y0 + 1, min(h, int(hi[1])))
+    bw, bh = x1 - x0, y1 - y0
+    if bw * bh > 12_000_000:
+        raise ValueError('เส้นแปรงยาวเกินขนาดสูงสุดในครั้งเดียว กรุณาลากสั้นลง')
+    mask = np.zeros((bh, bw), dtype=np.uint8)
+    local_pts = np.rint(pts - np.array([x0, y0], dtype=np.float64)).astype(np.int32)
+    # Hardness 100%: crisp opaque circular brush stroke with zero soft falloff
+    r_int = max(0, int(round(diam / 2.0)))
+    if len(local_pts) == 1:
+        if diam <= 1:
+            px, py = int(local_pts[0][0]), int(local_pts[0][1])
+            if 0 <= px < bw and 0 <= py < bh:
+                mask[py, px] = 255
+        else:
+            cv2.circle(mask, (int(local_pts[0][0]), int(local_pts[0][1])), max(1, r_int), 255, -1, lineType=cv2.LINE_8)
+    else:
+        cv2.polylines(mask, [local_pts], False, 255, thickness=diam, lineType=cv2.LINE_8)
+        if diam > 1:
+            for pt in (local_pts[0], local_pts[-1]):
+                cv2.circle(mask, (int(pt[0]), int(pt[1])), max(1, r_int), 255, -1, lineType=cv2.LINE_8)
+    if not np.any(mask):
+        return None
+    fill = np.empty((bh, bw, 3), dtype=np.uint8)
+    fill[:, :] = np.asarray(color_rgb, dtype=np.uint8)
+    patch = encode_patch([x0, y0, x1, y1], Image.fromarray(fill, mode='RGB'), mask, method='brush', bubble_id='')
+    patch['patch_id'] = uuid.uuid4().hex
+    patch['hardness'] = 100
+    patch['color'] = list(color_rgb)
+    patch['size'] = diam
+    return patch
 
 
 def _make_empty_freehand_region(source):
@@ -2339,6 +2399,79 @@ def _clean_freehand_clusters(cleaner, source_im, reg, *, method='lama', color=No
         last_method = chosen
         last_quality = quality
     return patches, last_method, last_quality
+
+
+@app.post('/api/{key}/page/{n}/brush-stroke')
+def brush_stroke_page(key: str, n: int, d: dict = None):
+    d = d or {}
+    points = d.get('points') or []
+    if not isinstance(points, list) or not points:
+        raise ValueError('ไม่มีจุดเส้นแปรงสำหรับบันทึก')
+    size = d.get('size', 24)
+    color_rgb = _parse_brush_color(d.get('color', '#ffffff'))
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        base = _page_clean_base_image(p)
+        patch = _render_brush_stroke_patch(base.size, points, size, color_rgb)
+        if patch is None:
+            return dict(page=summary(p), patch_id='', applied=False, note='เส้นแปรงอยู่นอกขอบภาพ')
+        p.clean_patches.append(patch)
+        save(key, '', pages, masks)
+        return dict(
+            page=summary(p),
+            patch_id=patch['patch_id'],
+            box=patch['box'],
+            applied=True,
+            note='ระบายสีเรียบร้อย',
+        )
+
+
+@app.post('/api/{key}/page/{n}/brush-undo')
+def brush_undo_page(key: str, n: int, d: dict = None):
+    d = d or {}
+    patch_id = str(d.get('patch_id') or '').strip()
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        target_idx = -1
+        if patch_id:
+            for idx in range(len(p.clean_patches) - 1, -1, -1):
+                if p.clean_patches[idx].get('patch_id') == patch_id:
+                    target_idx = idx
+                    break
+        else:
+            for idx in range(len(p.clean_patches) - 1, -1, -1):
+                if p.clean_patches[idx].get('method') == 'brush':
+                    target_idx = idx
+                    patch_id = str(p.clean_patches[idx].get('patch_id') or '')
+                    break
+        if target_idx < 0:
+            return dict(page=summary(p), removed=False, patch_id=patch_id, note='ไม่พบเส้นแปรงให้ย้อนกลับ')
+        removed_patch = p.clean_patches.pop(target_idx)
+        if patch_id:
+            brush_redo_store[(key, n, patch_id)] = copy.deepcopy(removed_patch)
+            while len(brush_redo_store) > MAX_BRUSH_REDO_CACHE:
+                brush_redo_store.pop(next(iter(brush_redo_store)))
+        save(key, '', pages, masks)
+        return dict(page=summary(p), removed=True, patch_id=patch_id, note='ย้อนเส้นแปรง Brush แล้ว')
+
+
+@app.post('/api/{key}/page/{n}/brush-redo')
+def brush_redo_page(key: str, n: int, d: dict = None):
+    d = d or {}
+    patch_id = str(d.get('patch_id') or '').strip()
+    if not patch_id:
+        raise ValueError('ไม่พบรหัสเส้นแปรงสำหรับทำซ้ำ')
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        cached = brush_redo_store.pop((key, n, patch_id), None)
+        if cached is None:
+            return dict(page=summary(p), restored=False, patch_id=patch_id, note='ไม่พบเส้นแปรงให้ทำซ้ำ')
+        p.clean_patches.append(copy.deepcopy(cached))
+        save(key, '', pages, masks)
+        return dict(page=summary(p), restored=True, patch_id=patch_id, note='ทำซ้ำเส้นแปรง Brush แล้ว')
 
 
 @app.post('/api/{key}/page/{n}/sfx-mask')
