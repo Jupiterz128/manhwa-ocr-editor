@@ -456,6 +456,16 @@ def _load_type_model(folder,weights_stamp,names_stamp,gpu=False):
     return session,inp,[name.strip() if name.strip() in _MODEL_TYPES else None for name in names]
 
 
+def _bubble_type_model_dir():
+    primary=presets_config_path().parent/'seg_models'/'bubble_type_v11'
+    if (primary/'weights.onnx').is_file() and (primary/'class_names.txt').is_file():
+        return primary
+    local=Path(__file__).resolve().parent/'seg_models'/'bubble_type_v11'
+    if (local/'weights.onnx').is_file() and (local/'class_names.txt').is_file():
+        return local
+    return primary
+
+
 class BubbleTypeDetector:
     """Keep detections for the current source page and reuse the RF-DETR session."""
     def __init__(self):
@@ -468,7 +478,7 @@ class BubbleTypeDetector:
         with self.lock:
             if image is not self.page or gpu!=getattr(self,'page_gpu',False):
                 try:
-                    folder=presets_config_path().parent/'seg_models'/'bubble_type_v11'
+                    folder=_bubble_type_model_dir()
                     model=_load_type_model(folder,(folder/'weights.onnx').stat().st_mtime_ns,
                                            (folder/'class_names.txt').stat().st_mtime_ns,gpu)
                     self.page_gpu=gpu
@@ -481,7 +491,7 @@ class BubbleTypeDetector:
             return self.detections
 
     def signature(self):
-        folder=presets_config_path().parent/'seg_models'/'bubble_type_v11'
+        folder=_bubble_type_model_dir()
         try:
             return folder,(folder/'weights.onnx').stat().st_mtime_ns,(folder/'class_names.txt').stat().st_mtime_ns
         except OSError:
@@ -539,6 +549,75 @@ class BubbleTypeDetector:
 
 
 _BUBBLE_TYPE_DETECTOR=BubbleTypeDetector()
+
+
+def protected_bubble_boxes(bubbles):
+    """Collect image-space boxes for existing speech/text bubbles that SFX cleaning must never overwrite."""
+    out=[]
+    for b in (bubbles or ()):
+        if b is None:
+            continue
+        tl=getattr(b,'text_layer',None) or {}
+        has_text=bool(
+            str(getattr(b,'translation','') or '').strip()
+            or str(getattr(b,'text','') or '').strip()
+            or str(tl.get('text','') or '').strip()
+        )
+        frame_type=str(getattr(b,'frame_type','') or '').strip().lower()
+        if not has_text and frame_type in ('', 'sfx', 'floating'):
+            continue
+        for raw in (getattr(b,'box',None), tl.get('editor_box'), tl.get('box')):
+            if isinstance(raw,(list,tuple)) and len(raw)==4:
+                try:
+                    x0,y0,x1,y1=[float(v) for v in raw]
+                except (TypeError,ValueError):
+                    continue
+                x0,x1=sorted((x0,x1))
+                y0,y1=sorted((y0,y1))
+                if x1-x0>=4 and y1-y0>=4:
+                    out.append([int(round(x0)),int(round(y0)),int(round(x1)),int(round(y1))])
+    return out
+
+
+def detect_sfx_boxes(image, bubbles=None, *, include_floating=False, score_threshold=0.35, gpu=False, detector=None):
+    """Detect SFX (and optionally OT/ST floating text) via 12-class RF-DETR with speech-bubble overlap protection."""
+    det=detector or _BUBBLE_TYPE_DETECTOR
+    rows=det.scan(image,gpu=gpu)
+    if not rows and getattr(det,'last_error',None):
+        raise RuntimeError(f'ไม่สามารถโหลดโมเดลตรวจจับ SFX (bubble_type_v11/weights.onnx): {det.last_error}')
+    allowed={'SFX','OT','ST'} if include_floating else {'SFX'}
+    w,h=image.size
+    protected=protected_bubble_boxes(bubbles)
+    results=[]
+    for raw_box,score,category in (rows or ()):
+        cat=str(category or '').strip()
+        if cat not in allowed or float(score)<float(score_threshold):
+            continue
+        rx,ry,rw,rh=[float(v) for v in raw_box]
+        x0=max(0,min(w-1,int(round(rx))))
+        y0=max(0,min(h-1,int(round(ry))))
+        x1=max(0,min(w,int(round(rx+rw))))
+        y1=max(0,min(h,int(round(ry+rh))))
+        if x1-x0<8 or y1-y0<8:
+            continue
+        s_area=float((x1-x0)*(y1-y0))
+        blocked=False
+        for px0,py0,px1,py1 in protected:
+            ix=max(0,min(x1,px1)-max(x0,px0))
+            iy=max(0,min(y1,py1)-max(y0,py0))
+            if ix<=0 or iy<=0:
+                continue
+            inter=float(ix*iy)
+            p_area=float(max(1,(px1-px0)*(py1-py0)))
+            iou=inter/max(1.0,s_area+p_area-inter)
+            if (inter/s_area)>=0.25 or (inter/p_area)>=0.25 or iou>=0.15:
+                blocked=True
+                break
+        if blocked:
+            continue
+        results.append({'box':[x0,y0,x1,y1],'score':round(float(score),4),'label':cat})
+    results.sort(key=lambda item:(item['box'][1],item['box'][0]))
+    return results
 
 
 def classify_bubble_type(image,bubble,gpu=False,*,refresh=False):

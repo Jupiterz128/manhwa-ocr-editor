@@ -1039,3 +1039,128 @@ def export_cleaned(original, patches, destination):
     destination=Path(destination)
     image=compose_page(original,patches)
     with destination.open('xb') as stream:image.save(stream,format='PNG')
+
+
+def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None):
+    """Build a page-sized uint8 mask hugging SFX glyphs and dilated outward to cover Outer Glow."""
+    w,h=image.size
+    full_mask=np.zeros((h,w),dtype=np.uint8)
+    if not sfx_boxes:
+        return full_mask
+    glow_px=max(0,min(24,int(round(glow_expand_px))))
+    rgb_im=image.convert('RGB')
+    for raw in sfx_boxes:
+        if not raw or len(raw)!=4:
+            continue
+        x0,x1=sorted((int(round(raw[0])),int(round(raw[2]))))
+        y0,y1=sorted((int(round(raw[1])),int(round(raw[3]))))
+        x0=max(0,min(w-1,x0));y0=max(0,min(h-1,y0))
+        x1=max(0,min(w,x1));y1=max(0,min(h,y1))
+        bw,bh=x1-x0,y1-y0
+        if bw<4 or bh<4:
+            continue
+        pad=max(24,glow_px+16)
+        rx0,ry0=max(0,x0-pad),max(0,y0-pad)
+        rx1,ry1=min(w,x1+pad),min(h,y1+pad)
+        crop=np.asarray(rgb_im.crop((rx0,ry0,rx1,ry1)))
+        gray=cv2.cvtColor(crop,cv2.COLOR_RGB2GRAY)
+        rh,rw=gray.shape[:2]
+        lx0,ly0,lx1,ly1=x0-rx0,y0-ry0,x1-rx0,y1-ry0
+        box_mask=np.zeros((rh,rw),dtype=np.uint8)
+        box_mask[ly0:ly1,lx0:lx1]=255
+        ring=(cv2.dilate(box_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(15,15)))>0)&(box_mask==0)
+        if np.count_nonzero(ring)<32:
+            eroded=cv2.erode(box_mask,np.ones((5,5),np.uint8))
+            ring=(box_mask>0)&(eroded==0)
+        fg=np.zeros((rh,rw),dtype=np.uint8)
+        if np.count_nonzero(ring)>=8:
+            ring_pts=crop[ring]
+            bg_med=np.median(ring_pts,axis=0).astype(np.float32)
+            bg_spread=float(np.percentile(np.max(np.abs(ring_pts.astype(np.float32)-bg_med),axis=1),80))
+            d_col=np.max(np.abs(crop.astype(np.float32)-bg_med),axis=2)
+            fg_col=d_col>=max(28.0,bg_spread*1.25)
+        else:
+            fg_col=np.zeros((rh,rw),dtype=bool)
+        kw=max(15,min(35,(max(8,min(bw,bh))//3)*2+1))
+        k_el=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(kw,kw))
+        fg_stroke=(cv2.morphologyEx(gray,cv2.MORPH_TOPHAT,k_el)>=28)|(cv2.morphologyEx(gray,cv2.MORPH_BLACKHAT,k_el)>=28)
+        raw_fg=((fg_col|fg_stroke)&(box_mask>0)).astype(np.uint8)*255
+        if np.any(raw_fg):
+            num,labels,stats,_=cv2.connectedComponentsWithStats(raw_fg)
+            for idx in range(1,num):
+                if stats[idx,cv2.CC_STAT_AREA]>=9:
+                    fg[labels==idx]=255
+        if np.any(fg):
+            fg=cv2.morphologyEx(fg,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)))
+            fg=cv2.dilate(fg,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)))
+            fg=cv2.bitwise_and(fg,box_mask)
+        min_area=max(16,int(bw*bh*0.05))
+        if np.count_nonzero(fg)<min_area:
+            grad=cv2.morphologyEx(gray,cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8))
+            edge_fg=((grad>=26)&(box_mask>0)).astype(np.uint8)*255
+            if np.any(edge_fg):
+                edge_fg=cv2.morphologyEx(edge_fg,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(7,7)))
+                edge_fg=cv2.bitwise_and(edge_fg,box_mask)
+            fg=edge_fg if np.count_nonzero(edge_fg)>=min_area else box_mask.copy()
+        if glow_px>0:
+            k=2*glow_px+1
+            expanded=cv2.dilate(fg,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k)))
+        else:
+            expanded=fg
+        full_mask[ry0:ry1,rx0:rx1]=cv2.bitwise_or(full_mask[ry0:ry1,rx0:rx1],expanded)
+    for pbox in (protected_boxes or ()):
+        if not pbox or len(pbox)!=4:
+            continue
+        px0,px1=sorted((int(round(pbox[0])),int(round(pbox[2]))))
+        py0,py1=sorted((int(round(pbox[1])),int(round(pbox[3]))))
+        px0=max(0,min(w,px0));py0=max(0,min(h,py0))
+        px1=max(0,min(w,px1));py1=max(0,min(h,py1))
+        if px1>px0 and py1>py0:
+            full_mask[py0:py1,px0:px1]=0
+    return full_mask
+
+
+def split_mask_cluster_boxes(mask, *, merge_gap=64, max_cluster_span=480):
+    """Group nonzero mask components into compact bounding boxes for crisp native-res LaMa cleaning."""
+    binary=(mask>0).astype(np.uint8)
+    if not np.any(binary):
+        return []
+    num,_,stats,_=cv2.connectedComponentsWithStats(binary)
+    boxes=[]
+    for idx in range(1,num):
+        x=int(stats[idx,cv2.CC_STAT_LEFT])
+        y=int(stats[idx,cv2.CC_STAT_TOP])
+        bw=int(stats[idx,cv2.CC_STAT_WIDTH])
+        bh=int(stats[idx,cv2.CC_STAT_HEIGHT])
+        if bw>0 and bh>0:
+            boxes.append([x,y,x+bw,y+bh])
+    if not boxes:
+        return []
+    boxes.sort(key=lambda b:(b[1],b[0]))
+    merged=True
+    while merged and len(boxes)>1:
+        merged=False
+        out=[]
+        used=[False]*len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            cur=list(boxes[i])
+            used[i]=True
+            for j in range(i+1,len(boxes)):
+                if used[j]:
+                    continue
+                b=boxes[j]
+                overlaps=not (b[2]<cur[0] or b[0]>cur[2] or b[3]<cur[1] or b[1]>cur[3])
+                close=not (b[2]+merge_gap<cur[0] or b[0]-merge_gap>cur[2] or b[3]+merge_gap<cur[1] or b[1]-merge_gap>cur[3])
+                if not close:
+                    continue
+                cand=[min(cur[0],b[0]),min(cur[1],b[1]),max(cur[2],b[2]),max(cur[3],b[3])]
+                if overlaps or max(cand[2]-cand[0],cand[3]-cand[1])<=max_cluster_span:
+                    cur=cand
+                    used[j]=True
+                    merged=True
+            out.append(cur)
+        boxes=out
+    boxes.sort(key=lambda b:(b[1],b[0]))
+    return boxes

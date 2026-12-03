@@ -31,7 +31,7 @@ import manhwa_ocr as core
 import psd_import
 from sound_effects import SoundEffects
 sounds=SoundEffects()
-from bubble_cleaner import auto_region, Cleaner, CleanRegion, compose_page, prepare_region, encode_region, decode_region, encode_patch, decode_patch
+from bubble_cleaner import auto_region, build_sfx_mask, Cleaner, CleanRegion, compose_page, prepare_region, encode_region, decode_region, encode_patch, decode_patch, split_mask_cluster_boxes
 from clean_quality import clean_checked, quality_note
 from text_layout import (
     DEFAULT_FONT_PRESETS,
@@ -44,12 +44,14 @@ from text_layout import (
     all_font_choices,
     classify_bubble_type,
     detect_and_parse_translations,
+    detect_sfx_boxes,
     export_source_script,
     layout_text,
     load_custom_fonts,
     load_font_presets,
     normalize_font_choice,
     normalize_preset_font,
+    protected_bubble_boxes,
     remove_custom_font,
     resolve_font,
     save_font_presets,
@@ -1452,8 +1454,14 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
     elif view == 'mask_preview' and bid in (FREEHAND_MASK_ID, ''):
         base = _page_clean_image(page)
         sess = mask_sessions.get((key, n, FREEHAND_MASK_ID))
+        preview_patches = sess.get('preview_patches') if sess else None
         preview_patch = sess.get('preview_patch') if sess else None
-        im = compose_page(base, [preview_patch]) if preview_patch else base
+        if preview_patches:
+            im = compose_page(base, preview_patches)
+        elif preview_patch:
+            im = compose_page(base, [preview_patch])
+        else:
+            im = base
     elif view in ('mask_base','mask_alpha','mask_draft') and bid:
         clean_src = _page_clean_base_image(page)
         other = [pt for pt in page.clean_patches if pt.get('bubble_id') != bid]
@@ -2259,6 +2267,194 @@ MASK_ACTIONS = {
 }
 
 
+def _parse_glow_expand_px(raw, default=10):
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        val = default
+    return max(0, min(24, val))
+
+
+def _make_region_from_full_mask(source, full_mask, pad=48):
+    ys, xs = np.nonzero(full_mask)
+    if not len(xs):
+        return None
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(source.width, int(xs.max()) + 1 + pad)
+    y1 = min(source.height, int(ys.max()) + 1 + pad)
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    sub_mask = (full_mask[y0:y0 + bh, x0:x0 + bw] > 0).astype(np.uint8) * 255
+    return CleanRegion(
+        box=[x0, y0, x0 + bw, y0 + bh],
+        image=source.crop((x0, y0, x0 + bw, y0 + bh)),
+        mask=sub_mask,
+        safe=np.full((bh, bw), 255, dtype=np.uint8),
+        boundary_found=False,
+        manual_edited=True,
+    )
+
+
+def _clean_freehand_clusters(cleaner, source_im, reg, *, method='lama', color=None, cancel=None):
+    rx0, ry0, rx1, ry1 = reg.box
+    clusters = split_mask_cluster_boxes(reg.mask) if max(rx1 - rx0, ry1 - ry0) > 480 else []
+    if len(clusters) <= 1:
+        repaired, mask, chosen, quality = clean_checked(
+            cleaner, reg, method=method, color=color, cancel=cancel, reader=None
+        )
+        patch = encode_patch(reg.box, repaired, mask, chosen, '')
+        patch['quality'] = quality
+        return [patch], chosen, quality
+    working = source_im.convert('RGB').copy()
+    patches = []
+    last_method = method
+    last_quality = {}
+    for cx0, cy0, cx1, cy1 in clusters:
+        px0, py0, px1, py1 = rx0 + cx0, ry0 + cy0, rx0 + cx1, ry0 + cy1
+        bx0 = max(0, px0 - 96)
+        by0 = max(0, py0 - 96)
+        bx1 = min(working.width, px1 + 96)
+        by1 = min(working.height, py1 + 96)
+        bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+        sub_mask = np.zeros((bh, bw), dtype=np.uint8)
+        lx0, ly0 = px0 - bx0, py0 - by0
+        sub_mask[ly0:ly0 + (cy1 - cy0), lx0:lx0 + (cx1 - cx0)] = reg.mask[cy0:cy1, cx0:cx1]
+        if not np.any(sub_mask):
+            continue
+        sub_reg = CleanRegion(
+            box=[bx0, by0, bx0 + bw, by0 + bh],
+            image=working.crop((bx0, by0, bx0 + bw, by0 + bh)),
+            mask=sub_mask,
+            safe=np.full((bh, bw), 255, dtype=np.uint8),
+            boundary_found=False,
+            manual_edited=True,
+        )
+        repaired, mask, chosen, quality = clean_checked(
+            cleaner, sub_reg, method=method, color=color, cancel=cancel, reader=None
+        )
+        pt = encode_patch(sub_reg.box, repaired, mask, chosen, '')
+        pt['quality'] = quality
+        patches.append(pt)
+        working = compose_page(working, [pt])
+        last_method = chosen
+        last_quality = quality
+    return patches, last_method, last_quality
+
+
+@app.post('/api/{key}/page/{n}/sfx-mask')
+def sfx_mask_page(key: str, n: int, d: dict = None):
+    d = d or {}
+    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 10))
+    include_floating = bool(d.get('include_floating', False))
+    with lock:
+        pages, _ = load(key)
+        p, _ = find(pages, n, None)
+        clean_im = _page_clean_image(p)
+        hits = detect_sfx_boxes(clean_im, p.bubbles, include_floating=include_floating)
+        if not hits:
+            return dict(
+                count=0,
+                boxes=[],
+                has_mask=False,
+                freehand=False,
+                page=summary(p),
+                glow_expand_px=glow_px,
+                include_floating=include_floating,
+                note='ไม่พบเอฟเฟกต์ (SFX) บนหน้านี้',
+            )
+        full_mask = build_sfx_mask(
+            clean_im,
+            [h['box'] for h in hits],
+            glow_expand_px=glow_px,
+            protected_boxes=protected_bubble_boxes(p.bubbles),
+        )
+        reg = _make_region_from_full_mask(clean_im, full_mask, pad=48)
+        if reg is None or not np.any(reg.mask):
+            return dict(
+                count=0,
+                boxes=[],
+                has_mask=False,
+                freehand=False,
+                page=summary(p),
+                glow_expand_px=glow_px,
+                include_floating=include_floating,
+                note='ไม่พบพื้นที่เอฟเฟกต์ (SFX) ที่ปลอดภัยสำหรับคลีนบนหน้านี้',
+            )
+        skey = (key, n, FREEHAND_MASK_ID)
+        mask_sessions[skey] = {
+            'region': reg,
+            'source': clean_im.copy(),
+            'undo': [],
+            'preview_patch': None,
+            'preview_patches': None,
+            'freehand': True,
+            'has_strokes': True,
+            'session_token': d.get('session_token'),
+        }
+        return dict(
+            count=len(hits),
+            boxes=[h['box'] for h in hits],
+            has_mask=True,
+            freehand=True,
+            page=summary(p),
+            glow_expand_px=glow_px,
+            include_floating=include_floating,
+            note=f'พบเอฟเฟกต์ (SFX) {len(hits)} จุด (ขยายขอบ Glow +{glow_px}px) — ใช้แปรง +/- แต่งเพิ่มแล้วกด Enter หรือ ตกลง เพื่อคลีน',
+        )
+
+
+@app.post('/api/{key}/sfx-clean-all')
+def sfx_clean_all(key: str, d: dict = None):
+    d = d or {}
+    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 10))
+    include_floating = bool(d.get('include_floating', False))
+    with lock:
+        pages, masks = load(key)
+        cleaner = get_cleaner()
+        total_sfx = 0
+        cleaned_pages = 0
+        page_counts = []
+        for idx, p in enumerate(pages):
+            clean_im = _page_clean_image(p)
+            hits = detect_sfx_boxes(clean_im, p.bubbles, include_floating=include_floating)
+            if not hits:
+                page_counts.append(0)
+                continue
+            full_mask = build_sfx_mask(
+                clean_im,
+                [h['box'] for h in hits],
+                glow_expand_px=glow_px,
+                protected_boxes=protected_bubble_boxes(p.bubbles),
+            )
+            reg = _make_region_from_full_mask(clean_im, full_mask, pad=48)
+            if reg is None or not np.any(reg.mask):
+                page_counts.append(0)
+                continue
+            patches, _, _ = _clean_freehand_clusters(cleaner, clean_im, reg, method='lama', cancel=None)
+            for pt in patches:
+                pt['bubble_id'] = ''
+                p.clean_patches.append(pt)
+            mask_sessions.pop((key, idx, FREEHAND_MASK_ID), None)
+            total_sfx += len(hits)
+            cleaned_pages += 1
+            page_counts.append(len(hits))
+        if total_sfx > 0:
+            save(key, '', pages, masks)
+            note = f'คลีนเอฟเฟกต์ (SFX) สำเร็จ {total_sfx} จุด ใน {cleaned_pages}/{len(pages)} หน้า (ขยายขอบ Glow +{glow_px}px)'
+        else:
+            note = 'ไม่พบเอฟเฟกต์ (SFX) ที่ต้องคลีนในโปรเจกต์นี้'
+        return dict(
+            pages=[summary(p) for p in pages],
+            total_sfx=total_sfx,
+            cleaned_pages=cleaned_pages,
+            total_pages=len(pages),
+            page_counts=page_counts,
+            glow_expand_px=glow_px,
+            include_floating=include_floating,
+            note=note,
+        )
+
+
 @app.post('/api/{key}/page/{n}/{action}')
 def action(key: str, n: int, action: str, d: dict):
     with lock:
@@ -2302,6 +2498,7 @@ def action(key: str, n: int, action: str, d: dict):
                     del sess['undo'][:-50]
                     _paint_on_region(reg, st_item['points'], st_item['radius'], erase=bool(st_item.get('erase')), source=sess['source'])
             sess['preview_patch']=None
+            sess['preview_patches']=None
             return dict(has_preview=False,note='ปรับมาสก์แล้ว')
         pages, masks = load(key)
         lookup_bid = None if (is_freehand or action == 'mask_cancel') else effective_bid
@@ -2643,8 +2840,9 @@ def action(key: str, n: int, action: str, d: dict):
             )
         elif action == 'mask_undo' and is_freehand:
             sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
-            had_preview = sess.get('preview_patch') is not None
+            had_preview = sess.get('preview_patch') is not None or bool(sess.get('preview_patches'))
             sess['preview_patch'] = None
+            sess['preview_patches'] = None
             if sess['undo']:
                 prev_reg, prev_has_strokes = sess['undo'].pop()
                 sess['region'] = prev_reg
@@ -2665,15 +2863,15 @@ def action(key: str, n: int, action: str, d: dict):
             if action == 'mask_inpaint' or d.get('engine') == 'diffusion':
                 from diffusion_cleaner import repair
                 repaired, mask = repair(reg, cleaner, sess['source'])
+                sess['preview_patches'] = None
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', '')
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
-            repaired, mask, method, quality = clean_checked(
-                cleaner, reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel, reader=None
+            patches, method, quality = _clean_freehand_clusters(
+                cleaner, sess['source'], reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel
             )
-            patch = encode_patch(reg.box, repaired, mask, method, '')
-            patch['quality'] = quality
-            sess['preview_patch'] = patch
+            sess['preview_patches'] = patches
+            sess['preview_patch'] = patches[0] if len(patches) == 1 else None
             return dict(
                 page=summary(p),
                 has_preview=True,
@@ -2688,18 +2886,20 @@ def action(key: str, n: int, action: str, d: dict):
             if not sess.get('has_strokes') or not np.any(reg.mask):
                 mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
                 return dict(page=summary(p), has_preview=False, note='ยังไม่ได้ระบายจุดที่จะคลีน')
-            patch = sess.get('preview_patch')
-            if patch is None:
-                cleaner = get_cleaner()
-                repaired, mask, method, quality = clean_checked(
-                    cleaner, reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel, reader=None
-                )
-                patch = encode_patch(reg.box, repaired, mask, method, '')
-                patch['quality'] = quality
+            preview_patches = sess.get('preview_patches')
+            preview_patch = sess.get('preview_patch')
+            if preview_patches:
+                patches = [copy.deepcopy(pt) for pt in preview_patches]
+            elif preview_patch is not None:
+                patches = [copy.deepcopy(preview_patch)]
             else:
-                patch = copy.deepcopy(patch)
-                patch['bubble_id'] = ''
-            p.clean_patches.append(patch)
+                cleaner = get_cleaner()
+                patches, _, _ = _clean_freehand_clusters(
+                    cleaner, sess['source'], reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel
+                )
+            for pt in patches:
+                pt['bubble_id'] = ''
+                p.clean_patches.append(pt)
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
             note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
         elif action == 'mask_cancel' and is_freehand:
