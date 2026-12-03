@@ -198,8 +198,16 @@ class ColorOverlayUnitTests(unittest.TestCase):
             'function loadStyleLibrary(',
             'function applyLibraryStyle(',
             'function applyLibrarySwatch(',
+            'function buildStyleTooltip(',
+            "tile.className='lib-style-tile'",
         ):
             self.assertIn(token, js, f'Missing token in web/studio.js: {token}')
+        self.assertNotIn("'กข!'", js, 'Old text preview กข! should be replaced by Color Swatch Tile')
+
+        css = (root / 'web' / 'studio.css').read_text(encoding='utf-8')
+        for token in ('.lib-style-tile', 'background:#0b0e15', 'border-radius:6px'):
+            self.assertIn(token, css, f'Missing token in web/studio.css: {token}')
+        self.assertNotIn('.lib-style-preview>.txt-fill', css)
 
     def test_sqlite_json_mtp_and_batch_edit_persistence_for_color_overlay(self):
         im = Image.new('RGB', (480, 320), 'white')
@@ -632,6 +640,129 @@ class ColorOverlayAndLibraryBrowserTests(unittest.TestCase):
                             page.wait_for_timeout(100)
 
                             self.assertEqual(page.locator('#libStyleGrid .lib-style-card').count(), 2)
+
+                            # Verify Photoshop-style Color Swatch Tile replaces 'กข!' on saved cards + tooltip shows hex codes
+                            swatch_check = page.evaluate("""() => {
+                                const cards = Array.from(document.querySelectorAll('#libStyleGrid .lib-style-card'));
+                                const c0 = cards[0];
+                                const pv = c0.querySelector('.lib-style-preview');
+                                const tile = c0.querySelector('.lib-style-tile');
+                                const pvStyle = getComputedStyle(pv);
+                                const tileStyle = getComputedStyle(tile);
+
+                                // Also verify all 4 Photoshop stacking modes directly via renderStylePreviewBox + buildStyleTooltip
+                                const probe = (st) => {
+                                    const box = document.createElement('div');
+                                    box.className = 'lib-style-preview';
+                                    document.body.appendChild(box);
+                                    renderStylePreviewBox(box, st);
+                                    const t = box.querySelector('.lib-style-tile');
+                                    const cs = getComputedStyle(t);
+                                    const res = {
+                                        text: box.textContent,
+                                        fillMode: t.dataset.fillMode,
+                                        bgColor: cs.backgroundColor,
+                                        bgImage: cs.backgroundImage,
+                                        borderWidth: cs.borderTopWidth,
+                                        borderColor: cs.borderTopColor,
+                                        boxShadow: cs.boxShadow,
+                                        animationName: cs.animationName,
+                                        tooltip: buildStyleTooltip(st, 'Demo'),
+                                    };
+                                    box.remove();
+                                    return res;
+                                };
+
+                                return {
+                                    anyOldText: cards.some(c => c.querySelector('.lib-style-preview').textContent.includes('กข!')),
+                                    card0PreviewText: pv.textContent.trim(),
+                                    card0Title: c0.title,
+                                    stageBg: pvStyle.backgroundColor,
+                                    stagePad: parseFloat(pvStyle.paddingTop),
+                                    tileHeight: tile.getBoundingClientRect().height,
+                                    tileRadius: parseFloat(tileStyle.borderTopLeftRadius),
+                                    tileFillMode: tile.dataset.fillMode,
+                                    tileBgImage: tileStyle.backgroundImage,
+                                    tileBorderWidth: tileStyle.borderTopWidth,
+                                    tileBorderColor: tileStyle.borderTopColor,
+                                    tileBoxShadow: tileStyle.boxShadow,
+                                    tileAnim: tileStyle.animationName,
+                                    probeCo100: probe({
+                                        name: 'CO100',
+                                        include_fx: true,
+                                        color: [255, 255, 255],
+                                        color_overlay: { enabled: true, color: '#ef4444', blend_mode: 'normal', opacity: 100 },
+                                        gradient: { enabled: true, stops: [{ pos: 0, color: '#0000FF' }, { pos: 100, color: '#00FF00' }], angle: 90, reverse: false },
+                                        stroke: { enabled: true, color: [255, 255, 0], size: 4, opacity: 100 },
+                                        outer_glow: { enabled: true, color: '#38bdf8', opacity: 100, spread: 10, size: 12 },
+                                    }),
+                                    probeGradOnly: probe({
+                                        name: 'GradOnly',
+                                        include_fx: true,
+                                        color: [255, 255, 255],
+                                        color_overlay: { enabled: false },
+                                        gradient: { enabled: true, stops: [{ pos: 0, color: '#FF0000' }, { pos: 100, color: '#0000FF' }], angle: 45, reverse: true, scale: 100, opacity: 100, style: 'linear', blend_mode: 'normal' },
+                                        stroke: { enabled: false },
+                                        outer_glow: { enabled: false },
+                                    }),
+                                    probeSolidOnly: probe({
+                                        name: 'SolidOnly',
+                                        include_fx: true,
+                                        color: [250, 204, 21],
+                                        color_overlay: { enabled: false },
+                                        gradient: { enabled: false },
+                                        stroke: { enabled: false },
+                                        outer_glow: { enabled: false },
+                                    }),
+                                };
+                            }""")
+                            self.assertFalse(swatch_check['anyOldText'], 'Old กข! preview must not appear')
+                            self.assertEqual(swatch_check['card0PreviewText'], '')
+                            self.assertEqual(swatch_check['stageBg'], 'rgb(11, 14, 21)')
+                            self.assertGreaterEqual(swatch_check['stagePad'], 5.0)
+                            self.assertGreaterEqual(swatch_check['tileHeight'], 36.0)
+                            self.assertAlmostEqual(swatch_check['tileRadius'], 6.0, delta=0.5)
+                            self.assertEqual(swatch_check['tileFillMode'], 'color-overlay-gradient')
+                            self.assertIn('linear-gradient(', swatch_check['tileBgImage'])
+                            self.assertEqual(swatch_check['tileBorderWidth'], '2px')
+                            self.assertEqual(swatch_check['tileBorderColor'], 'rgb(15, 23, 42)')
+                            self.assertIn('0, 229, 255', swatch_check['tileBoxShadow'])
+                            self.assertIn('10px', swatch_check['tileBoxShadow'])
+                            self.assertEqual(swatch_check['tileAnim'], 'none')
+                            self.assertIn('#20E060', swatch_check['card0Title'])
+                            self.assertIn('#FFF000→#FF3C00', swatch_check['card0Title'])
+                            self.assertIn('#0F172A', swatch_check['card0Title'])
+                            self.assertIn('#00E5FF', swatch_check['card0Title'])
+
+                            # Verify 100% Normal Color Overlay covers Gradient with solid Color Overlay + Stroke + Outer Glow
+                            p_co = swatch_check['probeCo100']
+                            self.assertEqual(p_co['text'], '')
+                            self.assertEqual(p_co['fillMode'], 'color-overlay')
+                            self.assertEqual(p_co['bgColor'], 'rgb(239, 68, 68)')
+                            self.assertEqual(p_co['bgImage'], 'none')
+                            self.assertEqual(p_co['borderWidth'], '2px')
+                            self.assertEqual(p_co['borderColor'], 'rgb(255, 255, 0)')
+                            self.assertIn('56, 189, 248', p_co['boxShadow'])
+                            self.assertEqual(p_co['animationName'], 'none')
+                            self.assertIn('#EF4444', p_co['tooltip'])
+                            self.assertIn('#FFFF00', p_co['tooltip'])
+                            self.assertIn('#38BDF8', p_co['tooltip'])
+
+                            # Verify Gradient-only tile uses linear-gradient with angle & reverse
+                            p_gr = swatch_check['probeGradOnly']
+                            self.assertEqual(p_gr['fillMode'], 'gradient')
+                            self.assertIn('linear-gradient(45deg,', p_gr['bgImage'])
+                            self.assertLess(p_gr['bgImage'].index('rgb(0, 0, 255)'), p_gr['bgImage'].index('rgb(255, 0, 0)'))
+                            self.assertEqual(p_gr['boxShadow'], 'none')
+                            self.assertIn('#0000FF→#FF0000', p_gr['tooltip'])
+
+                            # Verify Solid base text color tile
+                            p_so = swatch_check['probeSolidOnly']
+                            self.assertEqual(p_so['fillMode'], 'solid')
+                            self.assertEqual(p_so['bgColor'], 'rgb(250, 204, 21)')
+                            self.assertEqual(p_so['bgImage'], 'none')
+                            self.assertEqual(p_so['boxShadow'], 'none')
+                            self.assertIn('#FACC15', p_so['tooltip'])
 
                             # Save a swatch from B02 (Color Overlay #20E060)
                             with page.expect_response(lambda r: '/api/library/swatches' in r.url and r.ok):

@@ -448,8 +448,12 @@ if errorlevel 1 (
 )
 
 .\\.venv\\Scripts\\python.exe "web_api.py"
-if errorlevel 1 pause
-exit /b %ERRORLEVEL%
+set "APP_EXIT=%ERRORLEVEL%"
+if errorlevel 1 (
+  pause
+  exit /b %APP_EXIT%
+)
+exit /b 0
 """
 
 QUICKSTART_TXT = """1. แตกไฟล์ ZIP ทั้งหมดลงโฟลเดอร์ใหม่ (แนะนำโฟลเดอร์ภาษาอังกฤษ เช่น D:\\ManhwaOCR) แล้วดับเบิลคลิก "ติดตั้งครั้งแรก.bat" (โปรแกรมจะสร้าง .venv และเลือกติดตั้งรุ่น GPU หรือ CPU ให้อัตโนมัติ ไม่ต้องลง Python เอง)

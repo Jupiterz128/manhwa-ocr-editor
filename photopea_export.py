@@ -1,8 +1,10 @@
 """Reusable Chromium exporter for editable Photopea PSD documents."""
+import atexit
 import json
 import os
 import secrets
 import shutil
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -439,6 +441,108 @@ def _job_doc_dimensions(job):
     return 0, 0
 
 
+_ACTIVE_SESSIONS: set['PhotopeaSession'] = set()
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _extract_driver_proc(pw_cm=None, playwright_obj=None):
+    """Best-effort lookup of Playwright's Node.js driver subprocess handle."""
+    if pw_cm is not None:
+        client = getattr(pw_cm, '_client', None)
+        transport = getattr(client, '_transport', None)
+        proc = getattr(transport, '_proc', None)
+        if proc is not None:
+            return proc
+    if playwright_obj is not None:
+        impl = getattr(playwright_obj, '_impl_obj', None)
+        conn = getattr(impl, '_connection', None)
+        transport = getattr(conn, '_transport', None)
+        proc = getattr(transport, '_proc', None)
+        if proc is not None:
+            return proc
+    return None
+
+
+def _proc_is_alive(proc) -> bool:
+    if proc is None:
+        return False
+    if getattr(proc, 'returncode', None) is not None:
+        return False
+    poll = getattr(proc, 'poll', None)
+    if callable(poll):
+        try:
+            return poll() is None
+        except Exception:
+            return False
+    pid = getattr(proc, 'pid', None)
+    if not pid:
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not handle:
+                return False
+            try:
+                res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                return res == 0x00000102  # WAIT_TIMEOUT -> still running
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_tree(proc) -> None:
+    """Terminate a stray Playwright driver/browser process tree cleanly without popping a console window."""
+    if proc is None:
+        return
+    pid = getattr(proc, 'pid', None)
+    if pid and os.name == 'nt':
+        try:
+            subprocess.run(
+                ['taskkill', '/PID', str(int(pid)), '/T', '/F'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except Exception:
+            pass
+    for meth in ('terminate', 'kill'):
+        fn = getattr(proc, meth, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+            if not _proc_is_alive(proc):
+                break
+
+
+def close_all_sessions() -> int:
+    """Close every active PhotopeaSession cleanly (safe from any thread or atexit)."""
+    with _SESSIONS_LOCK:
+        sessions = list(_ACTIVE_SESSIONS)
+    closed = 0
+    for sess in sessions:
+        try:
+            sess.close()
+            closed += 1
+        except Exception:
+            pass
+    return closed
+
+
+atexit.register(close_all_sessions)
+
+
 class PhotopeaSession:
     """Reusable headless Playwright Chromium session driving Photopea's Live Messaging API."""
 
@@ -447,12 +551,16 @@ class PhotopeaSession:
         self.headless=headless
         self.timeout_ms=int(timeout_ms)
         self.disable_webgl=bool(disable_webgl)
+        self._pw_cm=None
         self._playwright=None
+        self._driver_proc=None
+        self._owner_thread_id=None
         self._browser=None
         self._context=None
         self._page=None
         self._server=None
         self._server_thread=None
+        self._close_lock=threading.Lock()
         self.loaded_fonts: set[str] = set()
         self.fonts_dir = Path(fonts_dir) if fonts_dir else None
         self._custom_fonts = None
@@ -506,7 +614,12 @@ class PhotopeaSession:
                 '.venv\\Scripts\\python.exe -m pip install playwright && '
                 '.venv\\Scripts\\python.exe -m playwright install chromium'
             ) from exc
-        self._playwright=sync_playwright().start()
+        self._owner_thread_id=threading.get_ident()
+        self._pw_cm=sync_playwright()
+        self._playwright=self._pw_cm.start()
+        self._driver_proc=_extract_driver_proc(self._pw_cm,self._playwright)
+        with _SESSIONS_LOCK:
+            _ACTIVE_SESSIONS.add(self)
         try:
             self._browser=self._launch_browser()
             self._context=self._browser.new_context(viewport={'width':1280,'height':800})
@@ -543,20 +656,38 @@ class PhotopeaSession:
         return False
 
     def close(self):
-        for obj,method in ((self._context,'close'),(self._browser,'close'),(self._playwright,'stop')):
-            if obj is not None:
-                try:getattr(obj,method)()
-                except Exception:pass
-        self._page=self._context=self._browser=self._playwright=None
-        if self._server is not None:
-            if self._server_thread and self._server_thread.is_alive():
-                self._server.shutdown()
-                self._server_thread.join()
-            self._server.server_close()
-            self._server=self._server_thread=None
-        self.loaded_fonts.clear()
-        self._font_alerts = 0
-        self._page_errors.clear()
+        with self._close_lock:
+            with _SESSIONS_LOCK:
+                _ACTIVE_SESSIONS.discard(self)
+            on_owner=(self._owner_thread_id is None or threading.get_ident()==self._owner_thread_id)
+            proc=self._driver_proc or _extract_driver_proc(self._pw_cm,self._playwright)
+            if on_owner:
+                for obj,method in ((self._page,'close'),(self._context,'close'),(self._browser,'close'),(self._playwright,'stop')):
+                    if obj is not None:
+                        try:getattr(obj,method)()
+                        except Exception:pass
+            self._page=self._context=self._browser=self._playwright=self._pw_cm=None
+            self._owner_thread_id=None
+            if proc is not None and _proc_is_alive(proc):
+                _terminate_process_tree(proc)
+            self._driver_proc=None
+            if self._server is not None:
+                srv=self._server
+                srv_thread=self._server_thread
+                self._server=self._server_thread=None
+                try:
+                    if srv_thread and srv_thread.is_alive():
+                        srv.shutdown()
+                        srv_thread.join(timeout=2.0)
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+            self.loaded_fonts.clear()
+            self._font_alerts = 0
+            self._page_errors.clear()
 
     def _on_console(self,msg):
         txt=msg.text or ''

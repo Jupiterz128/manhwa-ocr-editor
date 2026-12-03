@@ -7224,7 +7224,8 @@ const commands={
  right:['พับ/กาง แผงขวา (Inspector)',()=>side('right'),']'],
  settings:['ตั้งค่า (Gemini API Key / ขนาด UI / อัปเดตโปรแกรม)',()=>openSettingsModal(false),''],
  updateModal:['ตรวจสอบ / อัปเดตโปรแกรม (Code-Only Update)',()=>openUpdateModal(),''],
- export:['ส่งออก PSD / MTP',exportModal,''],
+ export:['ส่งออก PSD / MTP',()=>exportModal('all'),''],
+ exportCurrentPage:['ส่งออก PSD เฉพาะหน้านี้',()=>exportModal('current'),''],
  openPsd:['เปิดไฟล์ .psd (เดี่ยว / หลายหน้า)',openPsdFiles,''],
  openPsdFolder:['เปิดโฟลเดอร์ .psd',openPsdFolder,''],
  open:['เปิดโปรเจกต์',projectList,''],
@@ -7357,20 +7358,30 @@ async function openTxtModal(){
  m.append(bar,area,importBtn,status);
  await loadExport()
 }
-async function exportModal(){
+async function exportModal(defaultScope='all'){
  if(!key)return;await flush();
  let m=modal('ส่งออกโปรเจกต์');
  const lastDir=localStorage.getItem('studio-export-dir')||'';
+ const curIdx=Math.max(0,Math.min(Math.max(0,pages.length-1),Number.isInteger(n)?n:0));
+ const curNum=curIdx+1;
+ const totalPages=pages.length||1;
+ const initScope=(defaultScope==='current')?'current':'all';
  m.insertAdjacentHTML('beforeend',
   '<label>โฟลเดอร์ปลายทาง</label>'
   +'<div class="export-dir-row"><input id="exportDir" readonly placeholder="โฟลเดอร์โปรเจกต์ (กดเลือกโฟลเดอร์เพื่อเปลี่ยน)"><button type="button" id="pickExportDir">📂 เลือกโฟลเดอร์…</button></div>'
   +'<label>Backend<select id="backend"><option value="photopea">Photopea Headless</option><option value="photoshop">Adobe Photoshop</option></select></label>'
   +'<label>รูปแบบ<select id="format"><option value="psd">PSD</option><option value="mtp">MTP</option><option value="all">PSD + MTP</option></select></label>'
+  +'<label>ขอบเขต<select id="exportScope">'
+  +'<option value="current">เฉพาะหน้านี้ (หน้า '+curNum+')</option>'
+  +'<option value="all">ทุกหน้าในโปรเจกต์ ('+totalPages+' หน้า)</option>'
+  +'</select></label>'
   +'<label><input type="checkbox" id="fxOn" checked> แนบ Live Layer Style</label>'
   +'<label><input type="checkbox" id="drive"> อัปโหลด Google Drive</label>'
   +'<progress max="100" value="0"></progress><output id="exportStatus" aria-live="polite"></output><div id="exportResult"></div>'
  );
  $('exportDir').value=lastDir;
+ $('exportScope').value=initScope;
+ if(initScope==='current')$('format').value='psd';
  $('pickExportDir').onclick=()=>run(async()=>{
   submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังเลือกโฟลเดอร์…';try{
   const res=await api('pick-folder',{title:'เลือกโฟลเดอร์ปลายทางสำหรับ Export PSD / MTP',initial_dir:$('exportDir').value});
@@ -7379,12 +7390,14 @@ async function exportModal(){
  });
  let bar=m.querySelector('progress'),outBox=$('exportResult');
  let submit=btn('ส่งออก',async()=>{
-  submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังส่งออก...';$('close').disabled=true;$('dialog').oncancel=e=>e.preventDefault();$('pickExportDir').disabled=true;outBox.replaceChildren();bar.value=0;const status=$('exportStatus');status.textContent='0% · กำลังเตรียมส่งออก';
+  submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังส่งออก...';$('close').disabled=true;$('dialog').oncancel=e=>e.preventDefault();$('pickExportDir').disabled=true;outBox.replaceChildren();bar.value=0;const status=$('exportStatus');status.className='';status.textContent='0% · กำลังเตรียมส่งออก';
   const fmtLabel=($('format')?.value||'psd').toUpperCase();
-  const loadSeq=info('กำลังส่งออก '+fmtLabel+'…','','loading');
+  const scopeVal=$('exportScope')?.value==='current'?'current':'all';
+  const scopeLabel=scopeVal==='current'?(' เฉพาะหน้า '+curNum):'';
+  const loadSeq=info('กำลังส่งออก '+fmtLabel+scopeLabel+'…','','loading');
   try{
    const dest=$('exportDir').value.trim();
-   const j=await api(key+'/export',{backend:$('backend').value,format:$('format').value,fx:$('fxOn').checked,drive:$('drive').checked,destination:dest});
+   const j=await api(key+'/export',{backend:$('backend').value,format:$('format').value,scope:scopeVal,page_index:curIdx,fx:$('fxOn').checked,drive:$('drive').checked,destination:dest});
    while(true){
     let r=await api('jobs/'+j+'/progress');bar.value=r.value;status.textContent=r.value+'% · '+(r.status||'กำลังประมวลผล');
     if(r.done){
@@ -7392,10 +7405,12 @@ async function exportModal(){
      if(r.error){status.textContent='ส่งออกไม่สำเร็จ';outBox.append(el('p',r.error));info(r.error,'','error')}
      else{
       const target=(r.paths&&r.paths[0])||r.folder;
-      status.textContent='✓ 100% · ส่งออกสำเร็จ';status.className='export-ok';outBox.append(el('p',r.folder));
+      const fileSummary=Array.isArray(r.files)&&r.files.length===1?r.files[0]:(Array.isArray(r.files)&&r.files.length>1?(r.files.length+' ไฟล์'):'');
+      status.textContent='✓ 100% · '+(r.status||(fileSummary?'ส่งออกสำเร็จ: '+fileSummary:'ส่งออกสำเร็จ'));
+      status.className='export-ok';outBox.append(el('p',r.folder));
       let openBtn=btn('📂 เปิดโฟลเดอร์',()=>api('reveal',{path:target}));openBtn.className='btn-reveal';
       outBox.append(openBtn);
-      info('ส่งออกสำเร็จ: '+r.folder,target,'success')
+      info('ส่งออกสำเร็จ: '+(fileSummary?fileSummary+' · ':'')+r.folder,target,'success')
      }
      break
     }
@@ -7404,6 +7419,7 @@ async function exportModal(){
   }catch(e){status.textContent='ส่งออกไม่สำเร็จ · '+e.message;info('ส่งออกไม่สำเร็จ: '+(e?.message||'เกิดข้อผิดพลาด'),'','error');throw e}finally{$('close').disabled=false;$('dialog').oncancel=null;submit.disabled=false;submit.classList.remove('working');submit.textContent='ส่งออก';if($('pickExportDir'))$('pickExportDir').disabled=false;clearLoadingNotice(loadSeq)}
  });
  submit.className='primary';
+ submit.id='exportSubmitBtn';
  m.append(submit)
 }
 document.onclick=e=>{
@@ -7636,73 +7652,113 @@ async function loadStyleLibrary(force=false){
  renderStyleLibrary();
  return styleLibrary;
 }
-function renderStylePreviewBox(box,st,scale=0.55){
+function buildStyleTooltip(st,folderLabel=''){
+ const parts=[];
+ if(st.include_fx){
+  const baseRgb=Array.isArray(st.color)&&st.color.length===3?st.color:[255,255,255];
+  const baseHex=rgbToHexUpper(baseRgb);
+  const s=normalizeStroke(st.stroke);
+  const g=normalizeGradient(st.gradient);
+  const co=normalizeColorOverlay(st.color_overlay);
+  const og=normalizeOuterGlow(st.outer_glow);
+  const gradStops=(g.reverse?[...g.stops].reverse():g.stops).map(x=>rgbToHexUpper(hexToRgb(x.color)));
+  const coOpaqueNormal=co.enabled&&co.opacity>=100&&co.blend_mode==='normal';
+  if(coOpaqueNormal){
+   parts.push('สีหลัก: '+co.color.toUpperCase()+' (Color Overlay)');
+  }else if(co.enabled&&co.opacity>0){
+   const coDesc=co.color.toUpperCase()+' ('+co.opacity+'%'+(co.blend_mode!=='normal'?' '+co.blend_mode:'')+')';
+   if(g.enabled){
+    parts.push('สีหลัก: '+coDesc+' + ไล่สี '+gradStops.join('→'));
+   }else{
+    parts.push('สีหลัก: '+coDesc+' บน '+baseHex);
+   }
+  }else if(g.enabled){
+   parts.push('สีหลัก: ไล่สี '+gradStops.join('→'));
+  }else{
+   parts.push('สีหลัก: '+baseHex);
+  }
+  if(s.enabled&&s.opacity>0){
+   parts.push('ขอบ: '+rgbToHexUpper(s.color)+' ('+s.size+'px)');
+  }
+  if(og.enabled&&og.opacity>0&&og.size>0){
+   parts.push('แสง: '+og.color.toUpperCase());
+  }
+ }
+ if(st.include_font&&st.font_choice)parts.push('ฟอนต์: '+st.font_choice);
+ if(st.include_frame_type&&st.frame_type)parts.push('กรอบ: '+(FRAME_SHORT[st.frame_type]||st.frame_type));
+ const head=st.name+(folderLabel?' ['+folderLabel+']':'');
+ const detail=parts.length?(' · '+parts.join(' · ')):'';
+ return head+detail+' (คลิกเพื่อแปะ · คลิกขวาหรือ × เพื่อลบ)';
+}
+function renderStylePreviewBox(box,st){
  if(!box)return;
  box.replaceChildren();
- const glowEl=el('span','กข!'), strokeEl=el('span','กข!'), fillEl=el('span','กข!');
- glowEl.className='txt-glow';glowEl.setAttribute('aria-hidden','true');
- strokeEl.className='txt-stroke';strokeEl.setAttribute('aria-hidden','true');
- fillEl.className='txt-fill';
- const fontFam=(st.include_font&&st.font_choice)?family(st.font_choice):'';
- if(fontFam){
-  glowEl.style.fontFamily=fontFam;
-  strokeEl.style.fontFamily=fontFam;
-  fillEl.style.fontFamily=fontFam;
- }
+ const tile=el('div');
+ tile.className='lib-style-tile';
+ tile.setAttribute('aria-hidden','true');
  if(st.include_fx){
   const baseRgb=Array.isArray(st.color)&&st.color.length===3?st.color:[255,255,255];
   const s=normalizeStroke(st.stroke);
   const g=normalizeGradient(st.gradient);
   const co=normalizeColorOverlay(st.color_overlay);
   const og=normalizeOuterGlow(st.outer_glow);
-  if(g.enabled){
-   fillEl.style.backgroundImage=buildCssGradient(g,baseRgb,co);
-   fillEl.style.backgroundClip='text';
-   fillEl.style.webkitBackgroundClip='text';
-   fillEl.style.webkitTextFillColor='transparent';
+  const coOpaqueNormal=co.enabled&&co.opacity>=100&&co.blend_mode==='normal';
+  if(coOpaqueNormal){
+   tile.style.backgroundColor=co.color;
+   tile.dataset.fillMode='color-overlay';
+   tile.dataset.fillColor=co.color;
+  }else if(g.enabled){
+   tile.style.backgroundImage=buildCssGradient(g,baseRgb,co);
+   tile.dataset.fillMode=(co.enabled&&co.opacity>0)?'color-overlay-gradient':'gradient';
   }else if(co.enabled&&co.opacity>0){
-   fillEl.style.color=rgb(blendRgb(baseRgb,hexToRgb(co.color),co.blend_mode,co.opacity));
+   const mixed=blendRgb(baseRgb,hexToRgb(co.color),co.blend_mode,co.opacity);
+   const mixedHex=rgb(mixed);
+   tile.style.backgroundColor=mixedHex;
+   tile.dataset.fillMode='color-overlay-blend';
+   tile.dataset.fillColor=mixedHex;
   }else{
-   fillEl.style.color=rgb(baseRgb);
+   const baseHex=rgb(baseRgb);
+   tile.style.backgroundColor=baseHex;
+   tile.dataset.fillMode='solid';
+   tile.dataset.fillColor=baseHex;
   }
-  if(s.enabled){
-   const colStr=rgb(s.color);
-   const sw=Math.max(1,s.size*scale);
-   strokeEl.hidden=false;
-   strokeEl.style.opacity=String(s.opacity/100);
-   strokeEl.style.mixBlendMode=s.blend_mode.toLowerCase();
-   strokeEl.style.color=colStr;
-   strokeEl.style.webkitTextFillColor=s.position==='outside'?colStr:'transparent';
-   strokeEl.style.webkitTextStroke=(s.position==='outside'?(2*sw):sw).toFixed(2)+'px '+colStr;
-   strokeEl.style.paintOrder='stroke fill';
-   strokeEl.style.zIndex=s.position==='outside'?'1':'3';
+  if(s.enabled&&s.opacity>0){
+   const bw=s.size>=7?3:2;
+   const sc=s.opacity<100
+    ? ('rgba('+s.color[0]+','+s.color[1]+','+s.color[2]+','+(s.opacity/100).toFixed(2)+')')
+    : rgb(s.color);
+   tile.style.border=bw+'px solid '+sc;
+   tile.dataset.strokeColor=rgb(s.color);
   }else{
-   strokeEl.hidden=true;
+   tile.dataset.strokeColor='';
   }
   if(og.enabled&&og.opacity>0&&og.size>0){
-   const gSize=Math.min(18,Math.max(1.5,og.size*scale));
-   const spreadFrac=og.spread/100;
-   const coreSpread=gSize*spreadFrac*0.6;
-   const blurPx=Math.max(0.8,gSize*(1-spreadFrac*0.65)*0.55);
-   glowEl.hidden=false;
-   glowEl.style.opacity=String(og.opacity/100);
-   glowEl.style.mixBlendMode=og.blend_mode==='linear_dodge'?'plus-lighter':og.blend_mode;
-   glowEl.style.color=og.color;
-   glowEl.style.webkitTextFillColor=og.color;
-   if(coreSpread>0.1){
-    glowEl.style.webkitTextStroke=(2*coreSpread).toFixed(2)+'px '+og.color;
-    glowEl.style.paintOrder='stroke fill';
-   }
-   glowEl.style.filter='blur('+blurPx.toFixed(2)+'px)';
+   const ogRgb=hexToRgb(og.color);
+   const ogCol=og.opacity<100
+    ? ('rgba('+ogRgb[0]+','+ogRgb[1]+','+ogRgb[2]+','+(og.opacity/100).toFixed(2)+')')
+    : og.color;
+   tile.style.boxShadow='0 0 10px '+ogCol;
+   tile.dataset.glowColor=og.color;
   }else{
-   glowEl.hidden=true;
+   tile.dataset.glowColor='';
   }
  }else{
-  fillEl.style.color='#f4f5f7';
-  strokeEl.hidden=true;
-  glowEl.hidden=true;
+  tile.classList.add('is-no-fx');
+  tile.dataset.fillMode='none';
+  tile.dataset.strokeColor='';
+  tile.dataset.glowColor='';
+  if(st.include_font&&st.font_choice){
+   const lbl=el('span','Aa');
+   lbl.className='lib-tile-nofx-label';
+   lbl.style.fontFamily=family(st.font_choice);
+   tile.append(lbl);
+  }else if(st.include_frame_type&&st.frame_type){
+   const lbl=el('span',FRAME_SHORT[st.frame_type]||st.frame_type);
+   lbl.className='lib-tile-nofx-label';
+   tile.append(lbl);
+  }
  }
- box.append(glowEl,strokeEl,fillEl);
+ box.append(tile);
 }
 function renderStyleLibrary(){
  const sel=$('libFolderSelect'), delFBtn=$('libDelFolderBtn');
@@ -7738,13 +7794,9 @@ function renderStyleLibrary(){
     card.setAttribute('role','button');
     card.setAttribute('tabindex','0');
     const folderLabel=st.folder_id?(folderById.get(st.folder_id)||''):'';
-    const parts=[];
-    if(st.include_fx)parts.push('สี+fx');
-    if(st.include_font&&st.font_choice)parts.push('ฟอนต์: '+st.font_choice);
-    if(st.include_frame_type&&st.frame_type)parts.push('กรอบ: '+(FRAME_SHORT[st.frame_type]||st.frame_type));
-    card.title=st.name+(folderLabel?' ['+folderLabel+']':'')+' · '+parts.join(' · ')+' (คลิกเพื่อแปะ · คลิกขวาหรือ × เพื่อลบ)';
+    card.title=buildStyleTooltip(st,folderLabel);
     const pv=el('div');pv.className='lib-style-preview';
-    renderStylePreviewBox(pv,st,0.55);
+    renderStylePreviewBox(pv,st);
     const nm=el('div',st.name);nm.className='lib-style-name';
     const badges=el('div');badges.className='lib-style-badges';
     if(st.include_fx){const b=el('span','fx');b.className='lib-badge b-fx';badges.append(b)}
@@ -7908,7 +7960,7 @@ function openSaveStyleModal(){
    include_fx:optFx.cb.checked,
    include_font:optFont.cb.checked,
    include_frame_type:optFrame.cb.checked
-  },0.72);
+  });
  };
  optFx.cb.onchange=refreshModalPreview;
  optFont.cb.onchange=refreshModalPreview;

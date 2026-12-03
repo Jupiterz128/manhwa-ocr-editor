@@ -982,6 +982,12 @@ def _schedule_graceful_shutdown_for_update(
         exit_timer.name = 'manhwa-update-force-exit'
         exit_timer.start()
 
+        try:
+            from photopea_export import close_all_sessions
+            close_all_sessions()
+        except Exception:
+            pass
+
         win = main_window
         if win is not None:
             try:
@@ -3661,6 +3667,23 @@ def export(key: str, d: dict):
     fmt = d.get('format', 'psd')
     if fmt not in ('psd', 'mtp', 'all') or d.get('backend') not in ('photoshop', 'photopea'):
         raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
+    scope = str(d.get('scope') or 'all').strip().lower()
+    if scope not in ('all', 'current'):
+        raise ValueError('ขอบเขตการส่งออกไม่ถูกต้อง')
+    if not pages:
+        raise ValueError('ไม่มีหน้าการ์ตูนในโปรเจกต์สำหรับส่งออก')
+    if scope == 'current':
+        raw_idx = d.get('page_index', 0)
+        try:
+            page_index = int(raw_idx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('เลขหน้าที่ต้องการส่งออกไม่ถูกต้อง') from exc
+        if page_index < 0 or page_index >= len(pages):
+            raise ValueError(f'ไม่พบหน้า {page_index + 1} ในโปรเจกต์นี้')
+        export_items = [(page_index + 1, pages[page_index])]
+    else:
+        export_items = list(enumerate(pages, 1))
+    export_pages = [p for _, p in export_items]
     job = uuid.uuid4().hex
     dest_dir = str(d.get('destination') or '').strip()
     if dest_dir:
@@ -3672,7 +3695,16 @@ def export(key: str, d: dict):
     stem = Path(project_name(key)).stem or 'project'
     active_preset = project_font_preset(key)
     preset_map = load_font_presets().get(active_preset) or DEFAULT_FONT_PRESETS['1. มังฮวาเกาหลี']
-    progress = jobs[job] = dict(done=False, value=0, status='กำลังเตรียมไฟล์', files=[], paths=[], folder=str(folder))
+    progress = jobs[job] = dict(
+        done=False,
+        value=0,
+        status='กำลังเตรียมไฟล์',
+        files=[],
+        paths=[],
+        folder=str(folder),
+        scope=scope,
+        page_index=export_items[0][0] - 1 if scope == 'current' else None,
+    )
 
     def run():
         try:
@@ -3681,7 +3713,7 @@ def export(key: str, d: dict):
             files = []
             use_photopea = fmt != 'mtp' and d['backend'] == 'photopea'
             page_dims = []
-            for p in pages:
+            for p in export_pages:
                 try:
                     with Image.open(p.path) as pim:
                         page_dims.append((int(pim.width), int(pim.height)))
@@ -3696,8 +3728,9 @@ def export(key: str, d: dict):
                 if use_photopea
                 else nullcontext()
             )
+            total_export = len(export_items)
             with session_ctx as session:
-                for i, p in enumerate(pages, 1):
+                for step_idx, (page_num, p) in enumerate(export_items, 1):
                     for b in p.bubbles:
                         if not d.get('fx', True) and b.text_layer:
                             b.text_layer.update(effects())
@@ -3705,25 +3738,34 @@ def export(key: str, d: dict):
                         visible = copy.copy(p)
                         visible.bubbles = [b for b in p.bubbles if not (b.text_layer or {}).get('hidden')]
                         src_psd = str(getattr(p, 'source_psd_path', '') or '')
-                        out_stem = Path(src_psd).stem if src_psd else f'{i:02}'
+                        out_stem = Path(src_psd).stem if src_psd else f'{page_num:02}'
                         out = _unique_path(folder, out_stem, '.psd')
-                        pw, ph = page_dims[i - 1]
-                        if max(pw, ph) > TALL_IMAGE_THRESHOLD:
-                            progress['status']=f'กำลังส่งออกหน้ายาว {i}/{len(pages)} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
+                        pw, ph = page_dims[step_idx - 1]
+                        if scope == 'current':
+                            if max(pw, ph) > TALL_IMAGE_THRESHOLD:
+                                progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
+                            else:
+                                progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({out.name}) ผ่าน {d["backend"]}…'
+                        elif max(pw, ph) > TALL_IMAGE_THRESHOLD:
+                            progress['status'] = f'กำลังส่งออกหน้ายาว {step_idx}/{total_export} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
                         else:
-                            progress['status']=f'กำลังส่งออกหน้า {i}/{len(pages)} ผ่าน {d["backend"]}…'
+                            progress['status'] = f'กำลังส่งออกหน้า {step_idx}/{total_export} ผ่าน {d["backend"]}…'
                         started = perf_counter()
                         export_psd(_page_original_image(p), visible, out, backend=d['backend'], session=session)
-                        print(f'Exported {out.name} ({perf_counter()-started:.2f}s)',flush=True)
+                        print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
                         files.append(out)
-                    if fmt!='mtp':progress['value']=int(i*(80 if fmt=='all' else 95)/len(pages))
+                    if fmt != 'mtp':
+                        progress['value'] = int(step_idx * (80 if fmt == 'all' else 95) / total_export)
             if fmt != 'psd':
-                out = _unique_path(folder, stem if dest_dir else 'project', '.mtp')
-                progress['status']='กำลังบันทึก MTP…'
+                mtp_stem = (f'{stem}_page{export_items[0][0]:02}' if scope == 'current' else stem) if dest_dir else (f'project_page{export_items[0][0]:02}' if scope == 'current' else 'project')
+                out = _unique_path(folder, mtp_stem, '.mtp')
+                progress['status'] = 'กำลังบันทึก MTP…'
                 def update_mtp(event):
-                    if event[0]=='progress':progress['value']=int(float(event[1])*.95) if fmt=='mtp' else 80+int(float(event[1])*.15)
-                    elif event[0]=='log':progress['status']=str(event[1])
-                core.write_mtp(out,pages,preset_map,cancel,update_mtp)
+                    if event[0] == 'progress':
+                        progress['value'] = int(float(event[1]) * .95) if fmt == 'mtp' else 80 + int(float(event[1]) * .15)
+                    elif event[0] == 'log':
+                        progress['status'] = str(event[1])
+                core.write_mtp(out, export_pages, preset_map, cancel, update_mtp)
                 try:
                     mtp_obj = json.loads(out.read_text(encoding='utf-8-sig'))
                     mtp_obj.setdefault('appSettings', {})['studioFontPreset'] = active_preset
@@ -3736,12 +3778,19 @@ def export(key: str, d: dict):
             if d.get('drive'):
                 import gdrive_sync as drive
 
-                dest = drive.create_job_subfolder(drive.PSD_OUTPUT_FOLDER_ID, Path(pages[0].path).stem)
+                dest = drive.create_job_subfolder(drive.PSD_OUTPUT_FOLDER_ID, Path(export_pages[0].path).stem)
                 for f in files:
-                    progress['status']='กำลังอัปโหลด '+f.name
+                    progress['status'] = 'กำลังอัปโหลด ' + f.name
                     drive.upload_file_to_folder(f, dest)
-            progress.update(value=100,status='ส่งออกสำเร็จ')
-            if fmt!='mtp':sounds.play('psd')
+            if len(files) == 1:
+                done_status = f'ส่งออกสำเร็จ: {files[0].name}'
+            elif len(files) > 1:
+                done_status = f'ส่งออกสำเร็จ ({len(files)} ไฟล์)'
+            else:
+                done_status = 'ส่งออกสำเร็จ'
+            progress.update(value=100, status=done_status)
+            if fmt != 'mtp':
+                sounds.play('psd')
         except Exception as exc:
             progress['error'] = str(exc)
         finally:
@@ -3769,6 +3818,53 @@ def download(job: str, name: str):
 app.mount('/', StaticFiles(directory=WEB, html=True), name='studio')
 
 
+def _shutdown_desktop_app(
+    server=None,
+    server_thread=None,
+    *,
+    close_sessions=None,
+    exit_fn=None,
+    join_timeout: float = 1.5,
+):
+    """Cleanly close Photopea/Playwright sessions, stop uvicorn, and exit Python without leaving cmd open."""
+    global main_window, _active_server
+    main_window = None
+    _active_server = None
+    if close_sessions is None:
+        try:
+            from photopea_export import close_all_sessions
+            close_sessions = close_all_sessions
+        except Exception:
+            close_sessions = None
+    if close_sessions is not None:
+        try:
+            close_sessions()
+        except Exception:
+            pass
+    if server is not None:
+        try:
+            server.should_exit = True
+        except Exception:
+            pass
+        try:
+            server.force_exit = True
+        except Exception:
+            pass
+    if server_thread is not None and getattr(server_thread, 'is_alive', lambda: False)():
+        try:
+            server_thread.join(max(0.0, float(join_timeout)))
+        except Exception:
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    if exit_fn is not None:
+        exit_fn(0)
+
+
 def main():
     with closing(socket.socket()) as sock:
         sock.bind(('127.0.0.1', 0))
@@ -3785,6 +3881,8 @@ def main():
             time.sleep(0.03)
         if not server.started:
             raise RuntimeError('เปิดบริการ localhost ไม่สำเร็จ')
+        desktop_closed = False
+        fallback_timer = None
         try:
             global main_window
             import webview
@@ -3797,17 +3895,56 @@ def main():
                 min_size=(960, 600),
                 maximized=True,
             )
+
+            def _on_window_closed():
+                nonlocal desktop_closed, fallback_timer
+                desktop_closed = True
+                try:
+                    from photopea_export import close_all_sessions
+                    close_all_sessions()
+                except Exception:
+                    pass
+                try:
+                    server.should_exit = True
+                except Exception:
+                    pass
+                if fallback_timer is None:
+                    fallback_timer = threading.Timer(
+                        1.5,
+                        _shutdown_desktop_app,
+                        kwargs={
+                            'server': server,
+                            'server_thread': thread,
+                            'exit_fn': os._exit,
+                            'join_timeout': 0.5,
+                        },
+                    )
+                    fallback_timer.daemon = True
+                    fallback_timer.name = 'manhwa-window-close-exit'
+                    fallback_timer.start()
+
+            events = getattr(main_window, 'events', None)
+            if events is not None and hasattr(events, 'closed'):
+                events.closed += _on_window_closed
+
             webview.start()
+            desktop_closed = True
         except Exception:
             main_window = None
             print(url, flush=True)
             webbrowser.open(url)
             thread.join()
         finally:
-            main_window = None
-            _active_server = None
-            server.should_exit = True
-            thread.join(5)
+            if fallback_timer is not None:
+                try:
+                    fallback_timer.cancel()
+                except Exception:
+                    pass
+            _shutdown_desktop_app(
+                server=server,
+                server_thread=thread,
+                exit_fn=os._exit if desktop_closed else None,
+            )
 
 
 if __name__ == '__main__':

@@ -91,11 +91,10 @@ aside{background:var(--panel);min-height:0;overflow:auto;padding:12px;border-rig
 .lib-style-card{position:relative;display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;background:var(--card);border:1px solid var(--border);cursor:pointer;text-align:left;min-width:0;overflow:hidden;transition:border-color .12s,background .12s,transform .1s}
 .lib-style-card:hover{background:#1d2029;border-color:rgba(129,140,248,.58)}
 .lib-style-card:active{transform:scale(.98)}
-.lib-style-preview{position:relative;height:42px;border-radius:5px;background:radial-gradient(circle at 30% 25%,#232735,#131620);border:1px solid rgba(255,255,255,.07);display:grid;place-items:center;overflow:hidden;user-select:none;pointer-events:none}
-.lib-style-preview>.txt-glow,.lib-style-preview>.txt-stroke,.lib-style-preview>.txt-fill{grid-area:1/1;position:relative;font-size:19px;font-weight:700;line-height:1.1;white-space:nowrap}
-.lib-style-preview>.txt-glow{z-index:0}
-.lib-style-preview>.txt-stroke{z-index:1}
-.lib-style-preview>.txt-fill{z-index:2}
+.lib-style-preview{position:relative;padding:6px;border-radius:7px;background:#0b0e15;border:1px solid rgba(255,255,255,.07);display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none;pointer-events:none}
+.lib-style-tile{width:100%;height:42px;border-radius:6px;border:1px solid rgba(255,255,255,.14);box-sizing:border-box;display:flex;align-items:center;justify-content:center}
+.lib-style-tile.is-no-fx{background:rgba(148,163,184,.1);border:1px dashed rgba(148,163,184,.34)}
+.lib-tile-nofx-label{font-size:14px;font-weight:600;color:#cbd5e1;letter-spacing:.02em;max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lib-style-name{font-size:11.5px;font-weight:600;color:#e5e7eb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:14px}
 .lib-style-badges{display:flex;flex-wrap:wrap;gap:3px;min-width:0}
 .lib-badge{font:600 9.5px "JetBrains Mono",Consolas,"Noto Sans Thai",sans-serif;padding:1px 4px;border-radius:3px;background:rgba(148,163,184,.16);color:#cbd5e1;line-height:1.25}
@@ -112,11 +111,8 @@ aside{background:var(--panel);min-height:0;overflow:auto;padding:12px;border-rig
 .lib-swatch-chip:hover .lib-swatch-del,.lib-swatch-chip:focus-within .lib-swatch-del{display:flex}
 .lib-swatch-del:hover{background:#dc2626;color:#fff;border-color:#fff}
 .lib-empty{padding:10px 8px;border-radius:7px;border:1px dashed rgba(255,255,255,.12);background:rgba(255,255,255,.02);color:var(--muted);font-size:11.5px;text-align:center;line-height:1.45}
-.lib-save-preview{height:58px;border-radius:8px;background:radial-gradient(circle at 30% 25%,#252a38,#12151f);border:1px solid var(--border);display:grid;place-items:center;margin:8px 0;overflow:hidden}
-.lib-save-preview>.txt-glow,.lib-save-preview>.txt-stroke,.lib-save-preview>.txt-fill{grid-area:1/1;position:relative;font-size:26px;font-weight:700;line-height:1.15;white-space:nowrap}
-.lib-save-preview>.txt-glow{z-index:0}
-.lib-save-preview>.txt-stroke{z-index:1}
-.lib-save-preview>.txt-fill{z-index:2}
+.lib-save-preview{padding:10px 14px;border-radius:8px;background:#0b0e15;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;margin:8px 0;overflow:hidden}
+.lib-save-preview>.lib-style-tile{height:44px}
 .lib-check-list{display:flex;flex-direction:column;gap:6px;margin:10px 0;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.02)}
 .lib-check-item{display:flex;align-items:flex-start;gap:8px;margin:0;font-size:12.5px;color:#e5e7eb;cursor:pointer;line-height:1.35}
 .lib-check-item input[type=checkbox]{flex:0 0 auto;width:15px;height:15px;margin:2px 0 0;accent-color:var(--primary);cursor:pointer}
@@ -566,8 +562,8 @@ html[data-ui-scale="90"] #sfxMenu,html[data-ui-scale="85"] #sfxMenu{zoom:var(--u
  .lib-folder-bar select{padding:3px 5px;font-size:11px}
  .lib-folder-bar .mini,.lib-styles-sec .mini,.lib-swatches-sec .mini{padding:2px 5px;font-size:10.5px}
  .lib-style-card{padding:5px}
- .lib-style-preview{height:36px}
- .lib-style-preview>.txt-glow,.lib-style-preview>.txt-stroke,.lib-style-preview>.txt-fill{font-size:16px}
+ .lib-style-preview{padding:5px}
+ .lib-style-tile{height:38px}
  .lib-swatch-chip{width:24px;height:24px}
  #left .pages-sec{max-height:22%}
  #profilePanel{padding-top:6px;gap:4px}
