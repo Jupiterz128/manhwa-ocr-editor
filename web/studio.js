@@ -124,8 +124,12 @@ function withTimeout(promise,ms,timeoutMsg='คำสั่งหมดเวล
 }
 async function run(fn){try{await fn()}catch(e){if(e&&e.code==='MISSING_GEMINI_KEY'){clearLoadingNotice();openMissingGeminiKeyModal(e.message);return}info(e?.message||'เกิดข้อผิดพลาด','','error')}}
 async function api(path,data,extraOpts={}){
- let opts=data===undefined?{}:{method:'POST',headers:{'x-studio':'editor'},body:data};
- if(data!==undefined && !(data instanceof FormData)){opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
+ const reqMethod=extraOpts?.method||(data===undefined?'GET':'POST');
+ let opts=reqMethod==='GET'?{}:{method:reqMethod,headers:{'x-studio':'editor'}};
+ if(data!==undefined && data!==null){
+  if(data instanceof FormData){opts.body=data}
+  else{opts.body=JSON.stringify(data);opts.headers['Content-Type']='application/json'}
+ }
  let ctrl=null, tid=0;
  const timeoutMs=Number(extraOpts?.timeoutMs||0);
  if(extraOpts?.signal){
@@ -429,6 +433,7 @@ async function project(k,title){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  await flush();
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
@@ -534,6 +539,7 @@ async function selectPage(i){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  // Cancel stale image downloads & release old page GPU bitmaps immediately!
  abortStaleImageFetches(key+':'+i+':');
  pruneBitmapCacheForPage(key,i);
@@ -584,6 +590,7 @@ function selectBubble(i,additive=false){
  if(gradModalOpen&&i!==id)closeGradModal(false);
  if(strokeModalOpen&&i!==id)closeStrokeModal(false);
  if(outerGlowModalOpen&&i!==id)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen&&i!==id)closeColorOverlayModal(false);
  if(maskEdit){
   if(maskFreehand){
    setSingleSelection(i);
@@ -629,7 +636,7 @@ function sidebar(){
   let line=el('div');line.className='layer';line.dataset.id=b.id;let l=b.text_layer||{};
   let st=statusOf(b), code='B'+String(i+1).padStart(2,'0');
   let txt=(b.translation||b.text||'…').replace(/\s+/g,' ').trim();
-  let hasFx=!!(l.stroke?.enabled||l.gradient?.enabled||l.outer_glow?.enabled);
+  let hasFx=!!(l.stroke?.enabled||l.gradient?.enabled||l.color_overlay?.enabled||l.outer_glow?.enabled);
   let isSel=isBubbleSelected(b.id);
   let c=el('button','');
   c.onclick=e=>run(()=>selectBubble(b.id,!!(e.ctrlKey||e.metaKey)));
@@ -781,6 +788,29 @@ function prewarmPageCleanBitmap(){
 }
 const cursor=el('div');cursor.id='brushCursor';document.body.append(cursor);
 const cursorState={hand:false,panning:false,painting:false,hidden:true,size:-1};
+const MAX_PAINT_CANVAS_DIM=16000;
+let paintScaleX=1, paintScaleY=1;
+function computePaintCanvasSize(w,h){
+ const iw=Math.max(1,Math.round(Number(w)||1));
+ const ih=Math.max(1,Math.round(Number(h)||1));
+ const maxDim=Math.max(iw,ih);
+ if(maxDim<=MAX_PAINT_CANVAS_DIM)return {cw:iw,ch:ih,sx:1,sy:1};
+ const scale=MAX_PAINT_CANVAS_DIM/maxDim;
+ const cw=Math.max(1,Math.round(iw*scale));
+ const ch=Math.max(1,Math.round(ih*scale));
+ return {cw,ch,sx:cw/iw,sy:ch/ih};
+}
+function ensurePaintCanvasSize(p){
+ const c=$('paint');
+ if(!c||!p)return null;
+ const {cw,ch,sx,sy}=computePaintCanvasSize(p.width,p.height);
+ const resized=(c.width!==cw||c.height!==ch);
+ if(resized){c.width=cw;c.height=ch}
+ paintScaleX=sx;
+ paintScaleY=sy;
+ c.dataset.paintScale=((sx+sy)*0.5).toFixed(6);
+ return {c,cw,ch,sx,sy,resized};
+}
 function getPaintCtx(){
  const c=$('paint');
  if(!c)return null;
@@ -870,6 +900,7 @@ function toggleCompareOriginal(){
 function drawMaskStrokePath(ctx,pts,r,remove,startPt=null){
  if(!ctx||!pts||!pts.length)return;
  ctx.save();
+ if(paintScaleX!==1||paintScaleY!==1)ctx.scale(paintScaleX,paintScaleY);
  ctx.globalCompositeOperation=remove?'destination-out':'source-over';
  ctx.fillStyle=ctx.strokeStyle='#8b5cf6';
  ctx.lineWidth=2*r;
@@ -895,13 +926,13 @@ function replayMaskCanvas(){
  const c=$('paint'),p=page();
  if(!c||!p)return false;
  if(!maskFreehand&&!maskBaseBitmap&&maskBaseKey!==currentMaskSessionKey())return false;
- if(c.width!==p.width||c.height!==p.height){c.width=p.width;c.height=p.height}
+ ensurePaintCanvasSize(p);
  const ctx=getPaintCtx();
  if(!ctx)return false;
  ctx.save();
  ctx.globalCompositeOperation='source-over';
  ctx.clearRect(0,0,c.width,c.height);
- if(maskBaseBitmap)ctx.drawImage(maskBaseBitmap,0,0);
+ if(maskBaseBitmap)ctx.drawImage(maskBaseBitmap,0,0,c.width,c.height);
  ctx.restore();
  for(let i=0;i<maskStrokes.length;i++){
   const s=maskStrokes[i];
@@ -1024,7 +1055,7 @@ function image(){
    setArtFromCacheOrFetch(cleanCacheKey,cleanUrl,version,true);
   }
   c.style.opacity='.58';
-  if(c.width!==p.width||c.height!==p.height){c.width=p.width;c.height=p.height}
+  ensurePaintCanvasSize(p);
   if(maskFreehand&&!freehandHasServerBase){
    maskBaseBitmap=null;
    maskBaseKey=sessionKey;
@@ -1068,7 +1099,7 @@ function image(){
   c.style.opacity='1';
   if(brushMode){
    const p=page();
-   if(p&&(c.width!==p.width||c.height!==p.height)){c.width=p.width;c.height=p.height}
+   if(p)ensurePaintCanvasSize(p);
   }else{
    c.width=1;c.dataset.ready='';
   }
@@ -1342,14 +1373,14 @@ function applyStrokeColor(b,hexVal,commit=false,flushNow=false){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
    pushHistoryEntry(before,captureGroupProps(list),'การปรับสี Stroke ('+list.length+' กรอบ)');
    queueBatchEdit(items);if(flushNow)run(flush);
   }else{
-   const style={stroke,gradient:cloneGradient(l.gradient),outer_glow:cloneOuterGlow(l.outer_glow)};
+   const style={stroke,gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow)};
    Object.assign(l,style);
    pushStyleHistory(before,captureStyle(b),'การปรับสี Stroke');
    queueEdit({style});
@@ -1386,16 +1417,60 @@ function applyOuterGlowColor(b,hexVal,commit=false,flushNow=false){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(outer_glow)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
    pushHistoryEntry(before,captureGroupProps(list),'การปรับสี Outer Glow ('+list.length+' กรอบ)');
    queueBatchEdit(items);if(flushNow)run(flush);
   }else{
-   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),outer_glow};
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow};
    Object.assign(l,style);
    pushStyleHistory(before,captureStyle(b),'การปรับสี Outer Glow');
+   queueEdit({style});
+   if(flushNow)run(flush);
+  }
+  sidebar();
+ }
+ applyLiveBubblesStyle(list);
+}
+let coEyedropBefore=null, coEyedropBase=null;
+function applyColorOverlayColor(b,hexVal,commit=false,flushNow=false){
+ if(!b||!hexVal)return;
+ const hexLower=String(hexVal).toLowerCase();
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const l=b.text_layer||(b.text_layer={});
+ if(!coEyedropBefore)coEyedropBefore=list.length>1?captureGroupProps(list):captureStyle(b);
+ if(!coEyedropBase)coEyedropBase=resolveColorOverlayForEnable(l.color_overlay);
+ const color_overlay=cloneColorOverlay(coEyedropBase);
+ color_overlay.enabled=true;
+ color_overlay.color=hexLower;
+ if($('overlayColor')&&$('overlayColor').value!==hexLower)$('overlayColor').value=hexLower;
+ if($('colorOverlay')&&!$('colorOverlay').checked)$('colorOverlay').checked=true;
+ for(const item of list){
+  const il=item.text_layer||(item.text_layer={});
+  il.color_overlay=cloneColorOverlay(color_overlay);
+ }
+ syncInspectorColorOverlayUi(color_overlay);
+ if(commit){
+  const before=coEyedropBefore;
+  coEyedropBefore=null;
+  coEyedropBase=null;
+  saveLastFxColorOverlay(color_overlay);
+  if(list.length>1){
+   const items=list.map(item=>{
+    const il=item.text_layer||(item.text_layer={});
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
+    Object.assign(il,st);
+    return {id:item.id,style:st};
+   });
+   pushHistoryEntry(before,captureGroupProps(list),'การปรับสี Color Overlay ('+list.length+' กรอบ)');
+   queueBatchEdit(items);if(flushNow)run(flush);
+  }else{
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay,outer_glow:cloneOuterGlow(l.outer_glow)};
+   Object.assign(l,style);
+   pushStyleHistory(before,captureStyle(b),'การปรับสี Color Overlay');
    queueEdit({style});
    if(flushNow)run(flush);
   }
@@ -1745,6 +1820,7 @@ async function startCropMode(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(maskEdit)cancelMaskEdit(true);
  if(brushMode)exitBrushMode(false,true);
  // Synchronous Frame-0 UI activation (zero blocking wait or full #overlay rebuild!)
@@ -1863,6 +1939,7 @@ function drawBrushStrokePath(ctx,pts,size,color,startPt=null){
  if(!ctx||!pts||!pts.length)return;
  const diam=Math.max(1,Math.min(200,Math.round(size)));
  ctx.save();
+ if(paintScaleX!==1||paintScaleY!==1)ctx.scale(paintScaleX,paintScaleY);
  ctx.globalCompositeOperation='source-over';
  ctx.fillStyle=color;
  ctx.strokeStyle=color;
@@ -1907,6 +1984,7 @@ function startBrushMode(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(maskEdit)cancelMaskEdit(true);
  drawFrame=false;
  move=false;
@@ -1916,7 +1994,7 @@ function startBrushMode(){
  document.body.classList.add('brush-editing');
  const c=$('paint'), p=page();
  if(c&&p){
-  c.width=p.width;c.height=p.height;c.style.opacity='1';
+  ensurePaintCanvasSize(p);c.style.opacity='1';
   const ctx=getPaintCtx();
   if(ctx)ctx.clearRect(0,0,c.width,c.height);
  }
@@ -2133,6 +2211,7 @@ function captureStyle(b){
   style:{
    stroke:cloneStroke(l.stroke),
    gradient:cloneGradient(l.gradient),
+   color_overlay:cloneColorOverlay(l.color_overlay),
    outer_glow:cloneOuterGlow(l.outer_glow)
   }
  };
@@ -2169,6 +2248,7 @@ function captureGroupProps(list){
    style:{
     stroke:cloneStroke(l.stroke),
     gradient:cloneGradient(l.gradient),
+    color_overlay:cloneColorOverlay(l.color_overlay),
     outer_glow:cloneOuterGlow(l.outer_glow)
    }
   });
@@ -2254,7 +2334,7 @@ async function applyTransformSnap(snap,toastMsg){
    target.box=[...g.bubble_box];
    const payload={id:target.id,bubble_box:[...g.bubble_box]};
    if(g.font_choice){target.font_choice=g.font_choice;payload.font_choice=g.font_choice}
-   if(g.frame_type){target.frame_type=g.frame_type;payload.frame_type=g.frame_type}
+   if(g.frame_type){target.frame_type=g.frame_type;payload.frame_type=g.frame_type;if(!g.font_choice)payload.preserve_font=true}
    if(g.has_text&&g.editor_box){
     target.text_layer=target.text_layer||{};
     target.text_layer.editor_box=[...g.editor_box];
@@ -2267,7 +2347,7 @@ async function applyTransformSnap(snap,toastMsg){
     if(Array.isArray(g.color)){target.text_layer.color=[...g.color];payload.color=[...g.color]}
     if(g.wrapped!=null){target.text_layer.text=g.wrapped;payload.wrapped=g.wrapped}
     if(g.style){
-     const st={stroke:cloneStroke(g.style.stroke),gradient:cloneGradient(g.style.gradient),outer_glow:cloneOuterGlow(g.style.outer_glow)};
+     const st={stroke:cloneStroke(g.style.stroke),gradient:cloneGradient(g.style.gradient),color_overlay:cloneColorOverlay(g.style.color_overlay),outer_glow:cloneOuterGlow(g.style.outer_glow)};
      Object.assign(target.text_layer,st);
      payload.style=st;
     }
@@ -2297,6 +2377,7 @@ async function applyTransformSnap(snap,toastMsg){
   const restoredStyle={
    stroke:cloneStroke(snap.style.stroke),
    gradient:cloneGradient(snap.style.gradient),
+   color_overlay:cloneColorOverlay(snap.style.color_overlay),
    outer_glow:cloneOuterGlow(snap.style.outer_glow)
   };
   target.text_layer=target.text_layer||{};
@@ -2648,6 +2729,18 @@ function normalizeGradient(raw){
   align_with_layer:g.align_with_layer!==false
  };
 }
+const COLOR_OVERLAY_BLEND_MODES=['normal','multiply','screen','overlay'];
+const COLOR_OVERLAY_BLEND_LABELS={normal:'Normal',multiply:'Multiply',screen:'Screen',overlay:'Overlay'};
+function normalizeColorOverlay(raw){
+ const co=raw||{};
+ const colRgb=hexToRgb(Array.isArray(co.color)&&co.color.length===3?co.color:(typeof co.color==='string'?co.color:'#ef4444'));
+ const color=rgbToHexUpper(colRgb).toLowerCase();
+ const rawBm=String(co.blend_mode||'').trim().toLowerCase();
+ const blend_mode=COLOR_OVERLAY_BLEND_MODES.includes(rawBm)?rawBm:'normal';
+ const rawOpct=co.opacity;
+ const opacity=typeof rawOpct==='number'&&Number.isFinite(rawOpct)?Math.max(0,Math.min(100,Math.round(rawOpct))):100;
+ return {enabled:!!co.enabled,color,blend_mode,opacity};
+}
 const OUTER_GLOW_BLEND_MODES=['screen','normal','linear_dodge','multiply'];
 function normalizeOuterGlow(raw){
  const og=raw||{};
@@ -2665,6 +2758,7 @@ function normalizeOuterGlow(raw){
 }
 const LAST_FX_STROKE_KEY='manhwa_last_fx_stroke';
 const LAST_FX_GRADIENT_KEY='manhwa_last_fx_gradient';
+const LAST_FX_COLOR_OVERLAY_KEY='manhwa_last_fx_color_overlay';
 const LAST_FX_OUTER_GLOW_KEY='manhwa_last_fx_outer_glow';
 function cloneStroke(raw){
  const s=normalizeStroke(raw);
@@ -2686,6 +2780,10 @@ function cloneGradient(raw){
   align_with_layer:g.align_with_layer!==false
  };
 }
+function cloneColorOverlay(raw){
+ const co=normalizeColorOverlay(raw);
+ return {enabled:!!co.enabled,color:co.color,blend_mode:co.blend_mode,opacity:co.opacity};
+}
 function cloneOuterGlow(raw){
  const og=normalizeOuterGlow(raw);
  return {enabled:!!og.enabled,color:og.color,blend_mode:og.blend_mode,opacity:og.opacity,spread:og.spread,size:og.size};
@@ -2703,6 +2801,10 @@ function isDefaultGradientParams(raw){
   && g.angle===90 && g.scale===100 && g.opacity===100
   && !g.reverse && g.style==='linear' && g.blend_mode==='normal' && g.align_with_layer===true;
 }
+function isDefaultColorOverlayParams(raw){
+ const co=normalizeColorOverlay(raw);
+ return co.color==='#ef4444' && co.blend_mode==='normal' && co.opacity===100;
+}
 function isDefaultOuterGlowParams(raw){
  const og=normalizeOuterGlow(raw);
  return og.color==='#ffffff' && og.blend_mode==='screen' && og.opacity===75 && og.spread===10 && og.size===12;
@@ -2714,6 +2816,10 @@ function hasOwnStroke(raw){
 function hasOwnGradient(raw){
  if(!raw||typeof raw!=='object')return false;
  return !!raw.enabled || !isDefaultGradientParams(raw);
+}
+function hasOwnColorOverlay(raw){
+ if(!raw||typeof raw!=='object')return false;
+ return !!raw.enabled || !isDefaultColorOverlayParams(raw);
 }
 function hasOwnOuterGlow(raw){
  if(!raw||typeof raw!=='object')return false;
@@ -2760,6 +2866,21 @@ function saveLastFxGradient(grad){
  };
  try{localStorage.setItem(LAST_FX_GRADIENT_KEY,JSON.stringify(payload))}catch{}
 }
+function loadLastFxColorOverlay(){
+ try{
+  const raw=localStorage.getItem(LAST_FX_COLOR_OVERLAY_KEY);
+  if(!raw)return null;
+  const parsed=JSON.parse(raw);
+  if(!parsed||typeof parsed!=='object')return null;
+  return cloneColorOverlay({...parsed,enabled:true});
+ }catch{return null}
+}
+function saveLastFxColorOverlay(overlay){
+ if(!overlay||typeof overlay!=='object')return;
+ const co=cloneColorOverlay(overlay);
+ const payload={color:co.color,blend_mode:co.blend_mode,opacity:co.opacity};
+ try{localStorage.setItem(LAST_FX_COLOR_OVERLAY_KEY,JSON.stringify(payload))}catch{}
+}
 function loadLastFxOuterGlow(){
  try{
   const raw=localStorage.getItem(LAST_FX_OUTER_GLOW_KEY);
@@ -2786,6 +2907,12 @@ function resolveGradientForEnable(raw){
  const last=loadLastFxGradient();
  if(last)return cloneGradient({...last,enabled:true});
  return cloneGradient({enabled:true});
+}
+function resolveColorOverlayForEnable(raw){
+ if(hasOwnColorOverlay(raw))return cloneColorOverlay({...raw,enabled:true});
+ const last=loadLastFxColorOverlay();
+ if(last)return cloneColorOverlay({...last,enabled:true});
+ return cloneColorOverlay({enabled:true});
 }
 function resolveOuterGlowForEnable(raw){
  if(hasOwnOuterGlow(raw))return cloneOuterGlow({...raw,enabled:true});
@@ -2827,14 +2954,18 @@ function buildBarGradientCss(stops,reverse=false){
  let list=stops.map(s=>({pos:reverse?100-s.pos:s.pos,color:s.color})).sort((a,b)=>a.pos-b.pos);
  return 'linear-gradient(90deg,'+list.map(s=>s.color+' '+s.pos+'%').join(',')+')';
 }
-function buildCssGradient(rawGrad,baseColor){
+function buildCssGradient(rawGrad,baseColor,rawColorOverlay=null){
  const g=normalizeGradient(rawGrad);
  const base=Array.isArray(baseColor)&&baseColor.length===3?baseColor:[0,0,0];
+ const co=rawColorOverlay?normalizeColorOverlay(rawColorOverlay):null;
+ const coOn=!!(co&&co.enabled&&co.opacity>0);
+ const coRgb=coOn?hexToRgb(co.color):null;
  const scl=g.scale/100;
- let ordered=g.stops.map(s=>({
-  pos:g.reverse?100-s.pos:s.pos,
-  rgb:blendRgb(base,hexToRgb(s.color),g.blend_mode,g.opacity)
- })).sort((a,b)=>a.pos-b.pos);
+ let ordered=g.stops.map(s=>{
+  let cRgb=blendRgb(base,hexToRgb(s.color),g.blend_mode,g.opacity);
+  if(coOn)cRgb=blendRgb(cRgb,coRgb,co.blend_mode,co.opacity);
+  return {pos:g.reverse?100-s.pos:s.pos,rgb:cRgb};
+ }).sort((a,b)=>a.pos-b.pos);
  const fmt=c=>'rgb('+c[0]+','+c[1]+','+c[2]+')';
  const cssAngle=90-g.angle;
  if(g.style==='radial'){
@@ -2851,17 +2982,36 @@ function buildCssGradient(rawGrad,baseColor){
 }
 function applyLabelEffects(fillLabel,strokeLabel,glowLabel,l,textMode,bid){
  if(!fillLabel)return;
- const s=normalizeStroke(l?.stroke), g=l?.gradient, og=normalizeOuterGlow(l?.outer_glow);
+ const s=normalizeStroke(l?.stroke), g=l?.gradient, co=normalizeColorOverlay(l?.color_overlay), og=normalizeOuterGlow(l?.outer_glow);
  const active=textMode&&!l?.hidden;
+ const baseRgb=Array.isArray(l?.color)&&l.color.length===3?l.color:[0,0,0];
  fillLabel.style.zIndex='2';
  fillLabel.style.webkitTextStroke='';
  fillLabel.style.paintOrder='';
+ if(active&&co.enabled){
+  fillLabel.dataset.colorOverlay=co.color;
+  fillLabel.dataset.colorOverlayOpacity=String(co.opacity);
+  fillLabel.dataset.colorOverlayBlend=co.blend_mode;
+ }else{
+  fillLabel.dataset.colorOverlay='';
+  fillLabel.dataset.colorOverlayOpacity='';
+  fillLabel.dataset.colorOverlayBlend='';
+ }
  if(active&&g?.enabled){
-  fillLabel.style.backgroundImage=buildCssGradient(g,l.color);
+  fillLabel.style.color='';
+  fillLabel.style.backgroundImage=buildCssGradient(g,baseRgb,co);
   fillLabel.style.backgroundClip='text';
   fillLabel.style.webkitBackgroundClip='text';
   fillLabel.style.webkitTextFillColor='transparent';
+ }else if(active&&co.enabled&&co.opacity>0){
+  const mixed=blendRgb(baseRgb,hexToRgb(co.color),co.blend_mode,co.opacity);
+  fillLabel.style.color=rgb(mixed);
+  fillLabel.style.backgroundImage='';
+  fillLabel.style.backgroundClip='';
+  fillLabel.style.webkitBackgroundClip='';
+  fillLabel.style.webkitTextFillColor='';
  }else{
+  fillLabel.style.color='';
   fillLabel.style.backgroundImage='';
   fillLabel.style.backgroundClip='';
   fillLabel.style.webkitBackgroundClip='';
@@ -3308,7 +3458,7 @@ function mountInspectorOnce(){
   if(targets.length>1){
    const items=targets.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(s),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(s),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3316,7 +3466,7 @@ function mountInspectorOnce(){
    if(view!=='thai'&&!compareOriginal&&targets.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
    else applyLiveBubblesStyle(targets);
   }else{
-   const style={stroke:s,gradient:cloneGradient(l.gradient),outer_glow:cloneOuterGlow(l.outer_glow)};
+   const style={stroke:s,gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow)};
    Object.assign(l,style);
    queueEdit({style});
    if(view!=='thai'&&!compareOriginal&&b.translation?.trim()){view='thai';image();draw();bars()}
@@ -3350,7 +3500,7 @@ function mountInspectorOnce(){
    const before=captureGroupProps(list);
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(s),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(s),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3360,7 +3510,7 @@ function mountInspectorOnce(){
    else applyLiveBubblesStyle(list);
   }else{
    const before=captureStyle(b);
-   const style={stroke:s,gradient:cloneGradient(l.gradient),outer_glow:cloneOuterGlow(l.outer_glow)};
+   const style={stroke:s,gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow)};
    Object.assign(l,style);
    pushStyleHistory(before,captureStyle(b),'การปรับ Stroke');
    queueEdit({style});run(flush);
@@ -3381,7 +3531,7 @@ function mountInspectorOnce(){
    const before=captureGroupProps(list);
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(g),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(g),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3391,7 +3541,7 @@ function mountInspectorOnce(){
    else applyLiveBubblesStyle(list);
   }else{
    const before=captureStyle(b);
-   const style={stroke:cloneStroke(l.stroke),gradient:g,outer_glow:cloneOuterGlow(l.outer_glow)};
+   const style={stroke:cloneStroke(l.stroke),gradient:g,color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow)};
    Object.assign(l,style);
    pushStyleHistory(before,captureStyle(b),'การปรับ Gradient Overlay');
    queueEdit({style});run(flush);
@@ -3430,7 +3580,7 @@ function mountInspectorOnce(){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(og)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(og)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3438,7 +3588,7 @@ function mountInspectorOnce(){
    if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
    else applyLiveBubblesStyle(list);
   }else{
-   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),outer_glow:og};
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:og};
    Object.assign(l,style);
    queueEdit({style});
    if(view!=='thai'&&!compareOriginal&&b.translation?.trim()){view='thai';image();draw();bars()}
@@ -3472,7 +3622,7 @@ function mountInspectorOnce(){
    const before=captureGroupProps(list);
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(og)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(og)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3482,7 +3632,7 @@ function mountInspectorOnce(){
    else applyLiveBubblesStyle(list);
   }else{
    const before=captureStyle(b);
-   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),outer_glow:og};
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:og};
    Object.assign(l,style);
    pushStyleHistory(before,captureStyle(b),'การปรับ Outer Glow');
    queueEdit({style});run(flush);
@@ -3491,8 +3641,100 @@ function mountInspectorOnce(){
   }
   sidebar();
  };
+ let overlayBeforeStyle=null, overlayBase=null;
+ $('overlayColor').onpointerdown=$('overlayColor').onfocus=()=>{
+  lastColorTarget='color_overlay';
+  const b=bubble();
+  const list=getSelectedBubbles();
+  if(b&&!overlayBeforeStyle){
+   overlayBeforeStyle=list.length>1?captureGroupProps(list):captureStyle(b);
+   const l=b.text_layer||{};
+   overlayBase=resolveColorOverlayForEnable(l.color_overlay);
+  }
+ };
+ $('overlayColor').oninput=()=>{
+  lastColorTarget='color_overlay';
+  const b=bubble();if(!b)return;
+  const targets=getSelectedBubbles();
+  const list=targets.length>1?targets:[b];
+  const l=b.text_layer||(b.text_layer={});
+  if(!overlayBeforeStyle){
+   overlayBeforeStyle=list.length>1?captureGroupProps(list):captureStyle(b);
+   overlayBase=resolveColorOverlayForEnable(l.color_overlay);
+  }
+  const co=cloneColorOverlay(overlayBase);
+  co.enabled=true;
+  co.color=String($('overlayColor').value||'#ef4444').toLowerCase();
+  if($('colorOverlay')&&!$('colorOverlay').checked)$('colorOverlay').checked=true;
+  saveLastFxColorOverlay(co);
+  syncInspectorColorOverlayUi(co);
+  if(list.length>1){
+   const items=list.map(item=>{
+    const il=item.text_layer||(item.text_layer={});
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(co),outer_glow:cloneOuterGlow(il.outer_glow)};
+    Object.assign(il,st);
+    return {id:item.id,style:st};
+   });
+   queueBatchEdit(items);
+   if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
+   else applyLiveBubblesStyle(list);
+  }else{
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:co,outer_glow:cloneOuterGlow(l.outer_glow)};
+   Object.assign(l,style);
+   queueEdit({style});
+   if(view!=='thai'&&!compareOriginal&&b.translation?.trim()){view='thai';image();draw();bars()}
+   else applyLiveBubbleStyle();
+  }
+  sidebar();
+ };
+ $('overlayColor').onchange=()=>{
+  const b=bubble();
+  const targets=getSelectedBubbles();
+  if(b&&overlayBeforeStyle){
+   if(targets.length>1)pushHistoryEntry(overlayBeforeStyle,captureGroupProps(targets),'การปรับสี Color Overlay ('+targets.length+' กรอบ)');
+   else pushStyleHistory(overlayBeforeStyle,captureStyle(b),'การปรับสี Color Overlay');
+   run(flush);
+  }
+  overlayBeforeStyle=null;
+  overlayBase=null;
+ };
+ $('overlayColor').onblur=()=>{overlayBeforeStyle=null;overlayBase=null};
+ $('colorOverlay').onpointerdown=$('colorOverlay').onfocus=()=>{lastColorTarget='color_overlay'};
+ $('colorOverlay').onchange=()=>{
+  lastColorTarget='color_overlay';
+  const b=bubble();if(!b)return;
+  const targets=getSelectedBubbles();
+  const list=targets.length>1?targets:[b];
+  const l=b.text_layer||(b.text_layer={});
+  const on=$('colorOverlay').checked;
+  const co=on?resolveColorOverlayForEnable(l.color_overlay):cloneColorOverlay({...l.color_overlay,enabled:false});
+  syncInspectorColorOverlayUi(co);
+  if(list.length>1){
+   const before=captureGroupProps(list);
+   const items=list.map(item=>{
+    const il=item.text_layer||(item.text_layer={});
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(co),outer_glow:cloneOuterGlow(il.outer_glow)};
+    Object.assign(il,st);
+    return {id:item.id,style:st};
+   });
+   pushHistoryEntry(before,captureGroupProps(list),'การปรับ Color Overlay ('+list.length+' กรอบ)');
+   queueBatchEdit(items);run(flush);
+   if(on&&view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
+   else applyLiveBubblesStyle(list);
+  }else{
+   const before=captureStyle(b);
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:co,outer_glow:cloneOuterGlow(l.outer_glow)};
+   Object.assign(l,style);
+   pushStyleHistory(before,captureStyle(b),'การปรับ Color Overlay');
+   queueEdit({style});run(flush);
+   if(on&&view!=='thai'&&!compareOriginal&&b.translation?.trim()){view='thai';image();draw();bars()}
+   else applyLiveBubbleStyle();
+  }
+  sidebar();
+ };
  $('openStrokeBtn').onclick=()=>openStrokeModal();
  $('openGradBtn').onclick=()=>openGradModal();
+ $('openColorOverlayBtn').onclick=()=>openColorOverlayModal();
  $('openOuterGlowBtn').onclick=()=>openOuterGlowModal();
 }
 function syncInspectorStrokeUi(s){
@@ -3509,6 +3751,13 @@ function syncInspectorGradSwatch(g){
  const ng=normalizeGradient(g);
  sw.style.background=buildBarGradientCss(ng.stops,ng.reverse);
 }
+function syncInspectorColorOverlayUi(co){
+ const nco=normalizeColorOverlay(co);
+ const meta=$('inspColorOverlayMeta');
+ if(meta)meta.textContent=nco.opacity+'% · '+(COLOR_OVERLAY_BLEND_LABELS[nco.blend_mode]||'Normal');
+ const oc=$('overlayColor');
+ if(oc&&oc.value!==nco.color)oc.value=nco.color;
+}
 function syncInspectorOuterGlowUi(og){
  const nog=normalizeOuterGlow(og);
  const meta=$('inspOuterGlowMeta');
@@ -3523,7 +3772,7 @@ function inspect(){
  $('inspForm').hidden=!b;
  if(!b)return;
  syncFontOptions();
- let l=b.text_layer||{},s=normalizeStroke(l.stroke),g=normalizeGradient(l.gradient),og=normalizeOuterGlow(l.outer_glow);
+ let l=b.text_layer||{},s=normalizeStroke(l.stroke),g=normalizeGradient(l.gradient),co=normalizeColorOverlay(l.color_overlay),og=normalizeOuterGlow(l.outer_glow);
  const selCount=getSelectedIds().length;
  $('bid').textContent=selCount>1?(bubbleCode(b)+' + '+(selCount-1)+' กรอบ'):bubbleCode(b);
  $('bid').title=selCount>1?('เลือกอยู่ '+selCount+' กรอบ'):b.id;
@@ -3540,6 +3789,8 @@ function inspect(){
  syncInspectorStrokeUi(s);
  $('gradient').checked=!!g.enabled;
  syncInspectorGradSwatch(g);
+ $('colorOverlay').checked=!!co.enabled;
+ syncInspectorColorOverlayUi(co);
  $('outerGlow').checked=!!og.enabled;
  syncInspectorOuterGlowUi(og);
 }
@@ -3692,6 +3943,7 @@ function openGradModal(){
  if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Gradient Overlay');return}
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -3751,7 +4003,7 @@ function closeGradModal(commit){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(gradient),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3760,8 +4012,9 @@ function closeGradModal(commit){
    sidebar();applyLiveBubblesStyle(list);
   }else{
    const stroke=cloneStroke(l.stroke);
+   const color_overlay=cloneColorOverlay(l.color_overlay);
    const outer_glow=cloneOuterGlow(l.outer_glow);
-   const style={stroke,gradient,outer_glow};
+   const style={stroke,gradient,color_overlay,outer_glow};
    Object.assign(l,style);
    pushStyleHistory(gradBeforeStyle,captureStyle(b),'การปรับ Gradient Overlay');
    queueEdit({style});run(flush);
@@ -3921,6 +4174,7 @@ function openStrokeModal(){
  if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Stroke');return}
  if(gradModalOpen)closeGradModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -3973,7 +4227,7 @@ function closeStrokeModal(commit){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(il.outer_glow)};
+    const st={stroke:cloneStroke(stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -3982,8 +4236,9 @@ function closeStrokeModal(commit){
    sidebar();applyLiveBubblesStyle(list);
   }else{
    const gradient=cloneGradient(l.gradient);
+   const color_overlay=cloneColorOverlay(l.color_overlay);
    const outer_glow=cloneOuterGlow(l.outer_glow);
-   const style={stroke,gradient,outer_glow};
+   const style={stroke,gradient,color_overlay,outer_glow};
    Object.assign(l,style);
    pushStyleHistory(strokeBeforeStyle,captureStyle(b),'การปรับ Stroke');
    queueEdit({style});run(flush);
@@ -4097,6 +4352,7 @@ function openOuterGlowModal(){
  if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Outer Glow');return}
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -4150,7 +4406,7 @@ function closeOuterGlowModal(commit){
   if(list.length>1){
    const items=list.map(item=>{
     const il=item.text_layer||(item.text_layer={});
-    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),outer_glow:cloneOuterGlow(outer_glow)};
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(outer_glow)};
     Object.assign(il,st);
     return {id:item.id,style:st};
    });
@@ -4160,7 +4416,8 @@ function closeOuterGlowModal(commit){
   }else{
    const stroke=cloneStroke(l.stroke);
    const gradient=cloneGradient(l.gradient);
-   const style={stroke,gradient,outer_glow};
+   const color_overlay=cloneColorOverlay(l.color_overlay);
+   const style={stroke,gradient,color_overlay,outer_glow};
    Object.assign(l,style);
    pushStyleHistory(outerGlowBeforeStyle,captureStyle(b),'การปรับ Outer Glow');
    queueEdit({style});run(flush);
@@ -4223,6 +4480,175 @@ ogSizeNum.onchange=()=>{if(outerGlowDraft)ogSizeNum.value=outerGlowDraft.size};
 
 ogColor.oninput=()=>applyOuterGlowModalColor(ogColor.value);
 
+// === Photoshop Classic Floating Color Overlay Modal (Mount Once, 60fps) ===
+const colorOverlayModal=$('colorOverlayModal'), colorOverlayHeader=$('colorOverlayHeader'), coClose=$('coClose'), coCancel=$('coCancel'), coOk=$('coOk');
+const coBlend=$('coBlend'), coOpacity=$('coOpacity'), coOpacityNum=$('coOpacityNum');
+const coColor=$('coColor'), coColorHex=$('coColorHex');
+
+let colorOverlayModalOpen=false, colorOverlayDraft=null, colorOverlaySnapshot=null, colorOverlayBeforeStyle=null;
+let colorOverlayPos={x:0,y:0}, colorOverlayWinDrag=null, colorOverlayWinFrame=0;
+
+function scheduleColorOverlayModalPos(){
+ if(colorOverlayWinFrame)return;
+ colorOverlayWinFrame=requestAnimationFrame(()=>{
+  colorOverlayWinFrame=0;
+  if(!colorOverlayModal||!colorOverlayModalOpen)return;
+  const w=colorOverlayWinDrag?.width??colorOverlayModal.offsetWidth, h=colorOverlayWinDrag?.height??colorOverlayModal.offsetHeight;
+  const x=Math.max(8,Math.min(innerWidth-w-8,colorOverlayPos.x));
+  const y=Math.max(8,Math.min(innerHeight-h-8,colorOverlayPos.y));
+  colorOverlayPos={x,y};
+  colorOverlayModal.style.transform='translate3d('+Math.round(x)+'px,'+Math.round(y)+'px,0)';
+ });
+}
+function applyLiveColorOverlayOnly(){
+ const b=bubble();
+ if(!b||!colorOverlayDraft)return;
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const ov=$('overlay');
+ for(const item of list){
+  const l=item.text_layer||(item.text_layer={});
+  l.color_overlay=colorOverlayDraft;
+  const node=ov?.querySelector('.bubble[data-id="'+CSS.escape(item.id)+'"]');
+  if(node){
+   const sp=node.querySelector('.txt-fill')||node.querySelector('span');
+   const spStroke=node.querySelector('.txt-stroke');
+   const spGlow=node.querySelector('.txt-glow');
+   applyLabelEffects(sp,spStroke,spGlow,l,isTextTransform(item),item.id);
+  }
+ }
+ syncInspectorColorOverlayUi(colorOverlayDraft);
+}
+function applyColorOverlayModalColor(hexVal){
+ if(!colorOverlayDraft||!hexVal)return;
+ const hexUpper=rgbToHexUpper(hexToRgb(hexVal)), hexLower=hexUpper.toLowerCase();
+ colorOverlayDraft.color=hexLower;
+ if(coColor&&coColor.value!==hexLower)coColor.value=hexLower;
+ if(coColorHex)coColorHex.textContent=hexUpper;
+ applyLiveColorOverlayOnly();
+}
+function openColorOverlayModal(){
+ const b=bubble();
+ if(!b||maskEdit)return;
+ if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Color Overlay');return}
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
+ const l=b.text_layer||(b.text_layer={});
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ colorOverlayBeforeStyle=list.length>1?captureGroupProps(list):captureStyle(b);
+ colorOverlaySnapshot=list.length>1?new Map(list.map(x=>[x.id,x.text_layer?.color_overlay?cloneColorOverlay(x.text_layer.color_overlay):null])):(l.color_overlay?cloneColorOverlay(l.color_overlay):null);
+ colorOverlayDraft=resolveColorOverlayForEnable(l.color_overlay);
+ colorOverlayModalOpen=true;
+ lastColorTarget='color_overlay';
+ const hexUpper=rgbToHexUpper(hexToRgb(colorOverlayDraft.color)), hexLower=hexUpper.toLowerCase();
+ coBlend.value=colorOverlayDraft.blend_mode;
+ coOpacity.value=colorOverlayDraft.opacity;
+ coOpacityNum.value=colorOverlayDraft.opacity;
+ coColor.value=hexLower;
+ if(coColorHex)coColorHex.textContent=hexUpper;
+ const rightRect=$('right').getBoundingClientRect();
+ const trigRect=$('openColorOverlayBtn')?.getBoundingClientRect();
+ const mw=colorOverlayModal.offsetWidth||348, mh=colorOverlayModal.offsetHeight||280;
+ colorOverlayPos={
+  x:Math.max(8,rightRect.left-mw-14),
+  y:Math.max(52,Math.min(innerHeight-mh-16,(trigRect?trigRect.top-90:90)))
+ };
+ colorOverlayModal.inert=false;
+ colorOverlayModal.style.transform='translate3d('+Math.round(colorOverlayPos.x)+'px,'+Math.round(colorOverlayPos.y)+'px,0)';
+ colorOverlayModal.classList.add('visible');
+ if($('colorOverlay'))$('colorOverlay').checked=true;
+ applyLiveColorOverlayOnly();
+}
+function closeColorOverlayModal(commit){
+ if(!colorOverlayModalOpen)return;
+ if(eyedropMode==='button'&&eyedropTarget==='color_overlay')cancelEyedropper();
+ colorOverlayModalOpen=false;
+ colorOverlayWinDrag=null;
+ colorOverlayModal.inert=true;
+ colorOverlayModal.classList.remove('visible');
+ if(altHeld)releaseAltEyedropper();else syncEyedropperUi();
+ const b=bubble();
+ if(!b){colorOverlayDraft=null;colorOverlaySnapshot=null;colorOverlayBeforeStyle=null;return}
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const l=b.text_layer||(b.text_layer={});
+ if(commit&&colorOverlayDraft){
+  const color_overlay=cloneColorOverlay({...colorOverlayDraft,enabled:true});
+  saveLastFxColorOverlay(color_overlay);
+  if($('colorOverlay'))$('colorOverlay').checked=true;
+  syncInspectorColorOverlayUi(color_overlay);
+  if(list.length>1){
+   const items=list.map(item=>{
+    const il=item.text_layer||(item.text_layer={});
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
+    Object.assign(il,st);
+    return {id:item.id,style:st};
+   });
+   pushHistoryEntry(colorOverlayBeforeStyle,captureGroupProps(list),'การปรับ Color Overlay ('+list.length+' กรอบ)');
+   queueBatchEdit(items);run(flush);
+   sidebar();applyLiveBubblesStyle(list);
+  }else{
+   const stroke=cloneStroke(l.stroke);
+   const gradient=cloneGradient(l.gradient);
+   const outer_glow=cloneOuterGlow(l.outer_glow);
+   const style={stroke,gradient,color_overlay,outer_glow};
+   Object.assign(l,style);
+   pushStyleHistory(colorOverlayBeforeStyle,captureStyle(b),'การปรับ Color Overlay');
+   queueEdit({style});run(flush);
+   sidebar();applyLiveBubbleStyle();
+  }
+ }else{
+  if(colorOverlaySnapshot instanceof Map){
+   for(const item of list){
+    const il=item.text_layer||(item.text_layer={});
+    const prevCo=colorOverlaySnapshot.get(item.id);
+    il.color_overlay=prevCo?cloneColorOverlay(prevCo):cloneColorOverlay(null);
+   }
+   const primaryRestored=colorOverlaySnapshot.get(b.id)?cloneColorOverlay(colorOverlaySnapshot.get(b.id)):cloneColorOverlay(null);
+   if($('colorOverlay'))$('colorOverlay').checked=!!primaryRestored.enabled;
+   syncInspectorColorOverlayUi(primaryRestored);
+   applyLiveBubblesStyle(list);
+  }else{
+   const restored=colorOverlaySnapshot?cloneColorOverlay(colorOverlaySnapshot):cloneColorOverlay(null);
+   l.color_overlay=restored;
+   if($('colorOverlay'))$('colorOverlay').checked=!!restored.enabled;
+   syncInspectorColorOverlayUi(restored);
+   applyLiveBubbleStyle();
+  }
+ }
+ colorOverlayDraft=null;colorOverlaySnapshot=null;colorOverlayBeforeStyle=null;
+}
+
+colorOverlayHeader.onpointerdown=e=>{
+ if(e.button!==0||e.target.closest('button')||!colorOverlayModalOpen)return;
+ const r=colorOverlayModal.getBoundingClientRect();
+ colorOverlayWinDrag={id:e.pointerId,dx:e.clientX-r.left,dy:e.clientY-r.top,width:r.width,height:r.height};
+ colorOverlayPos={x:r.left,y:r.top};
+ try{colorOverlayHeader.setPointerCapture(e.pointerId)}catch{}
+ e.preventDefault();
+};
+colorOverlayHeader.onpointermove=e=>{
+ if(!colorOverlayWinDrag||colorOverlayWinDrag.id!==e.pointerId)return;
+ colorOverlayPos={x:e.clientX-colorOverlayWinDrag.dx,y:e.clientY-colorOverlayWinDrag.dy};
+ scheduleColorOverlayModalPos();
+};
+colorOverlayHeader.onpointerup=colorOverlayHeader.onlostpointercapture=()=>{colorOverlayWinDrag=null};
+
+coClose.onclick=()=>closeColorOverlayModal(false);
+coCancel.onclick=()=>closeColorOverlayModal(false);
+coOk.onclick=()=>closeColorOverlayModal(true);
+
+coBlend.onchange=()=>{if(!colorOverlayDraft)return;const v=String(coBlend.value||'normal').toLowerCase();colorOverlayDraft.blend_mode=COLOR_OVERLAY_BLEND_MODES.includes(v)?v:'normal';applyLiveColorOverlayOnly()};
+
+coOpacity.oninput=()=>{if(!colorOverlayDraft)return;const v=Math.max(0,Math.min(100,Math.round(+coOpacity.value)));colorOverlayDraft.opacity=v;coOpacityNum.value=v;applyLiveColorOverlayOnly()};
+coOpacityNum.oninput=()=>{if(!colorOverlayDraft)return;const v=Number(coOpacityNum.value);if(Number.isFinite(v)&&v>=0&&v<=100){const c=Math.round(v);colorOverlayDraft.opacity=c;coOpacity.value=c;applyLiveColorOverlayOnly()}};
+coOpacityNum.onchange=()=>{if(colorOverlayDraft)coOpacityNum.value=colorOverlayDraft.opacity};
+
+coColor.oninput=()=>applyColorOverlayModalColor(coColor.value);
+
 // === Custom In-App Eyedropper (Offscreen Canvas Pixel Sampler + 60fps Loupe + Alt-Hold) ===
 const eyedropLoupe=$('eyedropLoupe'), edZoom=$('edZoom'), edSwatch=$('edSwatch'), edHex=$('edHex'), edTarget=$('edTarget');
 const edZoomCtx=edZoom?edZoom.getContext('2d',{alpha:false}):null;
@@ -4249,11 +4675,12 @@ function ensureSamplerCanvas(imgEl){
   artSamplerCache.set(imgEl,entry);
  }
  if(entry.srcKey!==srcKey){
-  entry.canvas.width=w;
-  entry.canvas.height=h;
-  entry.w=w;entry.h=h;
-  entry.ctx.clearRect(0,0,w,h);
-  entry.ctx.drawImage(imgEl,0,0);
+  const {cw,ch}=computePaintCanvasSize(w,h);
+  entry.canvas.width=cw;
+  entry.canvas.height=ch;
+  entry.w=cw;entry.h=ch;
+  entry.ctx.clearRect(0,0,cw,ch);
+  entry.ctx.drawImage(imgEl,0,0,cw,ch);
   entry.srcKey=srcKey;
  }
  return entry;
@@ -4273,7 +4700,7 @@ function sampleCanvasAt(clientX,clientY,clampToEdge=false){
  return {rgb:rgbArr,hex:rgbToHexUpper(rgbArr),ix:fx,iy:fy,buf};
 }
 function isColorPickContext(){
- return brushMode||gradModalOpen||strokeModalOpen||outerGlowModalOpen||eyedropMode==='button';
+ return brushMode||gradModalOpen||strokeModalOpen||colorOverlayModalOpen||outerGlowModalOpen||eyedropMode==='button';
 }
 function isEyedropperActive(){
  return !maskEdit&&!spaceHeld&&!busy&&!!page()&&(brushMode||!!bubble())&&(eyedropMode==='button'||(altHeld&&isColorPickContext()));
@@ -4287,15 +4714,18 @@ function canUseAltEyedropper(targetNode){
 function activeEyedropTarget(){
  if(eyedropMode==='button'&&eyedropTarget)return eyedropTarget;
  if(brushMode)return 'brush';
+ if(colorOverlayModalOpen)return 'color_overlay';
  if(outerGlowModalOpen)return 'outer_glow';
  if(strokeModalOpen)return 'stroke';
  if(gradModalOpen)return 'gradient';
+ if(lastColorTarget==='color_overlay')return 'color_overlay';
  if(lastColorTarget==='outer_glow')return 'outer_glow';
  return lastColorTarget==='stroke'?'stroke':'text';
 }
 function eyedropTargetLabel(target){
  if(target==='brush')return 'ดูดสี → แปรง Brush';
  if(target==='gradient')return 'ดูดสี → Gradient Stop '+(gradSelectedIdx+1);
+ if(target==='color_overlay')return 'ดูดสี → Color Overlay';
  if(target==='outer_glow')return 'ดูดสี → Outer Glow';
  if(target==='stroke')return 'ดูดสี → Stroke';
  return 'ดูดสี → สีข้อความ';
@@ -4303,6 +4733,7 @@ function eyedropTargetLabel(target){
 function eyedropPickedNote(target,hex){
  if(target==='brush')return 'ดูดสีเข้าแปรง Brush → '+hex;
  if(target==='gradient')return 'ดูดสี Gradient Stop '+(gradSelectedIdx+1)+' → '+hex;
+ if(target==='color_overlay')return 'ดูดสี Color Overlay → '+hex;
  if(target==='outer_glow')return 'ดูดสี Outer Glow → '+hex;
  if(target==='stroke')return 'ดูดสี Stroke → '+hex;
  return 'ดูดสีข้อความ → '+hex;
@@ -4317,6 +4748,15 @@ function applyEyedropSample(target,hex,commit=false,flushNow=false){
  if(!b)return;
  if(target==='gradient'){
   if(gradModalOpen&&gradDraft)applyGradientStopColor(hex);
+  return;
+ }
+ if(target==='color_overlay'){
+  lastColorTarget='color_overlay';
+  if(colorOverlayModalOpen&&colorOverlayDraft){
+   applyColorOverlayModalColor(hex);
+   return;
+  }
+  applyColorOverlayColor(b,hex,commit,flushNow);
   return;
  }
  if(target==='outer_glow'){
@@ -4395,7 +4835,7 @@ function scheduleLoupeUpdate(){
 function toggleButtonEyedropper(target){
  if(busy||maskEdit||!page()||!bubble())return;
  if(target==='gradient'&&!gradModalOpen)return;
- if(target==='text'||target==='stroke'||target==='outer_glow')lastColorTarget=target;
+ if(target==='text'||target==='stroke'||target==='color_overlay'||target==='outer_glow')lastColorTarget=target;
  if(eyedropMode==='button'&&eyedropTarget===target){
   cancelEyedropper();
   return;
@@ -4422,6 +4862,8 @@ function cancelEyedropper(){
  strokeEyedropBase=null;
  glowEyedropBefore=null;
  glowEyedropBase=null;
+ coEyedropBefore=null;
+ coEyedropBase=null;
  syncEyedropperUi();
  if(wasActive&&!altHeld)info('');
 }
@@ -4537,6 +4979,7 @@ function enterMaskModeInstant(freehand=false){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(!page()){info('เปิดโปรเจกต์ก่อนใช้งาน','','error');return}
  if(!freehand&&!bubble()){info('เลือกกรอบข้อความก่อนแก้ Mask','','error');return}
  if(maskEdit&&maskFreehand===freehand){
@@ -4699,6 +5142,7 @@ async function runSfxMaskCurrentPage(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(maskEdit)await cancelMaskEdit(true);
  const projKey=key, pageIdx=n;
  const glowVal=sfxGlowPx, incFloat=!!sfxIncludeFloating;
@@ -4769,6 +5213,7 @@ async function runSfxCleanAllPages(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
  if(maskEdit)await cancelMaskEdit(true);
  const projKey=key;
  const glowVal=sfxGlowPx, incFloat=!!sfxIncludeFloating;
@@ -5093,7 +5538,7 @@ $('viewport').onpointerdown=e=>{
   if(e.button!==0)return;
   e.preventDefault();
   const c=$('paint'), pg=page();
-  if(c&&pg&&(c.width!==pg.width||c.height!==pg.height)){c.width=pg.width;c.height=pg.height;c.style.opacity='1'}
+  if(c&&pg){ensurePaintCanvasSize(pg);c.style.opacity='1'}
   const stRect=$('stage').getBoundingClientRect(),invZoom=1/zoom;
   const pt=[(e.clientX-stRect.left)*invZoom,(e.clientY-stRect.top)*invZoom];
   drag={kind:'brushPaint',points:[pt],size:brushSize,color:brushColor,stageLeft:stRect.left,stageTop:stRect.top,invZoom,lastDrawn:null};
@@ -5129,7 +5574,7 @@ $('viewport').onpointerdown=e=>{
  }
  if(drawFrame){
   drag={kind:'draw',start:p,end:p};
-  let c=$('paint');c.width=page().width;c.height=page().height;
+  ensurePaintCanvasSize(page());
   $('viewport').setPointerCapture(e.pointerId);return
  }
  if(target){
@@ -5289,8 +5734,11 @@ $('viewport').onpointermove=e=>{
   drag.end=p;let c=$('paint'),ctx=c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
   let x=Math.min(drag.start[0],p[0]),y=Math.min(drag.start[1],p[1]),w=Math.abs(p[0]-drag.start[0]),h=Math.abs(p[1]-drag.start[1]);
+  ctx.save();
+  if(paintScaleX!==1||paintScaleY!==1)ctx.scale(paintScaleX,paintScaleY);
   ctx.fillStyle='rgba(59,130,246,0.16)';ctx.fillRect(x,y,w,h);
   ctx.strokeStyle='#3B82F6';ctx.lineWidth=Math.max(2,2/zoom);ctx.setLineDash([8,4]);ctx.strokeRect(x,y,w,h);
+  ctx.restore();
   return
  }
  if(textBar&&textBar.classList.contains('visible'))textBar.classList.add('dragging-hide');
@@ -6363,7 +6811,7 @@ const commands={
    const before=captureGroupProps(targets);
    const items=targets.map(item=>{
     const l=item.text_layer||(item.text_layer={});
-    l.stroke=cloneStroke(null);l.gradient=cloneGradient(null);l.outer_glow=cloneOuterGlow(null);
+    l.stroke=cloneStroke(null);l.gradient=cloneGradient(null);l.color_overlay=cloneColorOverlay(null);l.outer_glow=cloneOuterGlow(null);
     return {id:item.id,style:{}};
    });
    pushHistoryEntry(before,captureGroupProps(targets),'การล้าง fx ('+targets.length+' กรอบ)');
@@ -6632,6 +7080,9 @@ document.onkeydown=e=>{
  if(code==='Escape'&&(eyedropMode==='button'||eyedropDrag)){
   e.preventDefault();cancelEyedropper();return;
  }
+ if(colorOverlayModalOpen){
+  if(code==='Escape'){e.preventDefault();closeColorOverlayModal(false);return}
+ }
  if(outerGlowModalOpen){
   if(code==='Escape'){e.preventDefault();closeOuterGlowModal(false);return}
  }
@@ -6656,7 +7107,7 @@ document.onkeydown=e=>{
   if(drawFrame){e.preventDefault();drawFrame=false;bars();draw();info('');return}
   if(maskEdit){e.preventDefault();run(()=>cancelMaskEdit());return}
  }
- if(mod&&!e.altKey&&!strokeModalOpen&&!gradModalOpen&&!outerGlowModalOpen&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
+ if(mod&&!e.altKey&&!strokeModalOpen&&!gradModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
   if(code==='KeyZ'&&!e.shiftKey){e.preventDefault();run(maskEdit?undoMaskEdit:performUndo);return}
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
@@ -6664,11 +7115,11 @@ document.onkeydown=e=>{
  if(cropMode&&!mod&&!e.altKey&&(code==='Enter'||code==='NumpadEnter')){
   e.preventDefault();if(!e.repeat)run(applyCropMode);return;
  }
- if(maskEdit&&!mod&&!e.altKey&&!gradModalOpen&&!strokeModalOpen&&!outerGlowModalOpen&&(code==='Enter'||code==='NumpadEnter')){
+ if(maskEdit&&!mod&&!e.altKey&&!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&(code==='Enter'||code==='NumpadEnter')){
   e.preventDefault();if(!e.repeat)run(applyMaskEdit);return;
  }
  if(code==='Tab'&&!mod&&!e.altKey&&!e.shiftKey){
-  if(!gradModalOpen&&!strokeModalOpen&&!outerGlowModalOpen&&page()&&!maskEdit&&!cropMode){
+  if(!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&page()&&!maskEdit&&!cropMode){
    e.preventDefault();
    if(!e.repeat)toggleCompareOriginal();
    return;
@@ -6698,7 +7149,7 @@ document.onkeydown=e=>{
   }
   return;
  }
- if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||outerGlowModalOpen))return;
+ if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||colorOverlayModalOpen||outerGlowModalOpen))return;
  let c=SINGLE_KEY_COMMANDS[code];
  if(c&&!mod&&!e.altKey){e.preventDefault();run(commands[c][1]);return}
  if(move&&!maskEdit&&!cropMode&&bubble()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
@@ -6749,6 +7200,520 @@ document.onkeydown=e=>{
   scheduleTextBar();
  }
 };
+// === Style Library (★ คลังสไตล์ + ชุดสีประจำเรื่อง, Persistent in %LOCALAPPDATA%\ManhwaOCREditor) ===
+const LEFT_TAB_KEY='manhwa_left_tab';
+const LIB_FOLDER_KEY='manhwa_lib_folder';
+let leftTab='bubbles';
+let libSelectedFolder='';
+let styleLibrary={folders:[],styles:[],swatches:[]};
+let libraryLoaded=false;
+
+function setLeftTab(tabName,persist=true){
+ const next=tabName==='library'?'library':'bubbles';
+ leftTab=next;
+ const tb=$('leftTabBubbles'), tl=$('leftTabLibrary');
+ const pb=$('leftPaneBubbles'), pl=$('leftPaneLibrary');
+ if(tb){tb.classList.toggle('active',next==='bubbles');tb.setAttribute('aria-selected',next==='bubbles'?'true':'false')}
+ if(tl){tl.classList.toggle('active',next==='library');tl.setAttribute('aria-selected',next==='library'?'true':'false')}
+ if(pb)pb.hidden=next!=='bubbles';
+ if(pl)pl.hidden=next!=='library';
+ if(persist){try{localStorage.setItem(LEFT_TAB_KEY,next)}catch{}}
+ if(next==='library'){
+  if(!libraryLoaded)run(()=>loadStyleLibrary(true));
+  else renderStyleLibrary();
+ }
+}
+async function loadStyleLibrary(force=false){
+ if(libraryLoaded&&!force)return styleLibrary;
+ const data=await api('library');
+ styleLibrary={
+  folders:Array.isArray(data?.folders)?data.folders:[],
+  styles:Array.isArray(data?.styles)?data.styles:[],
+  swatches:Array.isArray(data?.swatches)?data.swatches:[]
+ };
+ libraryLoaded=true;
+ if(libSelectedFolder&&!styleLibrary.folders.some(f=>f.id===libSelectedFolder)){
+  libSelectedFolder='';
+  try{localStorage.setItem(LIB_FOLDER_KEY,'')}catch{}
+ }
+ renderStyleLibrary();
+ return styleLibrary;
+}
+function renderStylePreviewBox(box,st,scale=0.55){
+ if(!box)return;
+ box.replaceChildren();
+ const glowEl=el('span','กข!'), strokeEl=el('span','กข!'), fillEl=el('span','กข!');
+ glowEl.className='txt-glow';glowEl.setAttribute('aria-hidden','true');
+ strokeEl.className='txt-stroke';strokeEl.setAttribute('aria-hidden','true');
+ fillEl.className='txt-fill';
+ const fontFam=(st.include_font&&st.font_choice)?family(st.font_choice):'';
+ if(fontFam){
+  glowEl.style.fontFamily=fontFam;
+  strokeEl.style.fontFamily=fontFam;
+  fillEl.style.fontFamily=fontFam;
+ }
+ if(st.include_fx){
+  const baseRgb=Array.isArray(st.color)&&st.color.length===3?st.color:[255,255,255];
+  const s=normalizeStroke(st.stroke);
+  const g=normalizeGradient(st.gradient);
+  const co=normalizeColorOverlay(st.color_overlay);
+  const og=normalizeOuterGlow(st.outer_glow);
+  if(g.enabled){
+   fillEl.style.backgroundImage=buildCssGradient(g,baseRgb,co);
+   fillEl.style.backgroundClip='text';
+   fillEl.style.webkitBackgroundClip='text';
+   fillEl.style.webkitTextFillColor='transparent';
+  }else if(co.enabled&&co.opacity>0){
+   fillEl.style.color=rgb(blendRgb(baseRgb,hexToRgb(co.color),co.blend_mode,co.opacity));
+  }else{
+   fillEl.style.color=rgb(baseRgb);
+  }
+  if(s.enabled){
+   const colStr=rgb(s.color);
+   const sw=Math.max(1,s.size*scale);
+   strokeEl.hidden=false;
+   strokeEl.style.opacity=String(s.opacity/100);
+   strokeEl.style.mixBlendMode=s.blend_mode.toLowerCase();
+   strokeEl.style.color=colStr;
+   strokeEl.style.webkitTextFillColor=s.position==='outside'?colStr:'transparent';
+   strokeEl.style.webkitTextStroke=(s.position==='outside'?(2*sw):sw).toFixed(2)+'px '+colStr;
+   strokeEl.style.paintOrder='stroke fill';
+   strokeEl.style.zIndex=s.position==='outside'?'1':'3';
+  }else{
+   strokeEl.hidden=true;
+  }
+  if(og.enabled&&og.opacity>0&&og.size>0){
+   const gSize=Math.min(18,Math.max(1.5,og.size*scale));
+   const spreadFrac=og.spread/100;
+   const coreSpread=gSize*spreadFrac*0.6;
+   const blurPx=Math.max(0.8,gSize*(1-spreadFrac*0.65)*0.55);
+   glowEl.hidden=false;
+   glowEl.style.opacity=String(og.opacity/100);
+   glowEl.style.mixBlendMode=og.blend_mode==='linear_dodge'?'plus-lighter':og.blend_mode;
+   glowEl.style.color=og.color;
+   glowEl.style.webkitTextFillColor=og.color;
+   if(coreSpread>0.1){
+    glowEl.style.webkitTextStroke=(2*coreSpread).toFixed(2)+'px '+og.color;
+    glowEl.style.paintOrder='stroke fill';
+   }
+   glowEl.style.filter='blur('+blurPx.toFixed(2)+'px)';
+  }else{
+   glowEl.hidden=true;
+  }
+ }else{
+  fillEl.style.color='#f4f5f7';
+  strokeEl.hidden=true;
+  glowEl.hidden=true;
+ }
+ box.append(glowEl,strokeEl,fillEl);
+}
+function renderStyleLibrary(){
+ const sel=$('libFolderSelect'), delFBtn=$('libDelFolderBtn');
+ const grid=$('libStyleGrid'), swGrid=$('libSwatchGrid');
+ if(sel){
+  const cur=libSelectedFolder;
+  sel.replaceChildren(new Option('ทุกเรื่อง (ทั้งหมด)',''));
+  for(const f of styleLibrary.folders){
+   sel.append(new Option(f.name,f.id));
+  }
+  sel.value=styleLibrary.folders.some(f=>f.id===cur)?cur:'';
+  libSelectedFolder=sel.value;
+ }
+ if(delFBtn)delFBtn.hidden=!libSelectedFolder;
+ const activeFolder=libSelectedFolder;
+ const folderById=new Map(styleLibrary.folders.map(f=>[f.id,f.name]));
+
+ if(grid){
+  grid.replaceChildren();
+  const list=activeFolder
+   ? styleLibrary.styles.filter(s=>s.folder_id===activeFolder)
+   : styleLibrary.styles;
+  if(!list.length){
+   const em=el('div','ยังไม่มีสไตล์ในหมวดนี้ — เลือกบับเบิลแล้วกด "+ บันทึกสไตล์นี้"');
+   em.className='lib-empty';
+   em.style.gridColumn='1 / -1';
+   grid.append(em);
+  }else{
+   for(const st of list){
+    const card=el('div');
+    card.className='lib-style-card';
+    card.dataset.styleId=st.id;
+    card.setAttribute('role','button');
+    card.setAttribute('tabindex','0');
+    const folderLabel=st.folder_id?(folderById.get(st.folder_id)||''):'';
+    const parts=[];
+    if(st.include_fx)parts.push('สี+fx');
+    if(st.include_font&&st.font_choice)parts.push('ฟอนต์: '+st.font_choice);
+    if(st.include_frame_type&&st.frame_type)parts.push('กรอบ: '+(FRAME_SHORT[st.frame_type]||st.frame_type));
+    card.title=st.name+(folderLabel?' ['+folderLabel+']':'')+' · '+parts.join(' · ')+' (คลิกเพื่อแปะ · คลิกขวาหรือ × เพื่อลบ)';
+    const pv=el('div');pv.className='lib-style-preview';
+    renderStylePreviewBox(pv,st,0.55);
+    const nm=el('div',st.name);nm.className='lib-style-name';
+    const badges=el('div');badges.className='lib-style-badges';
+    if(st.include_fx){const b=el('span','fx');b.className='lib-badge b-fx';badges.append(b)}
+    if(st.include_font){const b=el('span','ฟอนต์');b.className='lib-badge b-font';b.title=st.font_choice||'';badges.append(b)}
+    if(st.include_frame_type){const b=el('span',st.frame_type||'กรอบ');b.className='lib-badge b-frame';badges.append(b)}
+    const delBtn=el('button','×');
+    delBtn.type='button';
+    delBtn.className='lib-style-del';
+    delBtn.title='ลบสไตล์ "'+st.name+'"';
+    delBtn.setAttribute('aria-label','ลบสไตล์ '+st.name);
+    delBtn.onclick=e=>{e.stopPropagation();run(()=>deleteLibraryStyle(st.id,st.name))};
+    card.append(delBtn,pv,nm,badges);
+    card.onclick=()=>run(()=>applyLibraryStyle(st));
+    card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();run(()=>applyLibraryStyle(st))}};
+    card.oncontextmenu=e=>{e.preventDefault();run(()=>deleteLibraryStyle(st.id,st.name))};
+    grid.append(card);
+   }
+  }
+ }
+
+ if(swGrid){
+  swGrid.replaceChildren();
+  const swList=activeFolder
+   ? styleLibrary.swatches.filter(sw=>sw.folder_id===activeFolder)
+   : styleLibrary.swatches;
+  if(!swList.length){
+   const em=el('div','ยังไม่มีชุดสี — กด "+ เก็บสีนี้" เพื่อเก็บสีประจำเรื่อง');
+   em.className='lib-empty';
+   em.style.width='100%';
+   swGrid.append(em);
+  }else{
+   for(const sw of swList){
+    const chip=el('div');
+    chip.className='lib-swatch-chip';
+    chip.dataset.swatchId=sw.id;
+    chip.dataset.swatchColor=sw.color;
+    chip.style.background=sw.color;
+    chip.setAttribute('role','button');
+    chip.setAttribute('tabindex','0');
+    const hexUp=String(sw.color||'#000000').toUpperCase();
+    const fLabel=sw.folder_id?(folderById.get(sw.folder_id)||''):'';
+    chip.title='ใช้สี '+hexUp+(fLabel?' ['+fLabel+']':'')+' (คลิกขวาหรือ × เพื่อลบ)';
+    const xBtn=el('button','×');
+    xBtn.type='button';
+    xBtn.className='lib-swatch-del';
+    xBtn.title='ลบสี '+hexUp;
+    xBtn.setAttribute('aria-label','ลบสี '+hexUp);
+    xBtn.onclick=e=>{e.stopPropagation();run(()=>deleteLibrarySwatch(sw.id,hexUp))};
+    chip.append(xBtn);
+    chip.onclick=()=>run(()=>applyLibrarySwatch(sw.color));
+    chip.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();run(()=>applyLibrarySwatch(sw.color))}};
+    chip.oncontextmenu=e=>{e.preventDefault();run(()=>deleteLibrarySwatch(sw.id,hexUp))};
+    swGrid.append(chip);
+   }
+  }
+ }
+}
+async function deleteLibraryStyle(styleId,styleName=''){
+ const res=await api('library/styles/'+encodeURIComponent(styleId),null,{method:'DELETE'});
+ if(res?.library)styleLibrary=res.library;
+ renderStyleLibrary();
+ info('ลบสไตล์'+(styleName?' "'+styleName+'"':'')+' แล้ว');
+}
+async function deleteLibrarySwatch(swatchId,hexLabel=''){
+ const res=await api('library/swatches?id='+encodeURIComponent(swatchId),null,{method:'DELETE'});
+ if(res?.library)styleLibrary=res.library;
+ renderStyleLibrary();
+ info('ลบสี'+(hexLabel?' '+hexLabel:'')+' ออกจากชุดสีแล้ว');
+}
+async function deleteSelectedLibraryFolder(){
+ if(!libSelectedFolder)return;
+ const folderObj=styleLibrary.folders.find(f=>f.id===libSelectedFolder);
+ const res=await api('library/folders/'+encodeURIComponent(libSelectedFolder),null,{method:'DELETE'});
+ if(res?.library)styleLibrary=res.library;
+ libSelectedFolder='';
+ try{localStorage.setItem(LIB_FOLDER_KEY,'')}catch{}
+ renderStyleLibrary();
+ info('ลบโฟลเดอร์'+(folderObj?' "'+folderObj.name+'"':'')+' แล้ว');
+}
+function openAddFolderModal(){
+ const m=modal('สร้างโฟลเดอร์ชื่อเรื่องใหม่');
+ const lbl=el('label','ชื่อเรื่อง / โฟลเดอร์');
+ const inp=el('input');
+ inp.id='libFolderNameInput';
+ inp.type='text';
+ inp.maxLength=80;
+ inp.placeholder='เช่น Solo Leveling, Omniscient Reader…';
+ lbl.append(inp);
+ const actions=el('div');actions.className='modal-actions';
+ const cancelBtn=btn('ยกเลิก',()=>$('dialog').close());
+ const okBtn=btn('สร้างโฟลเดอร์',async()=>{
+  const name=inp.value.trim();
+  if(!name){info('กรุณาพิมพ์ชื่อโฟลเดอร์เรื่อง','','error');inp.focus();return}
+  const res=await api('library/folders',{name});
+  if(res?.library)styleLibrary=res.library;
+  if(res?.folder?.id){
+   libSelectedFolder=res.folder.id;
+   try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+  }
+  $('dialog').close();
+  renderStyleLibrary();
+  info('สร้างโฟลเดอร์ "'+name+'" แล้ว');
+ });
+ okBtn.id='libFolderCreateConfirm';
+ okBtn.className='primary';
+ inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();okBtn.click()}};
+ actions.append(cancelBtn,okBtn);
+ m.append(lbl,actions);
+ setTimeout(()=>inp.focus(),20);
+}
+function openSaveStyleModal(){
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนบันทึกสไตล์','','error');return}
+ const l=b.text_layer||{};
+ const snap={
+  color:Array.isArray(l.color)&&l.color.length===3?[...l.color]:[0,0,0],
+  stroke:cloneStroke(l.stroke),
+  gradient:cloneGradient(l.gradient),
+  color_overlay:cloneColorOverlay(l.color_overlay),
+  outer_glow:cloneOuterGlow(l.outer_glow),
+  font_choice:b.font_choice||fonts[0]||'',
+  frame_type:b.frame_type||'normal'
+ };
+ const m=modal('บันทึกสไตล์ลงคลัง (★ Library)');
+ const pvWrap=el('div');pvWrap.className='lib-save-preview';
+ const fLbl=el('label','โฟลเดอร์ชื่อเรื่อง');
+ const fSel=el('select');fSel.id='libSaveFolder';
+ fSel.append(new Option('-- ทุกเรื่อง / ไม่ระบุโฟลเดอร์ --',''));
+ for(const f of styleLibrary.folders)fSel.append(new Option(f.name,f.id));
+ fSel.value=styleLibrary.folders.some(f=>f.id===libSelectedFolder)?libSelectedFolder:'';
+ fLbl.append(fSel);
+
+ const nfLbl=el('label','หรือพิมพ์ชื่อเรื่องใหม่ (ถ้าต้องการสร้างโฟลเดอร์ใหม่ทันที)');
+ const nfInp=el('input');nfInp.id='libSaveNewFolder';nfInp.type='text';nfInp.maxLength=80;
+ nfInp.placeholder='เว้นว่างไว้หากใช้โฟลเดอร์ด้านบน';
+ nfLbl.append(nfInp);
+
+ const nLbl=el('label','ชื่อสไตล์');
+ const nInp=el('input');nInp.id='libSaveName';nInp.type='text';nInp.maxLength=80;
+ nInp.placeholder='เช่น ตะโกนไฟแดง, ความคิดขอบขาว, เสียงเอฟเฟกต์…';
+ nLbl.append(nInp);
+
+ const checks=el('div');checks.className='lib-check-list';
+ const makeOpt=(idName,title,sub,checked)=>{
+  const lab=el('label');lab.className='lib-check-item';
+  const cb=el('input');cb.type='checkbox';cb.id=idName;cb.checked=checked;
+  const txtWrap=el('span');
+  txtWrap.append(document.createTextNode(title));
+  if(sub){const sm=el('span',sub);sm.className='lib-check-sub';txtWrap.append(sm)}
+  lab.append(cb,txtWrap);
+  return {lab,cb};
+ };
+ const optFx=makeOpt('libOptFx','สี + Layer Style (fx ครบ 4 ตัว)','Stroke · Gradient Overlay · Color Overlay · Outer Glow',true);
+ const optFont=makeOpt('libOptFont','รวมฟอนต์ด้วย','ฟอนต์ปัจจุบัน: '+(snap.font_choice||'-')+' (ถ้าไม่ติ๊ก เวลากดแปะจะคงฟอนต์เดิมของบับเบิลไว้)',false);
+ const optFrame=makeOpt('libOptFrame','รวมประเภทกรอบ (frame_type) ด้วย','กรอบปัจจุบัน: '+(FRAME_SHORT[snap.frame_type]||snap.frame_type)+' (ถ้าไม่ติ๊กจะคงประเภทกรอบเดิมไว้)',false);
+ checks.append(optFx.lab,optFont.lab,optFrame.lab);
+
+ const refreshModalPreview=()=>{
+  renderStylePreviewBox(pvWrap,{
+   ...snap,
+   include_fx:optFx.cb.checked,
+   include_font:optFont.cb.checked,
+   include_frame_type:optFrame.cb.checked
+  },0.72);
+ };
+ optFx.cb.onchange=refreshModalPreview;
+ optFont.cb.onchange=refreshModalPreview;
+ optFrame.cb.onchange=refreshModalPreview;
+ refreshModalPreview();
+
+ const actions=el('div');actions.className='modal-actions';
+ const cancelBtn=btn('ยกเลิก',()=>$('dialog').close());
+ const okBtn=btn('บันทึกสไตล์',async()=>{
+  const styleName=nInp.value.trim();
+  if(!styleName){info('กรุณาตั้งชื่อสไตล์ก่อนบันทึก','','error');nInp.focus();return}
+  if(!optFx.cb.checked&&!optFont.cb.checked&&!optFrame.cb.checked){
+   info('กรุณาติ๊กเลือกอย่างน้อย 1 องค์ประกอบที่จะบันทึก','','error');
+   return;
+  }
+  const payload={
+   name:styleName,
+   folder_id:fSel.value,
+   new_folder_name:nfInp.value.trim(),
+   include_fx:optFx.cb.checked,
+   include_font:optFont.cb.checked,
+   include_frame_type:optFrame.cb.checked,
+   color:[...snap.color],
+   stroke:cloneStroke(snap.stroke),
+   gradient:cloneGradient(snap.gradient),
+   color_overlay:cloneColorOverlay(snap.color_overlay),
+   outer_glow:cloneOuterGlow(snap.outer_glow),
+   font_choice:optFont.cb.checked?snap.font_choice:'',
+   frame_type:optFrame.cb.checked?snap.frame_type:''
+  };
+  const res=await api('library/styles',payload);
+  if(res?.library)styleLibrary=res.library;
+  if(res?.folder?.id){
+   libSelectedFolder=res.folder.id;
+   try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+  }
+  $('dialog').close();
+  setLeftTab('library');
+  renderStyleLibrary();
+  info('บันทึกสไตล์ "'+styleName+'" ลงคลังแล้ว');
+ });
+ okBtn.id='libSaveConfirm';
+ okBtn.className='primary';
+ nInp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();okBtn.click()}};
+ actions.append(cancelBtn,okBtn);
+ m.append(pvWrap,fLbl,nfLbl,nLbl,checks,actions);
+ setTimeout(()=>nInp.focus(),20);
+}
+async function applyLibraryStyle(st){
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนใช้สไตล์','','error');return}
+ if(maskEdit){info('กรุณาออกจากโหมดแก้ Mask ก่อนใช้สไตล์','','error');return}
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(outerGlowModalOpen)closeOuterGlowModal(false);
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const before=captureGroupProps(list);
+ const items=[];
+ for(const item of list){
+  const il=item.text_layer||(item.text_layer={});
+  const patch={id:item.id};
+  if(st.include_fx){
+   if(Array.isArray(st.color)&&st.color.length===3){
+    il.color=[...st.color];
+    patch.color=[...st.color];
+   }
+   const fxObj={
+    stroke:cloneStroke(st.stroke),
+    gradient:cloneGradient(st.gradient),
+    color_overlay:cloneColorOverlay(st.color_overlay),
+    outer_glow:cloneOuterGlow(st.outer_glow)
+   };
+   Object.assign(il,fxObj);
+   patch.style=fxObj;
+  }
+  if(st.include_font&&st.font_choice){
+   const optList=availableFonts.length?availableFonts:fonts;
+   const resolved=resolveFontOption(st.font_choice,optList);
+   const chosenFont=(resolved&&resolved.value&&!resolved.missing)?resolved.value:st.font_choice;
+   item.font_choice=chosenFont;
+   il.font_choice=chosenFont;
+   patch.font_choice=chosenFont;
+  }
+  if(st.include_frame_type&&st.frame_type){
+   item.frame_type=st.frame_type;
+   patch.frame_type=st.frame_type;
+   if(!st.include_font)patch.preserve_font=true;
+  }
+  items.push(patch);
+ }
+ pushHistoryEntry(before,captureGroupProps(list),'ใช้สไตล์ "'+st.name+'"'+(list.length>1?' ('+list.length+' กรอบ)':''));
+ if(list.length>1){
+  queueBatchEdit(items);
+ }else{
+  const {id:_dropId,...singlePatch}=items[0];
+  queueEdit(singlePatch);
+ }
+ await flush();
+ if(st.include_fx&&view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){
+  view='thai';image();draw();bars();
+ }else{
+  applyLiveBubblesStyle(list);
+ }
+ sidebar();inspect();syncTextBarValues();
+ info('ใช้สไตล์ "'+st.name+'" แล้ว'+(list.length>1?' ('+list.length+' กรอบ)':''));
+}
+async function addCurrentColorSwatch(){
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนเก็บสี','','error');return}
+ const l=b.text_layer||{};
+ let hexLower='';
+ if(colorOverlayModalOpen&&colorOverlayDraft){
+  hexLower=normalizeColorOverlay(colorOverlayDraft).color;
+ }else if(l.color_overlay?.enabled){
+  hexLower=normalizeColorOverlay(l.color_overlay).color;
+ }else{
+  hexLower=rgb(Array.isArray(l.color)&&l.color.length===3?l.color:[0,0,0]).toLowerCase();
+ }
+ const res=await api('library/swatches',{color:hexLower,folder_id:libSelectedFolder});
+ if(res?.library)styleLibrary=res.library;
+ renderStyleLibrary();
+ info(res?.duplicate?('มีสี '+hexLower.toUpperCase()+' อยู่ในชุดสีนี้แล้ว'):('เก็บสี '+hexLower.toUpperCase()+' ลงชุดสีแล้ว'));
+}
+async function applyLibrarySwatch(hexVal){
+ if(!hexVal)return;
+ const hexLower=rgbToHexUpper(hexToRgb(hexVal)).toLowerCase();
+ if(colorOverlayModalOpen&&colorOverlayDraft){
+  applyColorOverlayModalColor(hexLower);
+  info('เปลี่ยนสี Color Overlay → '+hexLower.toUpperCase());
+  return;
+ }
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนใช้สี','','error');return}
+ if(maskEdit){info('กรุณาออกจากโหมดแก้ Mask ก่อนใช้สี','','error');return}
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const useOverlay=!!(b.text_layer?.color_overlay?.enabled);
+ const before=captureGroupProps(list);
+ if(useOverlay){
+  const items=[];
+  for(const item of list){
+   const il=item.text_layer||(item.text_layer={});
+   const co=cloneColorOverlay({...resolveColorOverlayForEnable(il.color_overlay),enabled:true,color:hexLower});
+   const st={
+    stroke:cloneStroke(il.stroke),
+    gradient:cloneGradient(il.gradient),
+    color_overlay:co,
+    outer_glow:cloneOuterGlow(il.outer_glow)
+   };
+   Object.assign(il,st);
+   items.push({id:item.id,style:st});
+  }
+  saveLastFxColorOverlay(list[0].text_layer.color_overlay);
+  pushHistoryEntry(before,captureGroupProps(list),'เปลี่ยนสี Color Overlay ('+hexLower.toUpperCase()+')');
+  if(list.length>1)queueBatchEdit(items);
+  else queueEdit({style:items[0].style});
+  await flush();
+  if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
+  else applyLiveBubblesStyle(list);
+  sidebar();inspect();
+  info('เปลี่ยนสี Color Overlay → '+hexLower.toUpperCase()+(list.length>1?' ('+list.length+' กรอบ)':''));
+ }else{
+  const col=triplet(hexLower);
+  const items=[];
+  for(const item of list){
+   const il=item.text_layer||(item.text_layer={});
+   il.color=[...col];
+   items.push({id:item.id,color:[...col]});
+  }
+  pushHistoryEntry(before,captureGroupProps(list),'เปลี่ยนสีข้อความ ('+hexLower.toUpperCase()+')');
+  if(list.length>1)queueBatchEdit(items);
+  else queueEdit({color:[...col]});
+  await flush();
+  if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
+  else applyLiveBubblesStyle(list);
+  inspect();syncTextBarValues();
+  info('เปลี่ยนสีข้อความ → '+hexLower.toUpperCase()+(list.length>1?' ('+list.length+' กรอบ)':''));
+ }
+}
+function initStyleLibrary(){
+ let savedTab='bubbles', savedFolder='';
+ try{
+  savedTab=localStorage.getItem(LEFT_TAB_KEY)||'bubbles';
+  savedFolder=localStorage.getItem(LIB_FOLDER_KEY)||'';
+ }catch{}
+ libSelectedFolder=savedFolder;
+ $('leftTabBubbles')?.addEventListener('click',()=>setLeftTab('bubbles',true));
+ $('leftTabLibrary')?.addEventListener('click',()=>setLeftTab('library',true));
+ $('libFolderSelect')?.addEventListener('change',e=>{
+  libSelectedFolder=e.target.value||'';
+  try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+  renderStyleLibrary();
+ });
+ $('libAddFolderBtn')?.addEventListener('click',()=>openAddFolderModal());
+ $('libDelFolderBtn')?.addEventListener('click',()=>run(deleteSelectedLibraryFolder));
+ $('libSaveStyleBtn')?.addEventListener('click',()=>openSaveStyleModal());
+ $('libAddSwatchBtn')?.addEventListener('click',()=>run(addCurrentColorSwatch));
+ setLeftTab(savedTab,false);
+}
+
 applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
 {
  const savedRotGuides=localStorage.getItem(ROTATE_GUIDES_KEY);
@@ -6756,9 +7721,10 @@ applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
 }
 initSfxControls();
 initBrushControls();
+initStyleLibrary();
 restorePanels();
 refresh();
-run(async()=>{await loadPresets();let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
+run(async()=>{await loadPresets();loadStyleLibrary().catch(()=>{});let last=localStorage.getItem('studio-project');if(last){let record=(await api('projects')).find(x=>x[0]===last);if(record)await project(...record)}});
 setTimeout(()=>{if(!drag&&!maskEdit)checkForAppUpdate(true)},1500);
 
 $('viewport').addEventListener('pointerleave',()=>{cursorPoint=null;clearRotNear();updateCursor();if(!eyedropDrag&&eyedropLoupe)eyedropLoupe.hidden=true});

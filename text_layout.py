@@ -1506,7 +1506,7 @@ def scale_text_layer(image,bubble,old_layer,sx,sy,shift_y):
     if c_size>0:out['custom_size']=c_size
     if c_width>0:out['custom_width']=c_width
     if c_off:out['text_offset']=c_off
-    out.update({k:old_layer[k] for k in ('stroke','gradient','outer_glow','manual_effects') if k in old_layer})
+    out.update({k:old_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','manual_effects') if k in old_layer})
     return out
 
 
@@ -2917,7 +2917,7 @@ def composite_text_crop(crop,bubbles,origin):
             tile=tile.rotate(-layer['rotation'],resample=Image.Resampling.BICUBIC,expand=True)
             bounds=tile.getchannel('A').getbbox()
             if bounds:tile=tile.crop(bounds)
-        if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','outer_glow')):
+        if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
             from text_style_sampler import styled_tile
             tile=styled_tile(tile,layer)
         left=round((b[0]+b[2]-tile.width)/2)-x;top=round((b[1]+b[3]-tile.height)/2)-y

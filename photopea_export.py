@@ -6,9 +6,13 @@ import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from PIL import Image
 from text_layout import FONT_NAME, FONT_POSTSCRIPT, resolve_font, _read_font_entry, _match_entry
 
 PHOTOPEA_URL='https://www.photopea.com'
+TALL_IMAGE_THRESHOLD = 16000
+TALL_CHUNK_MAX_PX = 10000
+TALL_TIMEOUT_MS = 240000
 
 
 HOST_HTML="""<!doctype html>
@@ -142,53 +146,75 @@ def _photopea_build_pass1_script(payload):
         if (job.source_psd) {
             removeVisibleTextLayers(mainDoc, true);
             if (job.has_inpaint_replace) {
-                if (app.documents.length < 2) throw new Error('Updated inpaint document missing in Photopea');
                 var targetName = job.inpaint_layer_name || 'inpaint';
                 var inpaintLayer = findImageLayerCI(mainDoc, targetName);
                 if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
                     inpaintLayer = findImageLayerCI(mainDoc, 'inpaint');
                 }
-                var patchDoc = app.documents[1];
-                app.activeDocument = patchDoc;
-                var tmpName = '__MANHWA_INPAINT_TMP__';
-                patchDoc.activeLayer.name = tmpName;
-                if (inpaintLayer) {
-                    var origName = inpaintLayer.name;
-                    var origVis = inpaintLayer.visible;
-                    var origOp = inpaintLayer.opacity;
-                    var origBlend = inpaintLayer.blendMode;
-                    var placedDirectly = false;
-                    try {
-                        patchDoc.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
-                        placedDirectly = true;
-                    } catch (eDup) {
-                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                if (job.inpaint_premerged_name) {
+                    var repl = findImageLayerCI(mainDoc, job.inpaint_premerged_name) || mainDoc.layers[0];
+                    if (inpaintLayer && repl !== inpaintLayer) {
+                        var origName = inpaintLayer.name;
+                        var origVis = inpaintLayer.visible;
+                        var origOp = inpaintLayer.opacity;
+                        var origBlend = inpaintLayer.blendMode;
+                        try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMoveP) {}
+                        try { repl.opacity = origOp; } catch (eOpP) {}
+                        try { repl.blendMode = origBlend; } catch (eBmP) {}
+                        repl.visible = origVis;
+                        try { inpaintLayer.allLocked = false; } catch (eLkP) {}
+                        inpaintLayer.remove();
+                        repl.name = origName;
+                    } else if (repl) {
+                        repl.name = targetName || 'inpaint';
                     }
-                    patchDoc.close(SaveOptions.DONOTSAVECHANGES);
-                    app.activeDocument = mainDoc;
-                    var repl = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
-                    if (!placedDirectly) {
-                        try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMove) {}
-                    }
-                    var rb = repl.bounds;
-                    repl.translate(-rb[0].value, -rb[1].value);
-                    try { repl.opacity = origOp; } catch (eOp) {}
-                    try { repl.blendMode = origBlend; } catch (eBm) {}
-                    repl.visible = origVis;
-                    try { inpaintLayer.allLocked = false; } catch (eLk) {}
-                    inpaintLayer.remove();
-                    repl.name = origName;
+                    out.clean_layers++;
                 } else {
-                    patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
-                    patchDoc.close(SaveOptions.DONOTSAVECHANGES);
-                    app.activeDocument = mainDoc;
-                    var addedInp = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
-                    var rb2 = addedInp.bounds;
-                    addedInp.translate(-rb2[0].value, -rb2[1].value);
-                    addedInp.name = targetName || 'inpaint';
+                    if (app.documents.length < 2) throw new Error('Updated inpaint document missing in Photopea');
+                    var patchDoc = app.documents[1];
+                    app.activeDocument = patchDoc;
+                    var tmpName = '__MANHWA_INPAINT_TMP__';
+                    patchDoc.activeLayer.name = tmpName;
+                    if (inpaintLayer) {
+                        var origName = inpaintLayer.name;
+                        var origVis = inpaintLayer.visible;
+                        var origOp = inpaintLayer.opacity;
+                        var origBlend = inpaintLayer.blendMode;
+                        var placedDirectly = false;
+                        try {
+                            patchDoc.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
+                            placedDirectly = true;
+                        } catch (eDup) {
+                            patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                        }
+                        patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                        app.activeDocument = mainDoc;
+                        var repl = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
+                        if (!placedDirectly) {
+                            try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMove) {}
+                        }
+                        var rb = repl.bounds;
+                        repl.translate(-rb[0].value, -rb[1].value);
+                        try { repl.opacity = origOp; } catch (eOp) {}
+                        try { repl.blendMode = origBlend; } catch (eBm) {}
+                        repl.visible = origVis;
+                        try { inpaintLayer.allLocked = false; } catch (eLk) {}
+                        inpaintLayer.remove();
+                        repl.name = origName;
+                    } else {
+                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                        patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                        app.activeDocument = mainDoc;
+                        var addedInp = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
+                        var rb2 = addedInp.bounds;
+                        addedInp.translate(-rb2[0].value, -rb2[1].value);
+                        addedInp.name = targetName || 'inpaint';
+                    }
+                    out.clean_layers++;
                 }
-                out.clean_layers++;
             }
+        } else if (job.preassembled) {
+            out.clean_layers = job.preassembled_clean_layers || 0;
         } else {
             mainDoc.activeLayer.name = 'Background';
             for (var i = 0; i < job.patches.length; i++) {
@@ -373,13 +399,51 @@ class _TransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _slice_image_chunks(img_path, chunk_dir, prefix, max_px=TALL_CHUNK_MAX_PX):
+    """Split a large image into fast PNG chunks (<= max_px per side) for single-document Photopea assembly."""
+    chunk_dir = Path(chunk_dir)
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    chunks = []
+    with Image.open(img_path) as im:
+        w, h = im.size
+        src = im.convert('RGBA') if 'A' in im.getbands() else im.convert('RGB')
+        idx = 0
+        for y0 in range(0, h, max_px):
+            y1 = min(h, y0 + max_px)
+            for x0 in range(0, w, max_px):
+                x1 = min(w, x0 + max_px)
+                tile = src.crop((x0, y0, x1, y1))
+                out_path = chunk_dir / f'{prefix}_{idx}.png'
+                tile.save(out_path, format='PNG', compress_level=1)
+                chunks.append({'path': str(out_path), 'left': x0, 'top': y0, 'width': x1 - x0, 'height': y1 - y0})
+                idx += 1
+    return {'width': w, 'height': h, 'chunks': chunks}
+
+
+def _job_doc_dimensions(job):
+    w = int(job.get('doc_width') or 0)
+    h = int(job.get('doc_height') or 0)
+    if w > 0 and h > 0:
+        return w, h
+    for key_path in ('background', 'inpaint_replace_path'):
+        raw = str(job.get(key_path) or '').strip()
+        if raw and Path(raw).is_file():
+            try:
+                with Image.open(raw) as im:
+                    return int(im.width), int(im.height)
+            except Exception:
+                pass
+    return 0, 0
+
+
 class PhotopeaSession:
     """Reusable headless Playwright Chromium session driving Photopea's Live Messaging API."""
 
-    def __init__(self, url=PHOTOPEA_URL, headless=True, timeout_ms=120000, fonts_dir=None):
+    def __init__(self, url=PHOTOPEA_URL, headless=True, timeout_ms=120000, fonts_dir=None, disable_webgl=False):
         self.url=url
         self.headless=headless
         self.timeout_ms=int(timeout_ms)
+        self.disable_webgl=bool(disable_webgl)
         self._playwright=None
         self._browser=None
         self._context=None
@@ -395,20 +459,29 @@ class PhotopeaSession:
 
     def _launch_browser(self):
         env_channel=(os.environ.get('MANHWA_PHOTOPEA_CHANNEL') or '').strip()
+        launch_kwargs = {'headless': self.headless}
+        if self.disable_webgl:
+            launch_kwargs['args'] = [
+                '--disable-webgl',
+                '--disable-webgl2',
+                '--disable-gpu',
+                '--disable-gpu-compositing',
+                '--disable-accelerated-2d-canvas',
+            ]
         if env_channel.lower()=='chromium':
             self.browser_channel='chromium'
-            return self._playwright.chromium.launch(headless=self.headless)
+            return self._playwright.chromium.launch(**launch_kwargs)
         channels=[env_channel] if env_channel else ['msedge']
         last_exc=None
         for ch in channels:
             try:
-                browser=self._playwright.chromium.launch(channel=ch,headless=self.headless)
+                browser=self._playwright.chromium.launch(channel=ch,**launch_kwargs)
                 self.browser_channel=ch
                 return browser
             except Exception as exc:
                 last_exc=exc
         try:
-            browser=self._playwright.chromium.launch(headless=self.headless)
+            browser=self._playwright.chromium.launch(**launch_kwargs)
             self.browser_channel='chromium'
             return browser
         except Exception as exc:
@@ -542,10 +615,10 @@ class PhotopeaSession:
             ext='.ttf'
         self._send_asset(f'font_{len(self.loaded_fonts)}{ext}',path,'application/octet-stream')
         # Photopea parses loaded fonts asynchronously right after sending 'done'.
-        for _ in range(25):
+        for _ in range(75):
             if self._font_alerts>before_alerts:
                 break
-            self._page.wait_for_timeout(120)
+            self._page.wait_for_timeout(40)
         self.loaded_fonts.add(path)
         return ps,None
 
@@ -565,19 +638,115 @@ class PhotopeaSession:
             'has been closed', 'target closed', 'execution context was destroyed',
         ))
 
+    def _assemble_chunks_into_layer(self, chunks, offset_left, offset_top, layer_name, flatten_as_background=False, cancel=None):
+        """Send <=10,000px chunks one-by-one into documents[0], align, and merge into ONE single layer."""
+        for idx, ch in enumerate(chunks):
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError('หยุดส่งออกแล้ว')
+            self._send_asset(f'chunk_{layer_name}_{idx}.png', ch['path'], 'image/png')
+            left = int(offset_left) + int(ch['left'])
+            top = int(offset_top) + int(ch['top'])
+            place_js = (
+                '(function(){'
+                'var out={ok:false};'
+                'try{'
+                'if(app.documents.length<2)throw new Error("Chunk document missing in Photopea");'
+                'var mainDoc=app.documents[0];'
+                'var cDoc=app.documents[app.documents.length-1];'
+                'app.activeDocument=cDoc;'
+                'cDoc.activeLayer.duplicate(mainDoc,ElementPlacement.PLACEATBEGINNING);'
+                'cDoc.close(SaveOptions.DONOTSAVECHANGES);'
+                'app.activeDocument=mainDoc;'
+                'var lyr=mainDoc.layers[0];'
+                'var b=lyr.bounds;'
+                'if(b[2].value>b[0].value && b[3].value>b[1].value){'
+                f'lyr.translate({left}-b[0].value,{top}-b[1].value);'
+                '}'
+                'out.ok=true;'
+                '}catch(e){out.error=String(e);}'
+                'app.echoToOE("CHUNK:"+JSON.stringify(out));'
+                '})();'
+            )
+            res = self._run_script(place_js)
+            echo = next((e[6:] for e in res.get('echoes', []) if e.startswith('CHUNK:')), None)
+            if not echo:
+                raise RuntimeError('Photopea ไม่ตอบกลับขณะประกอบภาพหน้ายาว')
+            parsed = json.loads(echo)
+            if not parsed.get('ok'):
+                raise RuntimeError('Photopea ประกอบภาพหน้ายาวไม่สำเร็จ: ' + str(parsed.get('error', '')))
+
+        n_chunks = len(chunks)
+        lname_js = json.dumps(str(layer_name), ensure_ascii=True)
+        if flatten_as_background:
+            merge_js = (
+                '(function(){'
+                'var out={ok:false};'
+                'try{'
+                'var mainDoc=app.documents[0];'
+                'app.activeDocument=mainDoc;'
+                'mainDoc.flatten();'
+                f'mainDoc.activeLayer.name={lname_js};'
+                'out.ok=true;'
+                '}catch(e){out.error=String(e);}'
+                'app.echoToOE("MERGE:"+JSON.stringify(out));'
+                '})();'
+            )
+        else:
+            merge_js = (
+                '(function(){'
+                'var out={ok:false};'
+                'try{'
+                'var mainDoc=app.documents[0];'
+                'app.activeDocument=mainDoc;'
+                f'for(var m=1;m<{n_chunks};m++){{mainDoc.layers[0].merge();}}'
+                f'mainDoc.layers[0].name={lname_js};'
+                'out.ok=true;'
+                '}catch(e){out.error=String(e);}'
+                'app.echoToOE("MERGE:"+JSON.stringify(out));'
+                '})();'
+            )
+        mres = self._run_script(merge_js)
+        mecho = next((e[6:] for e in mres.get('echoes', []) if e.startswith('MERGE:')), None)
+        if not mecho:
+            raise RuntimeError('Photopea ไม่ตอบกลับขณะรวมเลเยอร์หน้ายาว')
+        mparsed = json.loads(mecho)
+        if not mparsed.get('ok'):
+            raise RuntimeError('Photopea รวมเลเยอร์หน้ายาวไม่สำเร็จ: ' + str(mparsed.get('error', '')))
+
     def export_job(self,job,cancel=None):
         """Execute a prepared job inside Photopea, writing the binary PSD to `job['output']`."""
-        for attempt in range(2):
-            try:
-                return self._export_once(job,cancel)
-            except Exception as exc:
-                if isinstance(exc, InterruptedError) or (cancel and cancel.is_set()):
-                    raise
-                if attempt or not self._lost_session(exc):
-                    raise
-                self.close()
+        doc_w, doc_h = _job_doc_dimensions(job)
+        is_tall = max(doc_w, doc_h) > TALL_IMAGE_THRESHOLD
+        if is_tall and not self.disable_webgl:
+            # Isolate tall >16,000px pages in a dedicated software-2D Photopea session so
+            # normal pages keep GPU acceleration while tall pages bypass WebGL's 16,384px texture cap.
+            tall_timeout = max(self.timeout_ms, TALL_TIMEOUT_MS)
+            with PhotopeaSession(
+                url=self.url,
+                headless=self.headless,
+                timeout_ms=tall_timeout,
+                fonts_dir=self.fonts_dir,
+                disable_webgl=True,
+            ) as tall_session:
+                return tall_session.export_job(job, cancel=cancel)
 
-    def _export_once(self,job,cancel):
+        prev_timeout = self.timeout_ms
+        if is_tall and self.timeout_ms < TALL_TIMEOUT_MS:
+            self.timeout_ms = TALL_TIMEOUT_MS
+        try:
+            for attempt in range(2):
+                try:
+                    return self._export_once(job,cancel,is_tall=is_tall,doc_size=(doc_w, doc_h))
+                except Exception as exc:
+                    if isinstance(exc, InterruptedError) or (cancel and cancel.is_set()):
+                        raise
+                    if attempt or not self._lost_session(exc):
+                        raise
+                    self.close()
+        finally:
+            self.timeout_ms = prev_timeout
+
+    def _export_once(self,job,cancel,is_tall=False,doc_size=(0, 0)):
         if cancel is not None and cancel.is_set():
             raise InterruptedError('หยุดส่งออกแล้ว')
         self.start()
@@ -587,6 +756,9 @@ class PhotopeaSession:
             'source_psd':bool(job.get('source_psd')),
             'inpaint_layer_name':str(job.get('inpaint_layer_name') or ''),
             'has_inpaint_replace':bool(job.get('inpaint_replace_path')),
+            'inpaint_premerged_name':'',
+            'preassembled':False,
+            'preassembled_clean_layers':0,
             'patches':[{'name':p['name'],'left':p.get('left',0),'top':p.get('top',0)} for p in job.get('patches',[])],
             'texts':[],
         }
@@ -605,13 +777,69 @@ class PhotopeaSession:
                 payload['texts'].append(entry)
 
         self._server.output=Path(job['output'])
+        chunk_root = Path(job['output']).parent / '_tall_chunks'
         try:
             if job.get('source_psd'):
                 self._send_asset('source.psd',job['source_psd'],'application/octet-stream')
                 if job.get('inpaint_replace_path'):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError('หยุดส่งออกแล้ว')
-                    self._send_asset('inpaint_updated.png',job['inpaint_replace_path'],'image/png')
+                    if is_tall:
+                        sliced = _slice_image_chunks(job['inpaint_replace_path'], chunk_root, 'inpaint')
+                        merged_name = '__MANHWA_INPAINT_MERGED__'
+                        self._assemble_chunks_into_layer(
+                            sliced['chunks'], 0, 0, merged_name, flatten_as_background=False, cancel=cancel
+                        )
+                        payload['inpaint_premerged_name'] = merged_name
+                    else:
+                        self._send_asset('inpaint_updated.png',job['inpaint_replace_path'],'image/png')
+            elif is_tall:
+                # Assemble a single full-size PSD document (up to 30,000 px) by opening chunk[0] (<=10,000 px),
+                # expanding canvas via resizeCanvas(TOPLEFT), placing remaining chunks, and merging into
+                # single clean layers inside Photopea — never splitting into 2 PSDs.
+                bg_info = _slice_image_chunks(job['background'], chunk_root, 'bg')
+                dw = int(doc_size[0] or bg_info['width'])
+                dh = int(doc_size[1] or bg_info['height'])
+                bg_chunks = bg_info['chunks']
+                self._send_asset('bg_chunk_0.png', bg_chunks[0]['path'], 'image/png')
+                expand_js = (
+                    '(function(){'
+                    'var out={ok:false};'
+                    'try{'
+                    'if(app.documents.length<1)throw new Error("Base chunk document missing in Photopea");'
+                    'var d=app.documents[0];'
+                    'app.activeDocument=d;'
+                    f'd.resizeCanvas({dw},{dh},AnchorPosition.TOPLEFT);'
+                    'd.activeLayer.name="Background";'
+                    'out.w=Number(d.width);out.h=Number(d.height);out.ok=true;'
+                    '}catch(e){out.error=String(e);}'
+                    'app.echoToOE("NEWDOC:"+JSON.stringify(out));'
+                    '})();'
+                )
+                cres = self._run_script(expand_js)
+                cecho = next((e[7:] for e in cres.get('echoes', []) if e.startswith('NEWDOC:')), None)
+                if not cecho or not json.loads(cecho).get('ok'):
+                    raise RuntimeError(f'Photopea สร้างเอกสารขนาด {dw}×{dh} px ไม่สำเร็จ: ' + str(cecho or ''))
+                if len(bg_chunks) > 1:
+                    self._assemble_chunks_into_layer(
+                        bg_chunks[1:], 0, 0, 'Background', flatten_as_background=True, cancel=cancel
+                    )
+                clean_count = 0
+                for idx, patch in enumerate(job.get('patches', [])):
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError('หยุดส่งออกแล้ว')
+                    p_info = _slice_image_chunks(patch['path'], chunk_root, f'patch_{idx}')
+                    self._assemble_chunks_into_layer(
+                        p_info['chunks'],
+                        patch.get('left', 0),
+                        patch.get('top', 0),
+                        patch['name'],
+                        flatten_as_background=False,
+                        cancel=cancel,
+                    )
+                    clean_count += 1
+                payload['preassembled'] = True
+                payload['preassembled_clean_layers'] = clean_count
             else:
                 self._send_asset('background.png',job['background'],'image/png')
                 for idx,patch in enumerate(job.get('patches',[])):
@@ -640,14 +868,14 @@ class PhotopeaSession:
                     'app.echoToOE("B:"+ok);'
                     '})();'
                 )
-                for _ in range(40):
+                for _ in range(100):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError('หยุดส่งออกแล้ว')
                     rc=self._run_script(check_script)
                     echo=next((e[2:] for e in rc.get('echoes',[]) if e.startswith('B:')),'')
                     if echo=='1':
                         break
-                    self._page.wait_for_timeout(250)
+                    self._page.wait_for_timeout(100)
 
             res2=self._run_script(_photopea_build_pass2_script(payload))
             rep_echo=next((e[7:] for e in res2.get('echoes',[]) if e.startswith('REPORT:')),None)
@@ -673,8 +901,10 @@ def export_psd_photopea(image, page, destination, include_text=True, cancel=None
     """Standalone entry point, optionally sharing a session with other pages."""
     from contextlib import nullcontext
     from photoshop_export import export_psd
+    is_tall = bool(image is not None and max(image.size) > TALL_IMAGE_THRESHOLD)
+    eff_timeout = max(int(timeout_ms), TALL_TIMEOUT_MS) if is_tall else int(timeout_ms)
     manager = nullcontext(session) if session is not None else PhotopeaSession(
-        fonts_dir=fonts_dir, timeout_ms=timeout_ms)
+        fonts_dir=fonts_dir, timeout_ms=eff_timeout, disable_webgl=is_tall)
     with manager as active:
         report = export_psd(image,page,destination,include_text,cancel,backend='photopea',session=active)
         return dict(report, output=str(destination), text_layers=len(report['text_layers']),

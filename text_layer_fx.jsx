@@ -1,6 +1,6 @@
 function applyTextFX(doc, layer, data, photopea) {
-    var stroke = data.stroke, grad = data.gradient, glow = data.outer_glow;
-    if (!(stroke && stroke.enabled) && !(grad && grad.enabled) && !(glow && glow.enabled)) return;
+    var stroke = data.stroke, grad = data.gradient, overlay = data.color_overlay, glow = data.outer_glow;
+    if (!(stroke && stroke.enabled) && !(grad && grad.enabled) && !(overlay && overlay.enabled) && !(glow && glow.enabled)) return;
     doc.activeLayer = layer;
     var c = function(key) { return photopea ? stringIDToTypeID(key.replace(/ +$/, "")) : charIDToTypeID(key); };
     function rgb(v) {
@@ -108,6 +108,15 @@ function applyTextFX(doc, layer, data, photopea) {
         g.putBoolean(c("Algn"), grad.align_with_layer !== false);
         g.putUnitDouble(c("Scl "), c("#Prc"), scl);
         fx.putObject(c("GrFl"), c("GrFl"), g);
+    }
+    if (overlay && overlay.enabled) {
+        var coBlendKey = blendMap[String(overlay.blend_mode || "normal").toLowerCase()] || "Nrml";
+        var coOpct = (typeof overlay.opacity === "number") ? Math.max(0, Math.min(100, overlay.opacity)) : 100;
+        var co = effect();
+        co.putEnumerated(c("Md  "), c("BlnM"), c(coBlendKey));
+        co.putObject(c("Clr "), c("RGBC"), rgb(parseColorRgb(overlay.color, [239, 68, 68])));
+        co.putUnitDouble(c("Opct"), c("#Prc"), coOpct);
+        fx.putObject(c("SoFi"), c("SoFi"), co);
     }
     if (glow && glow.enabled) {
         var ogModeStr = String(glow.blend_mode || "screen").toLowerCase().replace(/\s+/g, "_");

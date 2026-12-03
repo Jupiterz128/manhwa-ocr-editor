@@ -14,13 +14,13 @@ import threading
 import uuid
 import webbrowser
 from contextlib import closing, nullcontext
-from time import perf_counter
+from time import perf_counter, time as now_ts
 from dataclasses import asdict
 from pathlib import Path
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -65,6 +65,7 @@ from windows_text import (
 )
 
 ROOT = core.DATA_DIR / 'studio4'
+STYLE_LIBRARY_PATH: Path | None = None
 WEB = Path(__file__).with_name('web')
 VALID_OCR_LANGS = ('ko+en', 'en', 'zh+en', 'zh_tw+en')
 VALID_OCR_ENGINES = ('rapid', 'paddle', 'easy', 'auto')
@@ -975,6 +976,357 @@ def api_update_status():
     return app_updater.updater.status()
 
 
+def style_library_path() -> Path:
+    if STYLE_LIBRARY_PATH is not None:
+        return Path(STYLE_LIBRARY_PATH)
+    return core.DATA_DIR / 'style_library.json'
+
+
+def _lib_parse_color(val, fallback=(0, 0, 0)):
+    if isinstance(val, (list, tuple)) and len(val) == 3:
+        try:
+            rgb = [max(0, min(255, int(round(float(c))))) for c in val]
+            return rgb, '#' + ''.join(f'{c:02x}' for c in rgb)
+        except Exception:
+            pass
+    if isinstance(val, str):
+        s = val.strip().lstrip('#')
+        if len(s) == 3:
+            s = ''.join(ch * 2 for ch in s)
+        if len(s) == 6:
+            try:
+                rgb = [int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)]
+                return rgb, '#' + ''.join(f'{c:02x}' for c in rgb)
+            except ValueError:
+                pass
+    if fallback is None:
+        return None, ''
+    rgb = [max(0, min(255, int(c))) for c in fallback[:3]]
+    return rgb, '#' + ''.join(f'{c:02x}' for c in rgb)
+
+
+def _normalize_library_data(raw) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    folders = []
+    seen_fids = set()
+    for item in (src.get('folders') or []):
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get('id') or '').strip()
+        fname = str(item.get('name') or '').strip()
+        if not fid or not fname or fid in seen_fids:
+            continue
+        seen_fids.add(fid)
+        folders.append({
+            'id': fid,
+            'name': fname[:80],
+            'created_at': int(item.get('created_at') or 0),
+        })
+
+    styles = []
+    seen_sids = set()
+    for item in (src.get('styles') or []):
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get('id') or '').strip()
+        sname = str(item.get('name') or '').strip()
+        if not sid or not sname or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        fid = str(item.get('folder_id') or '').strip()
+        if fid and fid not in seen_fids:
+            fid = ''
+        inc_fx = bool(item.get('include_fx', True))
+        inc_font = bool(item.get('include_font', False))
+        inc_frame = bool(item.get('include_frame_type', False))
+        if not (inc_fx or inc_font or inc_frame):
+            inc_fx = True
+        rgb, _ = _lib_parse_color(item.get('color'), (0, 0, 0))
+        fx_src = item.get('style') if isinstance(item.get('style'), dict) else item
+        norm_fx = effects(fx_src)
+        fc = str(item.get('font_choice') or '').strip() if inc_font else ''
+        ft = str(item.get('frame_type') or '').strip() if inc_frame else ''
+        if ft and ft not in FRAME_TYPE_LABELS:
+            ft = 'normal'
+        styles.append({
+            'id': sid,
+            'folder_id': fid,
+            'name': sname[:80],
+            'include_fx': inc_fx,
+            'include_font': inc_font,
+            'include_frame_type': inc_frame,
+            'color': rgb,
+            'stroke': norm_fx['stroke'],
+            'gradient': norm_fx['gradient'],
+            'color_overlay': norm_fx['color_overlay'],
+            'outer_glow': norm_fx['outer_glow'],
+            'font_choice': fc,
+            'frame_type': ft,
+            'created_at': int(item.get('created_at') or 0),
+        })
+
+    swatches = []
+    seen_swids = set()
+    seen_swkeys = set()
+    for item in (src.get('swatches') or []):
+        if not isinstance(item, dict):
+            continue
+        swid = str(item.get('id') or '').strip()
+        _, hx = _lib_parse_color(item.get('color'), None)
+        if not swid or not hx or swid in seen_swids:
+            continue
+        fid = str(item.get('folder_id') or '').strip()
+        if fid and fid not in seen_fids:
+            fid = ''
+        dedup_key = (fid, hx)
+        if dedup_key in seen_swkeys:
+            continue
+        seen_swids.add(swid)
+        seen_swkeys.add(dedup_key)
+        swatches.append({
+            'id': swid,
+            'folder_id': fid,
+            'color': hx,
+            'name': str(item.get('name') or hx.upper()).strip()[:40] or hx.upper(),
+            'created_at': int(item.get('created_at') or 0),
+        })
+
+    return {
+        'version': 1,
+        'folders': folders,
+        'styles': styles,
+        'swatches': swatches,
+    }
+
+
+def load_style_library() -> dict:
+    path = style_library_path()
+    if not path.is_file():
+        return _normalize_library_data({})
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return _normalize_library_data({})
+    return _normalize_library_data(raw)
+
+
+def save_style_library(data: dict) -> dict:
+    clean = _normalize_library_data(data)
+    path = style_library_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    core.atomic_json(path, clean)
+    return clean
+
+
+def _ensure_library_folder(lib: dict, folder_id: str = '', new_folder_name: str = ''):
+    created_folder = None
+    nf = str(new_folder_name or '').strip()[:80]
+    if nf:
+        existing = next((f for f in lib['folders'] if f['name'].casefold() == nf.casefold()), None)
+        if existing is not None:
+            return existing['id'], existing
+        created_folder = {
+            'id': 'fld_' + uuid.uuid4().hex[:10],
+            'name': nf,
+            'created_at': int(now_ts()),
+        }
+        lib['folders'].append(created_folder)
+        return created_folder['id'], created_folder
+    fid = str(folder_id or '').strip()
+    if fid and any(f['id'] == fid for f in lib['folders']):
+        return fid, None
+    return '', None
+
+
+@app.get('/api/library')
+def api_get_library():
+    with lock:
+        return load_style_library()
+
+
+@app.post('/api/library/folders')
+def api_create_library_folder(d: dict):
+    name = str((d or {}).get('name') or '').strip()[:80]
+    if not name:
+        raise HTTPException(400, 'กรุณาระบุชื่อโฟลเดอร์เรื่อง')
+    with lock:
+        lib = load_style_library()
+        existing = next((f for f in lib['folders'] if f['name'].casefold() == name.casefold()), None)
+        if existing is not None:
+            if (d or {}).get('reuse_existing'):
+                return dict(ok=True, folder=existing, created=False, library=lib)
+            raise HTTPException(400, f'มีโฟลเดอร์ชื่อ "{existing["name"]}" อยู่แล้ว')
+        folder = {
+            'id': 'fld_' + uuid.uuid4().hex[:10],
+            'name': name,
+            'created_at': int(now_ts()),
+        }
+        lib['folders'].append(folder)
+        saved = save_style_library(lib)
+        return dict(ok=True, folder=folder, created=True, library=saved)
+
+
+@app.delete('/api/library/folders/{folder_id}')
+def api_delete_library_folder(folder_id: str, delete_items: int = 0):
+    fid = str(folder_id or '').strip()
+    with lock:
+        lib = load_style_library()
+        before_len = len(lib['folders'])
+        lib['folders'] = [f for f in lib['folders'] if f['id'] != fid]
+        if len(lib['folders']) == before_len:
+            raise HTTPException(404, 'ไม่พบโฟลเดอร์ที่ต้องการลบ')
+        if delete_items:
+            lib['styles'] = [s for s in lib['styles'] if s.get('folder_id') != fid]
+            lib['swatches'] = [sw for sw in lib['swatches'] if sw.get('folder_id') != fid]
+        else:
+            for s in lib['styles']:
+                if s.get('folder_id') == fid:
+                    s['folder_id'] = ''
+            for sw in lib['swatches']:
+                if sw.get('folder_id') == fid:
+                    sw['folder_id'] = ''
+        saved = save_style_library(lib)
+        return dict(ok=True, deleted_id=fid, library=saved)
+
+
+@app.post('/api/library/styles')
+def api_save_library_style(d: dict):
+    payload = d if isinstance(d, dict) else {}
+    name = str(payload.get('name') or '').strip()[:80]
+    if not name:
+        raise HTTPException(400, 'กรุณาตั้งชื่อสไตล์ก่อนบันทึก')
+    inc_fx = bool(payload.get('include_fx', True))
+    inc_font = bool(payload.get('include_font', False))
+    inc_frame = bool(payload.get('include_frame_type', False))
+    if not (inc_fx or inc_font or inc_frame):
+        raise HTTPException(400, 'กรุณาเลือกอย่างน้อย 1 องค์ประกอบที่จะบันทึก')
+    rgb, _ = _lib_parse_color(payload.get('color'), (0, 0, 0))
+    fx_src = payload.get('style') if isinstance(payload.get('style'), dict) else payload
+    norm_fx = effects(fx_src)
+    font_choice = str(payload.get('font_choice') or '').strip() if inc_font else ''
+    frame_type = str(payload.get('frame_type') or '').strip() if inc_frame else ''
+    if inc_frame and frame_type not in FRAME_TYPE_LABELS:
+        frame_type = 'normal'
+    with lock:
+        lib = load_style_library()
+        fid, created_folder = _ensure_library_folder(
+            lib,
+            folder_id=str(payload.get('folder_id') or ''),
+            new_folder_name=str(payload.get('new_folder_name') or ''),
+        )
+        entry = {
+            'id': 'sty_' + uuid.uuid4().hex[:10],
+            'folder_id': fid,
+            'name': name,
+            'include_fx': inc_fx,
+            'include_font': inc_font,
+            'include_frame_type': inc_frame,
+            'color': rgb,
+            'stroke': norm_fx['stroke'],
+            'gradient': norm_fx['gradient'],
+            'color_overlay': norm_fx['color_overlay'],
+            'outer_glow': norm_fx['outer_glow'],
+            'font_choice': font_choice,
+            'frame_type': frame_type,
+            'created_at': int(now_ts()),
+        }
+        lib['styles'].append(entry)
+        saved = save_style_library(lib)
+        return dict(ok=True, style=entry, folder=created_folder, library=saved)
+
+
+@app.delete('/api/library/styles/{style_id}')
+def api_delete_library_style(style_id: str):
+    sid = str(style_id or '').strip()
+    with lock:
+        lib = load_style_library()
+        before_len = len(lib['styles'])
+        lib['styles'] = [s for s in lib['styles'] if s['id'] != sid]
+        if len(lib['styles']) == before_len:
+            raise HTTPException(404, 'ไม่พบสไตล์ที่ต้องการลบ')
+        saved = save_style_library(lib)
+        return dict(ok=True, deleted_id=sid, library=saved)
+
+
+@app.post('/api/library/swatches')
+def api_add_library_swatch(d: dict):
+    payload = d if isinstance(d, dict) else {}
+    _, hx = _lib_parse_color(payload.get('color'), None)
+    if not hx:
+        raise HTTPException(400, 'ค่าสีไม่ถูกต้อง')
+    with lock:
+        lib = load_style_library()
+        fid, created_folder = _ensure_library_folder(
+            lib,
+            folder_id=str(payload.get('folder_id') or ''),
+            new_folder_name=str(payload.get('new_folder_name') or ''),
+        )
+        existing = next(
+            (sw for sw in lib['swatches'] if sw.get('folder_id', '') == fid and sw.get('color', '') == hx),
+            None,
+        )
+        if existing is not None:
+            return dict(ok=True, swatch=existing, duplicate=True, folder=created_folder, library=lib)
+        swatch = {
+            'id': 'sw_' + uuid.uuid4().hex[:10],
+            'folder_id': fid,
+            'color': hx,
+            'name': str(payload.get('name') or hx.upper()).strip()[:40] or hx.upper(),
+            'created_at': int(now_ts()),
+        }
+        lib['swatches'].append(swatch)
+        saved = save_style_library(lib)
+        return dict(ok=True, swatch=swatch, duplicate=False, folder=created_folder, library=saved)
+
+
+def _delete_library_swatch_impl(swatch_id: str = '', color: str = '', folder_id: str | None = None):
+    swid = str(swatch_id or '').strip()
+    _, hx = _lib_parse_color(color, None) if color else (None, '')
+    with lock:
+        lib = load_style_library()
+        deleted_ids = []
+        kept = []
+        for sw in lib['swatches']:
+            match = False
+            if swid and sw['id'] == swid:
+                match = True
+            elif not swid and hx and sw['color'] == hx:
+                if folder_id is None or sw.get('folder_id', '') == str(folder_id or '').strip():
+                    match = True
+            if match:
+                deleted_ids.append(sw['id'])
+            else:
+                kept.append(sw)
+        if not deleted_ids:
+            raise HTTPException(404, 'ไม่พบสีที่ต้องการลบในชุดสี')
+        lib['swatches'] = kept
+        saved = save_style_library(lib)
+        return dict(ok=True, deleted_ids=deleted_ids, library=saved)
+
+
+@app.delete('/api/library/swatches')
+def api_delete_library_swatch(
+    id: str = '',
+    color: str = '',
+    folder_id: str | None = None,
+    d: dict | None = Body(default=None),
+):
+    swid = id
+    col = color
+    fid = folder_id
+    if isinstance(d, dict):
+        swid = str(d.get('id') or swid or '')
+        col = str(d.get('color') or col or '')
+        if 'folder_id' in d and fid is None:
+            fid = str(d.get('folder_id') or '')
+    return _delete_library_swatch_impl(swatch_id=swid, color=col, folder_id=fid)
+
+
+@app.delete('/api/library/swatches/{swatch_id}')
+def api_delete_library_swatch_by_id(swatch_id: str):
+    return _delete_library_swatch_impl(swatch_id=swatch_id)
+
+
 @app.get('/api/font-presets')
 def get_font_presets():
     presets = load_font_presets()
@@ -1612,7 +1964,7 @@ def text_update(im, page, b, d, font_preset=None):
     manual_font_set = 'font_choice' in d
     if 'frame_type' in d:
         b.frame_type_locked = True
-        if not manual_font_set:
+        if not manual_font_set and not d.get('preserve_font'):
             active_preset = str(d.get('font_preset') or font_preset or default_preset_name())
             chosen_font, _ = resolve_preset_font(active_preset, b.frame_type)
             b.font_choice = chosen_font
@@ -1692,7 +2044,7 @@ def text_update(im, page, b, d, font_preset=None):
                     pcy = (ped[1] + ped[3]) / 2.0
                     layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
         if previous.get('manual_effects'):
-            for field in ('stroke', 'gradient', 'outer_glow', 'manual_effects'):
+            for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
                 if field in previous:
                     layer[field] = previous[field]
     elif manual_font_set or font_synced:
@@ -3266,9 +3618,27 @@ def export(key: str, d: dict):
 
     def run():
         try:
+            from photopea_export import TALL_IMAGE_THRESHOLD, TALL_TIMEOUT_MS
+
             files = []
             use_photopea = fmt != 'mtp' and d['backend'] == 'photopea'
-            with (PhotopeaSession() if use_photopea else nullcontext()) as session:
+            page_dims = []
+            for p in pages:
+                try:
+                    with Image.open(p.path) as pim:
+                        page_dims.append((int(pim.width), int(pim.height)))
+                except Exception:
+                    page_dims.append((0, 0))
+            all_tall = bool(page_dims) and all(max(w, h) > TALL_IMAGE_THRESHOLD for w, h in page_dims)
+            session_ctx = (
+                PhotopeaSession(
+                    timeout_ms=TALL_TIMEOUT_MS if all_tall else 120000,
+                    disable_webgl=all_tall,
+                )
+                if use_photopea
+                else nullcontext()
+            )
+            with session_ctx as session:
                 for i, p in enumerate(pages, 1):
                     for b in p.bubbles:
                         if not d.get('fx', True) and b.text_layer:
@@ -3279,7 +3649,11 @@ def export(key: str, d: dict):
                         src_psd = str(getattr(p, 'source_psd_path', '') or '')
                         out_stem = Path(src_psd).stem if src_psd else f'{i:02}'
                         out = _unique_path(folder, out_stem, '.psd')
-                        progress['status']=f'กำลังส่งออกหน้า {i}/{len(pages)} ผ่าน {d["backend"]}…'
+                        pw, ph = page_dims[i - 1]
+                        if max(pw, ph) > TALL_IMAGE_THRESHOLD:
+                            progress['status']=f'กำลังส่งออกหน้ายาว {i}/{len(pages)} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
+                        else:
+                            progress['status']=f'กำลังส่งออกหน้า {i}/{len(pages)} ผ่าน {d["backend"]}…'
                         started = perf_counter()
                         export_psd(_page_original_image(p), visible, out, backend=d['backend'], session=session)
                         print(f'Exported {out.name} ({perf_counter()-started:.2f}s)',flush=True)

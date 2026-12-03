@@ -10,10 +10,11 @@ Reads customer `.psd` files without ever modifying them on disk:
    scaled canvas-pixel font size (`EngineData.FontSize * transform scale`, plus
    document DPI metadata for 1:1 round-trip across 72/96/150/300 DPI), font name,
    fill color, ParagraphRun justification, rotation angle, and Layer Styles
-   (`Stroke` / `GradientOverlay` / `OuterGlow`).
+   (`Stroke` / `GradientOverlay` / `ColorOverlay` / `OuterGlow`).
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from pathlib import Path
@@ -424,6 +425,16 @@ def _extract_layer_effects(layer) -> tuple[dict, bool]:
                 'align_with_layer': bool(getattr(eff, 'aligned', True)),
             }
             has_any = True
+        elif ename in ('ColorOverlay', 'SolidFill'):
+            blend_raw = getattr(eff, 'blend_mode', b'Nrml')
+            rgb = _descriptor_rgb(getattr(eff, 'color', None), [239, 68, 68])
+            raw_style['color_overlay'] = {
+                'enabled': True,
+                'color': '#' + ''.join(f'{c:02x}' for c in rgb),
+                'blend_mode': _BLEND_MODE_MAP.get(blend_raw, 'normal'),
+                'opacity': max(0, min(100, int(round(float(getattr(eff, 'opacity', 100.0) or 0.0))))),
+            }
+            has_any = True
         elif ename == 'OuterGlow':
             blend_raw = getattr(eff, 'blend_mode', b'Scrn')
             rgb = _descriptor_rgb(getattr(eff, 'color', None), [255, 255, 255])
@@ -706,6 +717,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'psd_font_name': raw_font_name,
                 'stroke': fx_style['stroke'],
                 'gradient': fx_style['gradient'],
+                'color_overlay': fx_style['color_overlay'],
                 'outer_glow': fx_style['outer_glow'],
                 'manual_effects': bool(has_fx),
             }
@@ -718,6 +730,14 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
 
     bubbles.sort(key=lambda item: (item.box[1], item.box[0]))
     return bubbles
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def import_psd_file(psd_path: str | Path, out_dir: str | Path) -> core.Page:
@@ -743,6 +763,7 @@ def import_psd_file(psd_path: str | Path, out_dir: str | Path) -> core.Page:
     clean_path = dest_dir / 'clean.png'
     original_im.save(orig_path, format='PNG', compress_level=1)
     clean_im.save(clean_path, format='PNG', compress_level=1)
+    inpaint_hash = file_sha256(clean_path)
 
     return core.Page(
         path=str(orig_path),
@@ -751,6 +772,7 @@ def import_psd_file(psd_path: str | Path, out_dir: str | Path) -> core.Page:
         clean_path=str(clean_path),
         source_psd_path=str(src),
         inpaint_layer_name=inpaint_layer_name,
+        inpaint_base_hash=inpaint_hash,
     )
 
 

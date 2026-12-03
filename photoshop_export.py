@@ -4,6 +4,7 @@ No hand-built TySh blocks or raster substitutes. When `backend='photopea'` is se
 headless Chromium drives Photopea without launching Adobe Photoshop Desktop.
 """
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import time
 from PIL import Image
-from photopea_export import PhotopeaSession
+from photopea_export import PhotopeaSession, TALL_IMAGE_THRESHOLD, TALL_TIMEOUT_MS
 from bubble_cleaner import compose_page
 from text_layout import FONT_NAME, FONT_POSTSCRIPT, is_current, layout_text, resolve_font, validate_layer
 
@@ -282,6 +283,30 @@ def _sync_bubble_text_layer(image,work_im,clean_im,page,bubble):
     return layer
 
 
+def _clean_file_sha256(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for chunk in iter(lambda: f.read(1024*1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _inpaint_was_modified(page):
+    """Return True iff clean/brush edits exist or clean.png hash differs from imported PSD baseline."""
+    if getattr(page,'clean_patches',None):
+        return True
+    base_hash=str(getattr(page,'inpaint_base_hash','') or '').strip()
+    if not base_hash:
+        return False
+    clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
+    if not clean_path_raw or not Path(clean_path_raw).is_file():
+        return True
+    try:
+        return _clean_file_sha256(clean_path_raw)!=base_hash
+    except OSError:
+        return True
+
+
 def prepare_job(folder,image,page,include_text=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     src_psd_raw=str(getattr(page,'source_psd_path','') or '').strip()
@@ -291,25 +316,27 @@ def prepare_job(folder,image,page,include_text=True):
     if is_psd_roundtrip:
         staged_psd=folder/'source.psd'
         shutil.copy2(src_psd,staged_psd)
-        clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
-        if clean_path_raw and Path(clean_path_raw).is_file():
-            with Image.open(clean_path_raw) as cim:
-                clean_base=cim.convert('RGB')
-        else:
-            clean_base=image.convert('RGB')
         inpaint_replace_path=''
-        if page.clean_patches:
-            clean_im=compose_page(clean_base,page.clean_patches)
+        clean_im=None
+        if _inpaint_was_modified(page):
+            clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
+            if clean_path_raw and Path(clean_path_raw).is_file():
+                with Image.open(clean_path_raw) as cim:
+                    clean_base=cim.convert('RGB')
+            else:
+                clean_base=image.convert('RGB')
+            clean_im=compose_page(clean_base,page.clean_patches) if page.clean_patches else clean_base
             upd_path=folder/'inpaint_updated.png'
             clean_im.convert('RGB').save(upd_path,compress_level=1)
             inpaint_replace_path=str(upd_path)
-        else:
-            clean_im=clean_base
         job={
             'background':'',
             'source_psd':str(staged_psd),
             'inpaint_layer_name':str(getattr(page,'inpaint_layer_name','') or ''),
             'inpaint_replace_path':inpaint_replace_path,
+            'doc_width':int(image.width),
+            'doc_height':int(image.height),
+            'is_tall':max(image.width,image.height)>TALL_IMAGE_THRESHOLD,
             'font':FONT_POSTSCRIPT,
             'patches':[],
             'texts':[],
@@ -324,6 +351,9 @@ def prepare_job(folder,image,page,include_text=True):
             'source_psd':'',
             'inpaint_layer_name':'',
             'inpaint_replace_path':'',
+            'doc_width':int(image.width),
+            'doc_height':int(image.height),
+            'is_tall':max(image.width,image.height)>TALL_IMAGE_THRESHOLD,
             'font':FONT_POSTSCRIPT,
             'patches':[],
             'texts':[],
@@ -339,13 +369,20 @@ def prepare_job(folder,image,page,include_text=True):
             job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
 
     if include_text:
-        work_im=clean_im if clean_im is not None else image
+        work_im=None
         for index,b in enumerate(page.bubbles):
             if not (b.translation or '').strip():
                 continue
             if isinstance(b.text_layer,dict) and b.text_layer.get('hidden'):
                 continue
             if not is_current(b):
+                if work_im is None:
+                    if clean_im is None and is_psd_roundtrip:
+                        clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
+                        if clean_path_raw and Path(clean_path_raw).is_file():
+                            with Image.open(clean_path_raw) as cim:
+                                clean_im=cim.convert('RGB')
+                    work_im=clean_im if clean_im is not None else image
                 layer=_sync_bubble_text_layer(image,work_im,clean_im,page,b)
             else:
                 layer=b.text_layer
@@ -416,13 +453,17 @@ def _export_psd_photoshop(image,page,destination,include_text=True,cancel=None):
 def _export_psd_photopea(image,page,destination,include_text=True,cancel=None,session=None):
     destination.parent.mkdir(parents=True,exist_ok=True)
     temp_root=_ascii_temp_root(destination.parent)
+    is_tall=max(image.size)>TALL_IMAGE_THRESHOLD
     with tempfile.TemporaryDirectory(prefix='manhwa-psd-',dir=temp_root) as temporary:
         folder=Path(temporary).resolve()
         job=prepare_job(folder,image,page,include_text)
         if session is not None:
             report=session.export_job(job,cancel=cancel)
         else:
-            with PhotopeaSession() as own_session:
+            with PhotopeaSession(
+                timeout_ms=TALL_TIMEOUT_MS if is_tall else 120000,
+                disable_webgl=is_tall,
+            ) as own_session:
                 report=own_session.export_job(job,cancel=cancel)
         if cancel is not None and cancel.is_set():
             raise InterruptedError('หยุดส่งออกแล้ว')
@@ -439,9 +480,41 @@ def export_psd(image,page,destination,include_text=True,cancel=None,backend=None
     src_psd=str(getattr(page,'source_psd_path','') or '').strip()
     if src_psd and Path(src_psd).resolve()==destination.resolve():
         raise FileExistsError('ห้ามบันทึกทับไฟล์ .psd ต้นฉบับ กรุณาเลือกชื่อหรือโฟลเดอร์ปลายทางอื่น')
-    if max(image.size)>30000:raise ValueError('PSD รองรับด้านละไม่เกิน 30,000 px กรุณาแบ่งหน้ายาวก่อนส่งออก')
+    w,h=image.size
+    if max(w,h)>30000:
+        raise ValueError(f'ภาพขนาด {w:,} × {h:,} px เกินเพดานมาตรฐานไฟล์ PSD (30,000 px ต่อด้าน) กรุณาแบ่งภาพก่อนส่งออก')
     if cancel is not None and cancel.is_set():raise InterruptedError('หยุดส่งออกแล้ว')
     engine=resolve_psd_backend(backend)
     if engine=='photoshop':
         return _export_psd_photoshop(image,page,destination,include_text=include_text,cancel=cancel)
-    return _export_psd_photopea(image,page,destination,include_text=include_text,cancel=cancel,session=session)
+    try:
+        return _export_psd_photopea(image,page,destination,include_text=include_text,cancel=cancel,session=session)
+    except Exception as photopea_exc:
+        if isinstance(photopea_exc,(InterruptedError,FileExistsError,ValueError)) or (cancel is not None and cancel.is_set()):
+            raise
+        if max(w,h)>TALL_IMAGE_THRESHOLD:
+            # Tall webtoon (>16,000 px) failed on Photopea -> automatic fallback to Photoshop Desktop if installed.
+            ps_available=False
+            try:
+                photoshop_progid()
+                ps_available=True
+            except Exception:
+                ps_available=False
+            if ps_available:
+                try:
+                    rep=_export_psd_photoshop(image,page,destination,include_text=include_text,cancel=cancel)
+                    rep.setdefault('warnings',[]).append(
+                        f'Photopea ไม่สามารถส่งออกหน้ายาว ({w:,} × {h:,} px) ได้ จึงสลับใช้ Photoshop Desktop อัตโนมัติ'
+                    )
+                    rep['fallback_from']='photopea'
+                    return rep
+                except Exception as ps_exc:
+                    raise RuntimeError(
+                        f'ส่งออก PSD หน้ายาวขนาด {w:,} × {h:,} px ไม่สำเร็จทั้ง Photopea ({photopea_exc}) '
+                        f'และ Photoshop Desktop ({ps_exc})'
+                    ) from ps_exc
+            raise RuntimeError(
+                f'ส่งออก PSD หน้ายาวขนาด {w:,} × {h:,} px ผ่าน Photopea ไม่สำเร็จ '
+                f'และไม่พบ Photoshop Desktop บนเครื่องสำหรับสลับใช้งานอัตโนมัติ: {photopea_exc}'
+            ) from photopea_exc
+        raise

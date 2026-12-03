@@ -29,6 +29,12 @@ DEFAULTS = {
         'blend_mode': 'normal',
         'align_with_layer': True,
     },
+    'color_overlay': {
+        'enabled': False,
+        'color': '#ef4444',
+        'blend_mode': 'normal',
+        'opacity': 100,
+    },
     'outer_glow': {
         'enabled': False,
         'color': '#ffffff',
@@ -41,6 +47,7 @@ DEFAULTS = {
 
 GRADIENT_STYLES = ('linear', 'radial', 'reflected')
 GRADIENT_BLEND_MODES = ('normal', 'multiply', 'screen', 'overlay')
+COLOR_OVERLAY_BLEND_MODES = ('normal', 'multiply', 'screen', 'overlay')
 OUTER_GLOW_BLEND_MODES = ('screen', 'normal', 'linear_dodge', 'multiply')
 STROKE_POSITIONS = ('outside', 'center', 'inside')
 STROKE_BLEND_MODES = {
@@ -162,6 +169,21 @@ def effects(layer=None):
             gd['blend_mode'] = bm
         if 'align_with_layer' in g_in:
             gd['align_with_layer'] = g_in.get('align_with_layer') is not False
+
+    # Color Overlay (`SoFi`)
+    co_in = src.get('color_overlay', {})
+    if isinstance(co_in, dict):
+        co = style['color_overlay']
+        co['enabled'] = co_in.get('enabled', co['enabled']) is True
+        col = _parse_color_rgb(co_in.get('color'))
+        if col is not None:
+            co['color'] = '#' + ''.join(f'{c:02x}' for c in col)
+        co_bm = str(co_in.get('blend_mode') or '').strip().lower()
+        if co_bm in COLOR_OVERLAY_BLEND_MODES:
+            co['blend_mode'] = co_bm
+        opct = co_in.get('opacity')
+        if isinstance(opct, (int, float)) and not isinstance(opct, bool) and np.isfinite(opct):
+            co['opacity'] = max(0, min(100, int(round(float(opct)))))
 
     # Outer Glow (`OrGl`)
     og_in = src.get('outer_glow', {})
@@ -316,7 +338,7 @@ def _blend_rgb_arrays(base_rgb, top_rgb, mode):
 
 def styled_tile(tile, layer):
     style = effects(layer)
-    stroke, grad = style['stroke'], style['gradient']
+    stroke, grad, co = style['stroke'], style['gradient'], style['color_overlay']
     tile = tile.convert('RGBA')
     if grad['enabled']:
         w, h = tile.size
@@ -350,6 +372,16 @@ def styled_tile(tile, layer):
         base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
         blended = _blend_rgb_arrays(base_rgb, grad_rgb, grad.get('blend_mode', 'normal'))
         opct = max(0.0, min(1.0, float(grad.get('opacity', 100)) / 100.0))
+        colors = base_rgb * (1.0 - opct) + blended * opct
+        fill = Image.fromarray(np.clip(colors, 0, 255).round().astype('uint8'))
+        fill.putalpha(tile.getchannel('A'))
+        tile = fill
+    if co['enabled'] and co['opacity'] > 0:
+        co_rgb = _parse_color_rgb(co['color']) or [239, 68, 68]
+        base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
+        top_rgb = np.broadcast_to(np.array(co_rgb, dtype=np.float32), base_rgb.shape)
+        blended = _blend_rgb_arrays(base_rgb, top_rgb, co.get('blend_mode', 'normal'))
+        opct = max(0.0, min(1.0, float(co.get('opacity', 100)) / 100.0))
         colors = base_rgb * (1.0 - opct) + blended * opct
         fill = Image.fromarray(np.clip(colors, 0, 255).round().astype('uint8'))
         fill.putalpha(tile.getchannel('A'))
