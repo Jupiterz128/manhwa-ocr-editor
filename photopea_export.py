@@ -1,7 +1,9 @@
 """Reusable Chromium exporter for editable Photopea PSD documents."""
+import asyncio
 import atexit
 import json
 import os
+import queue
 import secrets
 import shutil
 import subprocess
@@ -543,6 +545,135 @@ def close_all_sessions() -> int:
 atexit.register(close_all_sessions)
 
 
+def _has_running_asyncio_loop() -> bool:
+    """Return True if the current thread has an active running asyncio event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+        return bool(loop is not None and loop.is_running())
+    except RuntimeError:
+        return False
+
+
+def _run_in_clean_thread(fn, *args, thread_name='photopea-worker', **kwargs):
+    """Run `fn(*args, **kwargs)` in a brand-new daemon thread with no asyncio event loop.
+
+    Re-raises any exception raised by `fn` on the caller thread.
+    """
+    result_box = []
+    exc_box = []
+
+    def _runner():
+        try:
+            result_box.append(fn(*args, **kwargs))
+        except BaseException as exc:
+            exc_box.append(exc)
+
+    worker = threading.Thread(target=_runner, name=thread_name, daemon=True)
+    worker.start()
+    worker.join()
+    if exc_box:
+        raise exc_box[0]
+    return result_box[0] if result_box else None
+
+
+def _run_isolated_photopea_job(
+    job,
+    *,
+    cancel=None,
+    url=PHOTOPEA_URL,
+    headless=True,
+    timeout_ms=TALL_TIMEOUT_MS,
+    fonts_dir=None,
+    disable_webgl=True,
+):
+    """Execute a single Photopea job in an isolated session on a clean worker thread.
+
+    Always closes the session and kills any stray driver/browser process tree on that
+    worker thread inside `finally`, and re-raises any real error cleanly to the caller.
+    """
+    def _worker():
+        sess = PhotopeaSession(
+            url=url,
+            headless=headless,
+            timeout_ms=timeout_ms,
+            fonts_dir=fonts_dir,
+            disable_webgl=disable_webgl,
+        )
+        try:
+            with sess:
+                return sess.export_job(job, cancel=cancel)
+        finally:
+            proc = sess._driver_proc or _extract_driver_proc(sess._pw_cm, sess._playwright)
+            try:
+                sess.close()
+            finally:
+                if proc is not None and _proc_is_alive(proc):
+                    _terminate_process_tree(proc)
+
+    return _run_in_clean_thread(
+        _worker,
+        thread_name='photopea-tall-worker' if disable_webgl else 'photopea-isolated-worker',
+    )
+
+
+class _SessionWorkerThread:
+    """Dedicated clean daemon thread (no asyncio loop) hosting a PhotopeaSession when invoked inside an asyncio loop."""
+
+    def __init__(self, name='photopea-session-worker'):
+        self._tasks: queue.Queue = queue.Queue()
+        self._stop_sentinel = object()
+        self._busy = False
+        self.thread_id = None
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+        self._ready.wait()
+
+    def _loop(self):
+        self.thread_id = threading.get_ident()
+        self._ready.set()
+        while True:
+            item = self._tasks.get()
+            if item is self._stop_sentinel:
+                return
+            fn, args, kwargs, done_ev, out = item
+            self._busy = True
+            try:
+                out['result'] = fn(*args, **kwargs)
+            except BaseException as exc:
+                out['exc'] = exc
+            finally:
+                self._busy = False
+                done_ev.set()
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def is_current(self) -> bool:
+        return self.thread_id is not None and threading.get_ident() == self.thread_id
+
+    def call(self, fn, *args, timeout=None, **kwargs):
+        if self.is_current():
+            return fn(*args, **kwargs)
+        if not self._thread.is_alive():
+            raise RuntimeError('Photopea worker thread is not running')
+        done_ev = threading.Event()
+        out = {}
+        self._tasks.put((fn, args, kwargs, done_ev, out))
+        if not done_ev.wait(timeout=timeout):
+            raise TimeoutError('Timed out waiting for Photopea worker thread')
+        if 'exc' in out:
+            raise out['exc']
+        return out.get('result')
+
+    def stop(self, timeout=3.0):
+        if not self._thread.is_alive():
+            return
+        self._tasks.put(self._stop_sentinel)
+        if not self.is_current():
+            self._thread.join(timeout=timeout)
+
+
 class PhotopeaSession:
     """Reusable headless Playwright Chromium session driving Photopea's Live Messaging API."""
 
@@ -555,6 +686,7 @@ class PhotopeaSession:
         self._playwright=None
         self._driver_proc=None
         self._owner_thread_id=None
+        self._worker=None
         self._browser=None
         self._context=None
         self._page=None
@@ -604,6 +736,27 @@ class PhotopeaSession:
             raise
 
     def start(self):
+        if self._worker is not None and not self._worker.is_current():
+            if self._worker.is_alive():
+                self._worker.call(self._start_direct)
+                return self
+            self._worker = None
+        if self._page is not None:
+            return self
+        if _has_running_asyncio_loop():
+            worker = _SessionWorkerThread(
+                name='photopea-tall-session-worker' if self.disable_webgl else 'photopea-session-worker'
+            )
+            self._worker = worker
+            try:
+                worker.call(self._start_direct)
+            except BaseException:
+                self.close()
+                raise
+            return self
+        return self._start_direct()
+
+    def _start_direct(self):
         if self._page is not None:
             return self
         try:
@@ -616,11 +769,11 @@ class PhotopeaSession:
             ) from exc
         self._owner_thread_id=threading.get_ident()
         self._pw_cm=sync_playwright()
-        self._playwright=self._pw_cm.start()
-        self._driver_proc=_extract_driver_proc(self._pw_cm,self._playwright)
-        with _SESSIONS_LOCK:
-            _ACTIVE_SESSIONS.add(self)
         try:
+            self._playwright=self._pw_cm.start()
+            self._driver_proc=_extract_driver_proc(self._pw_cm,self._playwright)
+            with _SESSIONS_LOCK:
+                _ACTIVE_SESSIONS.add(self)
             self._browser=self._launch_browser()
             self._context=self._browser.new_context(viewport={'width':1280,'height':800})
             self._page=self._context.new_page()
@@ -636,8 +789,8 @@ class PhotopeaSession:
             self._page.goto(self._host,wait_until='domcontentloaded')
             self._page.evaluate('([u, t]) => window.__ppInit(u, t)',
                                 [self.url+'#%7B%7D', self.timeout_ms])
-        except Exception:
-            self.close()
+        except BaseException:
+            self._close_direct()
             raise
         return self
 
@@ -656,6 +809,22 @@ class PhotopeaSession:
         return False
 
     def close(self):
+        worker = self._worker
+        if worker is not None and not worker.is_current():
+            self._worker = None
+            try:
+                if worker.is_alive() and not worker._busy:
+                    try:
+                        worker.call(self._close_direct, timeout=5.0)
+                    except Exception:
+                        pass
+            finally:
+                self._close_direct()
+                worker.stop(timeout=3.0)
+            return
+        self._close_direct()
+
+    def _close_direct(self):
         with self._close_lock:
             with _SESSIONS_LOCK:
                 _ACTIVE_SESSIONS.discard(self)
@@ -725,6 +894,8 @@ class PhotopeaSession:
 
     def ensure_font(self,choice):
         """Load a local TTF/OTF font into Photopea once per session. Returns (postscript, warning)."""
+        if self._worker is not None and not self._worker.is_current() and self._worker.is_alive():
+            return self._worker.call(self.ensure_font, choice)
         try:
             if self.fonts_dir and self._custom_fonts is None:
                 self._custom_fonts = [_read_font_entry(p) for p in self.fonts_dir.iterdir()
@@ -852,18 +1023,33 @@ class PhotopeaSession:
         doc_w, doc_h = _job_doc_dimensions(job)
         is_tall = max(doc_w, doc_h) > TALL_IMAGE_THRESHOLD
         if is_tall and not self.disable_webgl:
-            # Isolate tall >16,000px pages in a dedicated software-2D Photopea session so
-            # normal pages keep GPU acceleration while tall pages bypass WebGL's 16,384px texture cap.
+            # Isolate tall >16,000px pages in a dedicated software-2D Photopea session on a
+            # brand-new clean worker thread (no asyncio event loop from an outer Playwright
+            # Sync API session or FastAPI/uvicorn) so normal pages keep GPU acceleration
+            # while tall pages bypass WebGL's 16,384px texture cap.
             tall_timeout = max(self.timeout_ms, TALL_TIMEOUT_MS)
-            with PhotopeaSession(
+            return _run_isolated_photopea_job(
+                job,
+                cancel=cancel,
                 url=self.url,
                 headless=self.headless,
                 timeout_ms=tall_timeout,
                 fonts_dir=self.fonts_dir,
                 disable_webgl=True,
-            ) as tall_session:
-                return tall_session.export_job(job, cancel=cancel)
+            )
 
+        if self._worker is not None and not self._worker.is_current() and self._worker.is_alive():
+            return self._worker.call(self._export_job_direct, job, cancel, is_tall, (doc_w, doc_h))
+
+        if self._page is None and _has_running_asyncio_loop():
+            self.start()
+            if self._worker is not None and not self._worker.is_current():
+                return self._worker.call(self._export_job_direct, job, cancel, is_tall, (doc_w, doc_h))
+
+        return self._export_job_direct(job, cancel, is_tall, (doc_w, doc_h))
+
+    def _export_job_direct(self, job, cancel, is_tall, doc_size):
+        doc_w, doc_h = doc_size
         prev_timeout = self.timeout_ms
         if is_tall and self.timeout_ms < TALL_TIMEOUT_MS:
             self.timeout_ms = TALL_TIMEOUT_MS

@@ -3796,7 +3796,7 @@ def export(key: str, d: dict):
         finally:
             progress['done'] = True
 
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=run, name=f'export-{job[:8]}', daemon=True).start()
     return job
 
 

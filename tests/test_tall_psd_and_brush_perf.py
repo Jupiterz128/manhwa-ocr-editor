@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import socket
@@ -115,6 +116,102 @@ class TallPsdAndExportSpeedUnitTests(unittest.TestCase):
             'ctx.drawImage(maskBaseBitmap,0,0,c.width,c.height)',
         ):
             self.assertIn(token, js, f'Missing tall-canvas GPU cap token in web/studio.js: {token}')
+
+    def test_tall_isolated_session_runs_on_clean_thread_propagates_errors_and_cleans_up(self):
+        caller_tid = threading.get_ident()
+        observed = []
+
+        class _FakeTallSession:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._driver_proc = None
+                self._pw_cm = None
+                self._playwright = None
+                self.closed_tids = []
+
+            def __enter__(self):
+                observed.append(('enter', threading.get_ident(), ppa._has_running_asyncio_loop(), self.kwargs))
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+            def export_job(self, job, cancel=None):
+                observed.append(('export', threading.get_ident(), ppa._has_running_asyncio_loop(), job['doc_height']))
+                if job.get('should_fail'):
+                    raise RuntimeError('simulated tall export failure')
+                return {'ok': True, 'text_layers': [], 'worker_tid': threading.get_ident()}
+
+            def close(self):
+                self.closed_tids.append(threading.get_ident())
+                observed.append(('close', threading.get_ident(), ppa._has_running_asyncio_loop()))
+
+        # Run inside an active asyncio event loop (mirrors outer Playwright Sync API / FastAPI loop)
+        async def _run_inside_loop():
+            self.assertTrue(ppa._has_running_asyncio_loop())
+            outer = ppa.PhotopeaSession(disable_webgl=False)
+            tall_job = {'doc_width': 720, 'doc_height': 16145, 'output': 'dummy.psd'}
+
+            with patch.object(ppa, 'PhotopeaSession', _FakeTallSession):
+                res = outer.export_job(tall_job)
+                self.assertTrue(res['ok'])
+                self.assertNotEqual(res['worker_tid'], caller_tid)
+
+                # Verify real exceptions propagate cleanly AND close() still runs on the worker thread
+                fail_job = {'doc_width': 720, 'doc_height': 16145, 'output': 'dummy.psd', 'should_fail': True}
+                with self.assertRaisesRegex(RuntimeError, 'simulated tall export failure'):
+                    outer.export_job(fail_job)
+
+        asyncio.run(_run_inside_loop())
+
+        enter_events = [e for e in observed if e[0] == 'enter']
+        close_events = [e for e in observed if e[0] == 'close']
+        self.assertEqual(len(enter_events), 2)
+        self.assertGreaterEqual(len(close_events), 2)
+        for ev in observed:
+            self.assertNotEqual(ev[1], caller_tid, f'Tall session ran on caller thread: {ev}')
+            self.assertFalse(ev[2], f'Tall session worker thread unexpectedly had a running asyncio loop: {ev}')
+        self.assertTrue(enter_events[0][3].get('disable_webgl'))
+
+    def test_photopea_session_inside_running_asyncio_loop_offloads_to_clean_worker_thread(self):
+        caller_tid = threading.get_ident()
+        events = []
+
+        def fake_start_direct(self_sess):
+            events.append(('start', threading.get_ident(), ppa._has_running_asyncio_loop()))
+            self_sess._page = object()
+            return self_sess
+
+        def fake_export_once(self_sess, job, cancel, is_tall=False, doc_size=(0, 0)):
+            events.append(('export', threading.get_ident(), ppa._has_running_asyncio_loop(), doc_size))
+            return {'ok': True, 'text_layers': []}
+
+        def fake_close_direct(self_sess):
+            events.append(('close', threading.get_ident(), ppa._has_running_asyncio_loop()))
+            self_sess._page = None
+
+        async def _run_inside_loop():
+            self.assertTrue(ppa._has_running_asyncio_loop())
+            with patch.object(ppa.PhotopeaSession, '_start_direct', fake_start_direct), \
+                 patch.object(ppa.PhotopeaSession, '_export_once', fake_export_once), \
+                 patch.object(ppa.PhotopeaSession, '_close_direct', fake_close_direct):
+                with ppa.PhotopeaSession() as sess:
+                    rep = sess.export_job({'doc_width': 720, 'doc_height': 2000, 'output': 'dummy.psd'})
+                    self.assertTrue(rep['ok'])
+                    self.assertIsNotNone(sess._worker)
+                    worker_ref = sess._worker
+                self.assertIsNone(sess._worker)
+                self.assertFalse(worker_ref.is_alive())
+
+        asyncio.run(_run_inside_loop())
+
+        start_ev = next(e for e in events if e[0] == 'start')
+        export_ev = next(e for e in events if e[0] == 'export')
+        self.assertNotEqual(start_ev[1], caller_tid)
+        self.assertEqual(start_ev[1], export_ev[1])
+        self.assertFalse(start_ev[2])
+        self.assertFalse(export_ev[2])
 
 
 @unittest.skipUnless(os.getenv('TEST_PHOTOPEA_LIVE') == '1', 'requires live Photopea access')
@@ -246,6 +343,91 @@ class TallPsdLivePhotopeaTests(unittest.TestCase):
             for _, _, _, exp_fsz, keyword in targets:
                 rb = next(x for x in reimp.bubbles if keyword in x.translation)
                 self.assertAlmostEqual(float(rb.text_layer['font_size']), exp_fsz, delta=0.5, msg=f'{keyword} font_size drift')
+
+    def test_live_web_api_batch_3_pages_normal_tall_720x16145_normal_no_asyncio_error(self):
+        from psd_tools import PSDImage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            studio_root = root / 'studio_root'
+            out_dir = root / 'batch_out'
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            specs = [
+                (1, 720, 2000, [(60, 220, 660, 380, 'P1', 'หน้าปกติที่หนึ่ง')]),
+                (2, 720, 16145, [
+                    (60, 220, 660, 380, 'P2_TOP', 'หน้ายาวส่วนบน'),
+                    (60, 15600, 660, 15780, 'P2_BOT', 'หน้ายาวส่วนล่าง'),
+                ]),
+                (3, 720, 2000, [(60, 320, 660, 480, 'P3', 'หน้าปกติที่สาม')]),
+            ]
+            pages = []
+            for idx, w, h, bubble_specs in specs:
+                im = Image.new('RGB', (w, h), (244, 246, 250))
+                dr = ImageDraw.Draw(im)
+                bubbles = []
+                for x0, y0, x1, y1, src_txt, th_txt in bubble_specs:
+                    dr.rectangle((x0, y0, x1, y1), fill=(255, 255, 255), outline=(25, 25, 25), width=3)
+                    b = Bubble(box=[x0, y0, x1, y1], text=src_txt, translation=th_txt, score=0.99)
+                    b.text_layer = layout_text(im, b)
+                    bubbles.append(b)
+                img_path = root / f'page_{idx:02}_{w}x{h}.png'
+                im.save(img_path, compress_level=1)
+                pages.append(Page(path=str(img_path), bubbles=bubbles))
+
+            with patch.object(studio, 'ROOT', studio_root), \
+                 patch.object(studio.sounds, 'play', return_value=None):
+                key = 'batch3tall'
+                studio.save(key, 'MixedTall3Pages', pages, {})
+
+                t0 = time.perf_counter()
+                job_id = studio.export(key, {
+                    'backend': 'photopea',
+                    'format': 'psd',
+                    'scope': 'all',
+                    'fx': True,
+                    'destination': str(out_dir),
+                })
+
+                deadline = time.monotonic() + 360.0
+                status = None
+                while time.monotonic() < deadline:
+                    status = studio.progress(job_id)
+                    if status.get('done'):
+                        break
+                    time.sleep(0.25)
+                elapsed = time.perf_counter() - t0
+                self.assertIsNotNone(status)
+                self.assertTrue(status.get('done'), f'Batch export timed out after {elapsed:.1f}s: {status}')
+                self.assertNotIn(
+                    'error',
+                    status,
+                    f'Batch export failed (must never raise Playwright Sync API inside asyncio loop): {status.get("error")}',
+                )
+                self.assertEqual(status.get('value'), 100)
+                self.assertEqual(status.get('files'), ['01.psd', '02.psd', '03.psd'])
+                print(f'[LIVE 3-PAGE BATCH 720x2000 -> 720x16145 -> 720x2000] succeeded in {elapsed:.2f}s', flush=True)
+
+            expected_dims = [
+                ('01.psd', (720, 2000), ['หน้าปกติที่หนึ่ง']),
+                ('02.psd', (720, 16145), ['หน้ายาวส่วนบน', 'หน้ายาวส่วนล่าง']),
+                ('03.psd', (720, 2000), ['หน้าปกติที่สาม']),
+            ]
+            for fname, exp_size, exp_keywords in expected_dims:
+                psd_path = out_dir / fname
+                self.assertTrue(psd_path.is_file(), f'Missing exported PSD: {fname}')
+                with psd_path.open('rb') as f:
+                    self.assertEqual(f.read(4), b'8BPS')
+                psd = PSDImage.open(str(psd_path))
+                self.assertEqual((psd.width, psd.height), exp_size, f'{fname} dimension mismatch')
+                type_layers = [l for l in psd.descendants() if l.kind == 'type']
+                self.assertEqual(len(type_layers), len(exp_keywords), f'{fname} text layer count mismatch')
+                joined = '\n'.join(str(l.text or '') for l in type_layers)
+                for kw in exp_keywords:
+                    self.assertIn(kw, joined, f'{fname} missing expected text "{kw}"')
+
+            with ppa._SESSIONS_LOCK:
+                self.assertEqual(len(ppa._ACTIVE_SESSIONS), 0, 'PhotopeaSession leaked after 3-page batch export!')
 
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium')
