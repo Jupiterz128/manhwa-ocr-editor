@@ -726,6 +726,185 @@ class ReleaseBuilderUpdateArtifactsTests(unittest.TestCase):
             self.assertEqual(app_version.APP_VERSION, '5.0.0')
 
 
+class DiscordReleaseWebhookTests(unittest.TestCase):
+    def test_webhook_url_resolution_precedence_flag_env_and_local_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_app = Path(tmp)
+            cfg_file = local_app / 'ManhwaOCREditor' / 'discord_release_webhook.txt'
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_bytes(
+                b'\xef\xbb\xbf# private webhook\nhttps://discord.com/api/webhooks/file/token\n'
+            )
+
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ('DISCORD_RELEASE_WEBHOOK_URL', 'DISCORD_WEBHOOK_URL', 'LOCALAPPDATA')
+            }
+            base_env['LOCALAPPDATA'] = str(local_app)
+
+            # 3) Local file fallback
+            with patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(
+                    bfr.resolve_discord_webhook_url(),
+                    'https://discord.com/api/webhooks/file/token',
+                )
+
+            # 2b) DISCORD_WEBHOOK_URL overrides local file
+            env_generic = dict(base_env, DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/env2/token')
+            with patch.dict(os.environ, env_generic, clear=True):
+                self.assertEqual(
+                    bfr.resolve_discord_webhook_url(),
+                    'https://discord.com/api/webhooks/env2/token',
+                )
+
+            # 2a) DISCORD_RELEASE_WEBHOOK_URL overrides DISCORD_WEBHOOK_URL
+            env_release = dict(
+                env_generic,
+                DISCORD_RELEASE_WEBHOOK_URL='https://discord.com/api/webhooks/env1/token',
+            )
+            with patch.dict(os.environ, env_release, clear=True):
+                self.assertEqual(
+                    bfr.resolve_discord_webhook_url(),
+                    'https://discord.com/api/webhooks/env1/token',
+                )
+                # 1) Explicit --discord-webhook flag overrides everything
+                self.assertEqual(
+                    bfr.resolve_discord_webhook_url('https://discord.com/api/webhooks/flag/token'),
+                    'https://discord.com/api/webhooks/flag/token',
+                )
+
+    def test_build_release_discord_payload_emerald_thai_embed_and_pipe_multiline_changelog(self):
+        payload = bfr.build_release_discord_payload(
+            version='5.1.0',
+            changelog='แก้บั๊ก Export PSD ไฟล์ใหญ่ | เพิ่มแจ้งเตือน Discord\nปรับความเร็วหน้ายาว',
+            size_bytes=int(round(0.31 * 1024 * 1024)),
+            manifest_url='https://github.com/Jupiterz128/manhwa-ocr-releases/releases/latest/download/version.json',
+        )
+        self.assertIn('embeds', payload)
+        self.assertEqual(len(payload['embeds']), 1)
+        embed = payload['embeds'][0]
+        self.assertEqual(embed['color'], 0x10B981)
+        self.assertEqual(embed['title'], '🚀 อัปเดตใหม่ Manhwa OCR Editor v5.1.0')
+        self.assertEqual(
+            embed['description'],
+            '• แก้บั๊ก Export PSD ไฟล์ใหญ่\n• เพิ่มแจ้งเตือน Discord\n• ปรับความเร็วหน้ายาว',
+        )
+        fields = {f['name']: f['value'] for f in embed['fields']}
+        self.assertEqual(fields['📦 ขนาดไฟล์อัปเดต'], '0.31 MB')
+        self.assertEqual(
+            fields['⚡ วิธีอัปเดต'],
+            'เปิดโปรแกรม Manhwa OCR Editor → กดปุ่มสีเขียว ↑ อัปเดต v5.1.0 มุมบนขวาได้เลย!',
+        )
+        self.assertEqual(
+            fields['🔗 หน้า Release'],
+            'https://github.com/Jupiterz128/manhwa-ocr-releases/releases/tag/v5.1.0',
+        )
+
+    def test_send_release_discord_notice_mock_http_and_notify_only_cli(self):
+        captured = {}
+
+        class _FakeResp:
+            status = 204
+
+            def read(self):
+                return b''
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured['url'] = req.full_url
+            captured['method'] = req.get_method()
+            captured['headers'] = dict(req.header_items())
+            captured['body'] = json.loads(req.data.decode('utf-8'))
+            captured['timeout'] = timeout
+            return _FakeResp()
+
+        with patch.object(bfr, 'urlopen', side_effect=_fake_urlopen):
+            res = bfr.send_release_discord_notice(
+                version='5.2.0',
+                changelog=['เพิ่มระบบแบ่ง Chunk 8 MB', 'รองรับ PSD ขนาดใหญ่'],
+                size_bytes=325058,
+                repo='Jupiterz128/manhwa-ocr-releases',
+                webhook_url='https://discord.com/api/webhooks/123/abc',
+            )
+        self.assertTrue(res['sent'])
+        self.assertFalse(res['skipped'])
+        self.assertEqual(res['status_code'], 204)
+        self.assertEqual(captured['url'], 'https://discord.com/api/webhooks/123/abc')
+        self.assertEqual(captured['method'], 'POST')
+        self.assertEqual(captured['body']['embeds'][0]['color'], 0x10B981)
+        self.assertIn('v5.2.0', captured['body']['embeds'][0]['title'])
+
+        # Also test CLI --notify-only reading dist/version.json without rebuilding ZIPs
+        captured.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / 'dist'
+            dist.mkdir()
+            (dist / 'version.json').write_text(
+                json.dumps({
+                    'version': '5.2.1',
+                    'download_url': 'https://github.com/Jupiterz128/manhwa-ocr-releases/releases/download/v5.2.1/ManhwaOCREditor_Update_5.2.1.zip',
+                    'sha256': 'a' * 64,
+                    'size_bytes': 330000,
+                    'changelog': ['รายการจาก manifest'],
+                }, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            with patch.object(bfr, 'urlopen', side_effect=_fake_urlopen), \
+                 patch.object(bfr, 'build_friend_release', side_effect=AssertionError('Must not rebuild in --notify-only')):
+                rc = bfr.main([
+                    '--notify-only',
+                    '--output', str(dist / 'ManhwaOCREditor_Friend.zip'),
+                    '--discord-webhook', 'https://discord.com/api/webhooks/999/xyz',
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured['url'], 'https://discord.com/api/webhooks/999/xyz')
+            emb = captured['body']['embeds'][0]
+            self.assertEqual(emb['title'], '🚀 อัปเดตใหม่ Manhwa OCR Editor v5.2.1')
+            self.assertIn('รายการจาก manifest', emb['description'])
+            fields = {f['name']: f['value'] for f in emb['fields']}
+            self.assertEqual(fields['📦 ขนาดไฟล์อัปเดต'], '0.31 MB')
+            self.assertEqual(
+                fields['🔗 หน้า Release'],
+                'https://github.com/Jupiterz128/manhwa-ocr-releases/releases/tag/v5.2.1',
+            )
+
+    def test_send_release_discord_notice_missing_webhook_skips_safely_without_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ('DISCORD_RELEASE_WEBHOOK_URL', 'DISCORD_WEBHOOK_URL', 'LOCALAPPDATA')
+            }
+            clean_env['LOCALAPPDATA'] = tmp
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(bfr, 'urlopen', side_effect=AssertionError('Must not call HTTP when webhook missing')):
+                res = bfr.send_release_discord_notice(
+                    version='5.3.0',
+                    changelog='ทดสอบไม่มี webhook',
+                    size_bytes=320000,
+                )
+                self.assertFalse(res['sent'])
+                self.assertTrue(res['skipped'])
+                self.assertEqual(res['reason'], 'missing_webhook_url')
+
+                rc = bfr.main(['--notify-only', '--output', str(Path(tmp) / 'dist' / 'ManhwaOCREditor_Friend.zip'), '--version', '5.3.0'])
+                self.assertEqual(rc, 0)
+
+    def test_release_friend_bat_is_pure_ascii_no_bom_and_prompts_discord_after_publish(self):
+        bat_path = REPO_ROOT / 'release_friend.bat'
+        self.assertTrue(bat_path.is_file())
+        raw = bat_path.read_bytes()
+        self.assertFalse(raw.startswith(b'\xef\xbb\xbf'), 'release_friend.bat must be UTF-8 without BOM')
+        self.assertTrue(all(b < 128 for b in raw), 'release_friend.bat must be Pure ASCII')
+        text = raw.decode('ascii')
+        self.assertIn("After clicking 'Publish release' on GitHub, press [Y] to send Discord notification (or [N] to skip)", text)
+        self.assertIn('--notify-only', text)
+
+
 @unittest.skipUnless(os.environ.get('TEST_STUDIO_BROWSER') == '1', 'opt-in Chromium browser test')
 class AutoUpdateBrowserTests(unittest.TestCase):
     def _measure_header(self, tab):

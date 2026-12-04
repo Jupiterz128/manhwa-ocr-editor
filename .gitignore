@@ -45,6 +45,7 @@ gdrive_token*.json
 gdrive_token*.tmp
 dist/
 gemini_api_key.txt
+discord_release_webhook.txt
 runner_cache/
 runner_jobs/
 .update_backup/

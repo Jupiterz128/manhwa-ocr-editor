@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
+from urllib.request import Request, urlopen
 import zipfile
 
 from app_updater import is_whitelisted_update_path
@@ -26,6 +29,9 @@ from app_version import APP_VERSION, normalize_version
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = REPO_ROOT / 'dist' / 'ManhwaOCREditor_Friend.zip'
+DISCORD_EMBED_COLOR_EMERALD = 0x10B981
+DISCORD_WEBHOOK_ENV_VARS = ('DISCORD_RELEASE_WEBHOOK_URL', 'DISCORD_WEBHOOK_URL')
+DISCORD_WEBHOOK_FILENAME = 'discord_release_webhook.txt'
 
 # Strict whitelist of top-level files required for the Desktop Studio app.
 DESKTOP_FILES = (
@@ -114,6 +120,7 @@ FORBIDDEN_TOP_LEVEL_OR_PATTERNS = (
     'cli_pipeline.py',
     'gdrive_sync.py',
     'gemini_api_key.txt',
+    'discord_release_webhook.txt',
     '.env',
     'client_secret',
     'gdrive_token',
@@ -524,12 +531,223 @@ def _normalize_changelog(changelog: list[str] | str | None, version: str) -> lis
         raw_list = []
     for entry in raw_list:
         for line in str(entry or '').splitlines():
-            clean = line.strip().lstrip('-•*').strip()
-            if clean:
-                items.append(clean)
+            for part in line.split('|'):
+                clean = part.strip().lstrip('-•*').strip()
+                if clean:
+                    items.append(clean)
     if not items:
         items = [f'อัปเดต Manhwa OCR Editor v{version} (ปรับปรุงประสิทธิภาพและแก้ไขข้อบกพร่อง)']
     return items
+
+
+def default_discord_webhook_file() -> Path:
+    base = os.environ.get('LOCALAPPDATA') or str(Path.home())
+    return Path(base) / 'ManhwaOCREditor' / DISCORD_WEBHOOK_FILENAME
+
+
+def resolve_discord_webhook_url(explicit: str = '', webhook_file: Path | None = None) -> str:
+    """Resolve Discord webhook URL in order: explicit CLI flag -> env vars -> local private file."""
+    direct = str(explicit or '').strip()
+    if direct:
+        return direct
+    for env_name in DISCORD_WEBHOOK_ENV_VARS:
+        val = str(os.environ.get(env_name) or '').strip()
+        if val:
+            return val
+    cfg_path = Path(webhook_file) if webhook_file is not None else default_discord_webhook_file()
+    try:
+        if cfg_path.is_file():
+            raw = cfg_path.read_text(encoding='utf-8-sig')
+            for line in raw.splitlines():
+                candidate = line.strip()
+                if candidate and not candidate.startswith('#'):
+                    return candidate
+    except OSError:
+        return ''
+    return ''
+
+
+def _derive_release_url(
+    version: str,
+    *,
+    release_url: str = '',
+    repo: str = '',
+    manifest_url: str = '',
+    download_url: str = '',
+) -> str:
+    explicit = str(release_url or '').strip()
+    if explicit:
+        return explicit
+    repo_clean = str(repo or '').strip().strip('/')
+    if not repo_clean:
+        for candidate in (download_url, manifest_url):
+            m = re.match(r'^https?://github\.com/([^/]+/[^/]+)/releases(?:/|$)', str(candidate or '').strip(), re.I)
+            if m:
+                repo_clean = m.group(1)
+                break
+    if repo_clean:
+        return f'https://github.com/{repo_clean}/releases/tag/v{version}'
+    return ''
+
+
+def build_release_discord_payload(
+    *,
+    version: str,
+    changelog: list[str] | str | None = None,
+    size_bytes: int | None = None,
+    size_mb: float | None = None,
+    release_url: str = '',
+    repo: str = '',
+    manifest_url: str = '',
+    download_url: str = '',
+) -> dict:
+    """Build a Thai emerald-green Discord Embed webhook payload for a new release."""
+    ver = normalize_version(version)
+    items = _normalize_changelog(changelog, ver)
+    description = '\n'.join(f'• {item}' for item in items)
+
+    resolved_mb = size_mb
+    if resolved_mb is None and size_bytes is not None and int(size_bytes) > 0:
+        resolved_mb = int(size_bytes) / (1024 * 1024)
+    size_label = f'{float(resolved_mb):.2f} MB' if (resolved_mb is not None and float(resolved_mb) > 0) else 'พร้อมดาวน์โหลด'
+
+    resolved_release_url = _derive_release_url(
+        ver,
+        release_url=release_url,
+        repo=repo,
+        manifest_url=manifest_url,
+        download_url=download_url,
+    )
+
+    fields = [
+        {
+            'name': '📦 ขนาดไฟล์อัปเดต',
+            'value': size_label,
+            'inline': True,
+        },
+        {
+            'name': '⚡ วิธีอัปเดต',
+            'value': f'เปิดโปรแกรม Manhwa OCR Editor → กดปุ่มสีเขียว ↑ อัปเดต v{ver} มุมบนขวาได้เลย!',
+            'inline': False,
+        },
+    ]
+    if resolved_release_url:
+        fields.append({
+            'name': '🔗 หน้า Release',
+            'value': resolved_release_url,
+            'inline': False,
+        })
+
+    embed: dict = {
+        'title': f'🚀 อัปเดตใหม่ Manhwa OCR Editor v{ver}',
+        'description': description,
+        'color': DISCORD_EMBED_COLOR_EMERALD,
+        'fields': fields,
+    }
+    if resolved_release_url:
+        embed['url'] = resolved_release_url
+
+    return {'embeds': [embed]}
+
+
+def send_release_discord_notice(
+    *,
+    version: str,
+    changelog: list[str] | str | None = None,
+    size_bytes: int | None = None,
+    size_mb: float | None = None,
+    release_url: str = '',
+    repo: str = '',
+    manifest_url: str = '',
+    download_url: str = '',
+    webhook_url: str = '',
+    webhook_file: Path | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    """Send a Thai release Embed notification to Discord Webhook; skip safely when unconfigured."""
+    payload = build_release_discord_payload(
+        version=version,
+        changelog=changelog,
+        size_bytes=size_bytes,
+        size_mb=size_mb,
+        release_url=release_url,
+        repo=repo,
+        manifest_url=manifest_url,
+        download_url=download_url,
+    )
+    resolved_url = resolve_discord_webhook_url(webhook_url, webhook_file=webhook_file)
+    if not resolved_url:
+        print(
+            '[Discord] No webhook URL configured (set --discord-webhook, DISCORD_RELEASE_WEBHOOK_URL, '
+            f'or {default_discord_webhook_file()}) — skipping notification.',
+            flush=True,
+        )
+        return {
+            'sent': False,
+            'skipped': True,
+            'reason': 'missing_webhook_url',
+            'status_code': None,
+            'payload': payload,
+        }
+    if not resolved_url.lower().startswith(('https://', 'http://')):
+        print('[Discord] Invalid webhook URL scheme — skipping notification.', flush=True)
+        return {
+            'sent': False,
+            'skipped': True,
+            'reason': 'invalid_webhook_url',
+            'status_code': None,
+            'payload': payload,
+        }
+
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = Request(
+        resolved_url,
+        data=body,
+        headers={
+            'Content-Type': 'application/json; charset=utf-8',
+            'User-Agent': 'ManhwaOCREditor-Release/5.0',
+        },
+        method='POST',
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status_code = int(getattr(resp, 'status', 204) or 204)
+            resp.read()
+        if 200 <= status_code < 300:
+            print(f'[Discord] Sent release notice for v{normalize_version(version)} (HTTP {status_code}).', flush=True)
+            return {
+                'sent': True,
+                'skipped': False,
+                'status_code': status_code,
+                'payload': payload,
+            }
+        return {
+            'sent': False,
+            'skipped': False,
+            'status_code': status_code,
+            'error': f'Unexpected HTTP status {status_code}',
+            'payload': payload,
+        }
+    except HTTPError as exc:
+        err_msg = f'HTTP {exc.code}: {exc.reason}'
+        print(f'[Discord] Failed to send release notice: {err_msg}', flush=True)
+        return {
+            'sent': False,
+            'skipped': False,
+            'status_code': int(exc.code),
+            'error': err_msg,
+            'payload': payload,
+        }
+    except (URLError, OSError) as exc:
+        err_msg = str(exc)
+        print(f'[Discord] Failed to send release notice: {err_msg}', flush=True)
+        return {
+            'sent': False,
+            'skipped': False,
+            'status_code': None,
+            'error': err_msg,
+            'payload': payload,
+        }
 
 
 def _derive_download_url(manifest_url: str, update_zip_name: str, explicit_download_url: str = '') -> str:
@@ -758,14 +976,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--version',
-        default=APP_VERSION,
-        help=f'Semver release version (default: {APP_VERSION})',
+        default=None,
+        help=f'Semver release version (default: {APP_VERSION}, or read from dist/version.json in --notify-only)',
     )
     parser.add_argument(
         '--changelog',
         action='append',
         default=None,
-        help='Thai/English changelog item (repeatable or multi-line)',
+        help='Thai/English changelog item (repeatable, multi-line, or separated by "|")',
     )
     parser.add_argument(
         '--manifest-url',
@@ -777,10 +995,65 @@ def main(argv: list[str] | None = None) -> int:
         default='',
         help='Optional explicit download URL for the update ZIP (defaults to sibling of --manifest-url)',
     )
+    parser.add_argument(
+        '--repo',
+        default='',
+        help='GitHub owner/repo slug (e.g. Jupiterz128/manhwa-ocr-releases) for Release link in Discord embed',
+    )
+    parser.add_argument(
+        '--release-url',
+        default='',
+        help='Optional explicit release page URL for Discord embed',
+    )
+    parser.add_argument(
+        '--discord-webhook',
+        default='',
+        help='Optional Discord Webhook URL (overrides DISCORD_RELEASE_WEBHOOK_URL and local private file)',
+    )
+    parser.add_argument(
+        '--notify-discord',
+        action='store_true',
+        help='Send Thai release Embed notice to Discord after building',
+    )
+    parser.add_argument(
+        '--notify-only',
+        action='store_true',
+        help='Send Discord release notification using existing dist/version.json without rebuilding ZIPs',
+    )
     args = parser.parse_args(argv)
+
+    if args.notify_only:
+        out_dir = Path(args.output).resolve().parent
+        manifest_path = out_dir / 'version.json'
+        manifest_data: dict = {}
+        if manifest_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+            except Exception:
+                manifest_data = {}
+        ver = normalize_version(args.version or manifest_data.get('version') or APP_VERSION)
+        changelog_val = args.changelog if args.changelog else manifest_data.get('changelog')
+        dl_url = args.download_url or str(manifest_data.get('download_url') or '')
+        size_bytes = manifest_data.get('size_bytes')
+        if not size_bytes:
+            upd_zip = out_dir / f'ManhwaOCREditor_Update_{ver}.zip'
+            if upd_zip.is_file():
+                size_bytes = upd_zip.stat().st_size
+        res = send_release_discord_notice(
+            version=ver,
+            changelog=changelog_val,
+            size_bytes=size_bytes,
+            release_url=args.release_url,
+            repo=args.repo,
+            manifest_url=args.manifest_url,
+            download_url=dl_url,
+            webhook_url=args.discord_webhook,
+        )
+        return 0 if (res.get('sent') or res.get('skipped')) else 1
+
     report = build_friend_release(
         output_zip=args.output,
-        version=args.version,
+        version=args.version or APP_VERSION,
         changelog=args.changelog,
         manifest_url=args.manifest_url,
         download_url=args.download_url,
@@ -795,6 +1068,18 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     print(f"Built {report['manifest_path']} (v{report['version']})", flush=True)
+
+    if args.notify_discord:
+        send_release_discord_notice(
+            version=report['version'],
+            changelog=report['manifest']['changelog'],
+            size_bytes=report['update_size_bytes'],
+            release_url=args.release_url,
+            repo=args.repo,
+            manifest_url=args.manifest_url,
+            download_url=report['manifest']['download_url'],
+            webhook_url=args.discord_webhook,
+        )
     return 0
 
 
