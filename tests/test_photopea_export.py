@@ -1,10 +1,15 @@
 """Unit tests and live Photopea PSD verification tests for exact font size & DPI fidelity."""
+import hashlib
 import math
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import MagicMock
 
 from PIL import Image, ImageDraw
 from psd_tools import PSDImage
@@ -191,6 +196,295 @@ class PhotopeaScriptUnitTests(unittest.TestCase):
             self.assertEqual(t46['font_size'], 46.0)
             self.assertEqual(t46['text'], 'บรรทัดที่หนึ่ง\nบรรทัดที่สอง\nบรรทัดที่สาม')
             self.assertEqual(t46['center'], [615.0, 457.5])
+
+
+def _write_synthetic_large_binary(dest: Path, total_bytes: int) -> str:
+    """Create a deterministic multi-chunk binary file (PSD header + zero runs + pseudo-random blocks)."""
+    h = hashlib.sha256()
+    header = b'8BPS\x00\x01\x00\x00\x00\x00\x00\x00'
+    # Mix zero blocks (worst-case CDP JSON expansion) and non-zero binary pattern blocks.
+    pattern = bytes((i * 131 + 17) & 0xFF for i in range(65536))
+    zero_block = b'\x00' * 65536
+    written = 0
+    with dest.open('wb') as f:
+        f.write(header)
+        h.update(header)
+        written += len(header)
+        block_idx = 0
+        while written < total_bytes:
+            rem = total_bytes - written
+            base = zero_block if (block_idx % 3 == 0) else pattern
+            if block_idx % 3 == 1:
+                tag = block_idx.to_bytes(4, 'big')
+                chunk = (tag + base[4:])[:rem]
+            else:
+                chunk = base[:rem]
+            f.write(chunk)
+            h.update(chunk)
+            written += len(chunk)
+            block_idx += 1
+    return h.hexdigest()
+
+
+class PhotopeaChunkedBinaryTransferTests(unittest.TestCase):
+    def test_host_html_and_session_enforce_8mb_chunking_and_clear_buffers(self):
+        self.assertEqual(ppa.MAX_TRANSFER_CHUNK_BYTES, 8 * 1024 * 1024)
+        self.assertLessEqual(ppa.TRANSFER_CHUNK_BYTES, ppa.MAX_TRANSFER_CHUNK_BYTES)
+        # Host HTML must never convert full binary PSDs to Base64 or Array.from JSON arrays
+        self.assertNotIn('Array.from', ppa.HOST_HTML)
+        self.assertNotIn('btoa(', ppa.HOST_HTML)
+        self.assertIn('const MAX_CHUNK_BYTES = 8 * 1024 * 1024;', ppa.HOST_HTML)
+        self.assertIn("iframe.contentWindow.postMessage(buf, '*', [buf]);", ppa.HOST_HTML)
+        for release_stmt in (
+            'chunkBuf = null;',
+            'assembled = null;',
+            'chunk = null;',
+            'view = null;',
+            'buf = null;',
+            'res.buffers.length = 0;',
+        ):
+            self.assertIn(release_stmt, ppa.HOST_HTML)
+
+        # Session clamps chunk_bytes to <= 8 MB and passes only metadata to page.evaluate()
+        sess = ppa.PhotopeaSession(chunk_bytes=64 * 1024 * 1024)
+        self.assertEqual(sess.chunk_bytes, ppa.MAX_TRANSFER_CHUNK_BYTES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'sample.psd'
+            sample.write_bytes(b'8BPS' + b'\x01' * 1024)
+            sess._server = ppa._create_transfer_server()
+            try:
+                sess._host = f'http://127.0.0.1:{sess._server.server_port}' + sess._server.prefix
+                sess._page = MagicMock()
+                sess._page.evaluate.return_value = {'echoes': [], 'bufferCount': 0, 'chunksSent': 1, 'totalBytes': 1028}
+                sess._send_asset('sample.psd', sample, 'application/octet-stream')
+                eval_args = sess._page.evaluate.call_args[0][1]
+                self.assertEqual(eval_args[1], 1028)
+                self.assertLessEqual(eval_args[2], ppa.MAX_TRANSFER_CHUNK_BYTES)
+                # Ensure no raw binary / base64 payload was passed via page.evaluate
+                for arg in eval_args:
+                    self.assertNotIsInstance(arg, (bytes, bytearray, list))
+            finally:
+                sess._server.server_close()
+
+    def test_chunked_binary_transfer_30mb_inbound_outbound_sha256_and_8mb_cap(self):
+        total_size = 30 * 1024 * 1024 + 12345  # ~30 MB (non-aligned across 4 MB & 8 MB chunk boundaries)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_file = root / 'source_30mb.psd'
+            out_file = root / 'output_30mb.psd'
+            expected_sha256 = _write_synthetic_large_binary(src_file, total_size)
+
+            server = ppa._create_transfer_server()
+            server_thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            server_thread.start()
+            try:
+                port = server.server_port
+                asset_route = server.prefix + 'asset/source_30mb.psd'
+                result_route = server.prefix + 'result'
+                server.assets[asset_route] = (src_file, 'application/octet-stream')
+                server.output = out_file
+
+                # 1) Verify CORS & Private-Network Access headers on OPTIONS preflight
+                conn = HTTPConnection('127.0.0.1', port, timeout=15)
+                try:
+                    conn.request('OPTIONS', asset_route)
+                    opt_resp = conn.getresponse()
+                    opt_resp.read()
+                    self.assertEqual(opt_resp.status, 204)
+                    self.assertEqual(opt_resp.getheader('Access-Control-Allow-Origin'), '*')
+                    self.assertEqual(opt_resp.getheader('Access-Control-Allow-Private-Network'), 'true')
+
+                    # 2) Verify server strictly rejects any > 8 MB single GET or POST with 413
+                    conn.request('GET', asset_route)
+                    big_get = conn.getresponse()
+                    big_get.read()
+                    self.assertEqual(big_get.status, 413)
+
+                    conn.request('GET', f'{asset_route}?offset=0&length={ppa.MAX_TRANSFER_CHUNK_BYTES + 1}')
+                    over_get = conn.getresponse()
+                    over_get.read()
+                    self.assertEqual(over_get.status, 413)
+
+                    # 3) Inbound transfer (Python -> Browser): fetch 30 MB in <= 8 MB chunks & verify SHA-256
+                    chunk_size = ppa.TRANSFER_CHUNK_BYTES
+                    self.assertLessEqual(chunk_size, ppa.MAX_TRANSFER_CHUNK_BYTES)
+                    assembled = bytearray(total_size)
+                    offset = 0
+                    idx = 0
+                    while offset < total_size:
+                        length = min(chunk_size, total_size - offset)
+                        conn.request('GET', f'{asset_route}?offset={offset}&length={length}&chunk={idx}')
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.getheader('Access-Control-Allow-Origin'), '*')
+                        self.assertEqual(resp.getheader('Access-Control-Allow-Private-Network'), 'true')
+                        self.assertEqual(len(data), length)
+                        assembled[offset:offset + length] = data
+                        offset += length
+                        idx += 1
+
+                    self.assertGreater(len(server.inbound_chunks), 1)
+                    self.assertTrue(all(1 <= c <= ppa.MAX_TRANSFER_CHUNK_BYTES for c in server.inbound_chunks))
+                    self.assertEqual(sum(server.inbound_chunks), total_size)
+                    self.assertEqual(hashlib.sha256(assembled).hexdigest(), expected_sha256)
+
+                    # 4) Verify > 8 MB single POST is rejected with 413
+                    conn.request(
+                        'POST',
+                        f'{result_route}?index=0&total=1&offset=0&total_size={ppa.MAX_TRANSFER_CHUNK_BYTES + 1}',
+                        body=b'',
+                        headers={'Content-Length': str(ppa.MAX_TRANSFER_CHUNK_BYTES + 1)},
+                    )
+                    over_post = conn.getresponse()
+                    over_post.read()
+                    self.assertEqual(over_post.status, 413)
+                finally:
+                    conn.close()
+
+                # 5) Outbound transfer (Browser -> Python disk): POST 30 MB in <= 8 MB chunks & verify SHA-256
+                conn2 = HTTPConnection('127.0.0.1', port, timeout=30)
+                try:
+                    chunk_size_out = ppa.MAX_TRANSFER_CHUNK_BYTES  # test exact 8 MB ceiling too
+                    total_chunks = math.ceil(total_size / chunk_size_out)
+                    offset = 0
+                    for ci in range(total_chunks):
+                        end = min(total_size, offset + chunk_size_out)
+                        part = bytes(assembled[offset:end])
+                        conn2.request(
+                            'POST',
+                            f'{result_route}?index={ci}&total={total_chunks}&offset={offset}&total_size={total_size}',
+                            body=part,
+                            headers={
+                                'Content-Type': 'application/octet-stream',
+                                'X-Chunk-Index': str(ci),
+                                'X-Chunk-Count': str(total_chunks),
+                                'X-Chunk-Offset': str(offset),
+                                'X-Total-Size': str(total_size),
+                            },
+                        )
+                        post_resp = conn2.getresponse()
+                        post_resp.read()
+                        self.assertEqual(post_resp.status, 200)
+                        self.assertEqual(post_resp.getheader('Access-Control-Allow-Origin'), '*')
+                        self.assertEqual(post_resp.getheader('Access-Control-Allow-Private-Network'), 'true')
+                        offset = end
+                finally:
+                    conn2.close()
+
+                self.assertGreater(len(server.outbound_chunks), 1)
+                self.assertTrue(all(1 <= c <= ppa.MAX_TRANSFER_CHUNK_BYTES for c in server.outbound_chunks))
+                self.assertEqual(sum(server.outbound_chunks), total_size)
+                self.assertTrue(out_file.is_file())
+                self.assertFalse(out_file.with_name(out_file.name + '.part').exists())
+                self.assertEqual(out_file.stat().st_size, total_size)
+
+                actual_sha = hashlib.sha256()
+                with out_file.open('rb') as f:
+                    for block in iter(lambda: f.read(1024 * 1024), b''):
+                        actual_sha.update(block)
+                self.assertEqual(actual_sha.hexdigest(), expected_sha256)
+            finally:
+                server.shutdown()
+                server_thread.join(timeout=2.0)
+                server.server_close()
+
+
+@unittest.skipUnless(
+    os.environ.get('TEST_PHOTOPEA_LIVE') == '1' or os.environ.get('TEST_STUDIO_BROWSER') == '1',
+    'Requires Playwright browser (set TEST_PHOTOPEA_LIVE=1 or TEST_STUDIO_BROWSER=1)',
+)
+class PhotopeaBrowserChunkedRoundTripTests(unittest.TestCase):
+    def test_playwright_host_html_30mb_roundtrip_and_100mb_zero_no_err_string_too_long(self):
+        mock_iframe_html = b"""<!doctype html>
+<html><body><script>
+let stored = null;
+window.addEventListener('message', (e) => {
+  if (e.data instanceof ArrayBuffer) {
+    stored = e.data;
+    window.parent.postMessage('ASSET_RX:' + stored.byteLength, '*');
+    window.parent.postMessage('done', '*');
+  } else if (e.data === 'ECHO_STORED') {
+    const out = stored;
+    stored = null;
+    window.parent.postMessage(out, '*', [out]);
+    window.parent.postMessage('ECHO_OK', '*');
+    window.parent.postMessage('done', '*');
+  } else if (e.data === 'EMIT_100MB_ZERO') {
+    const big = new ArrayBuffer(100 * 1024 * 1024);
+    const u8 = new Uint8Array(big);
+    u8[0] = 0x38; u8[1] = 0x42; u8[2] = 0x50; u8[3] = 0x53; // 8BPS
+    window.parent.postMessage(big, '*', [big]);
+    window.parent.postMessage('ZERO100_OK', '*');
+    window.parent.postMessage('done', '*');
+  }
+});
+window.parent.postMessage('done', '*');
+</script></body></html>"""
+
+        class _MockPhotopeaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(mock_iframe_html)))
+                self.end_headers()
+                self.wfile.write(mock_iframe_html)
+
+        mock_srv = ThreadingHTTPServer(('127.0.0.1', 0), _MockPhotopeaHandler)
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, args=(0.02,), daemon=True)
+        mock_thread.start()
+        try:
+            mock_url = f'http://127.0.0.1:{mock_srv.server_port}/mock_pp.html'
+            total_size = 32 * 1024 * 1024 + 4099  # ~32 MB (> 4 chunks at 8 MB, > 8 chunks at 4 MB)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_psd = root / 'in_32mb.psd'
+                out_psd = root / 'out_32mb.psd'
+                out_100mb = root / 'out_100mb.psd'
+                expected_sha = _write_synthetic_large_binary(src_psd, total_size)
+
+                with ppa.PhotopeaSession(url=mock_url, timeout_ms=120000) as session:
+                    session._server.output = out_psd
+                    send_res = session._send_asset('in_32mb.psd', src_psd, 'application/octet-stream')
+                    self.assertIn(f'ASSET_RX:{total_size}', send_res.get('echoes', []))
+                    self.assertGreater(send_res.get('chunksSent', 0), 1)
+
+                    run_res = session._run_script('ECHO_STORED')
+                    self.assertIn('ECHO_OK', run_res.get('echoes', []))
+                    self.assertEqual(run_res.get('uploaded'), 1)
+                    self.assertGreater(run_res.get('chunksUploaded', 0), 1)
+
+                    self.assertGreater(len(session._server.inbound_chunks), 1)
+                    self.assertTrue(all(1 <= c <= ppa.MAX_TRANSFER_CHUNK_BYTES for c in session._server.inbound_chunks))
+                    self.assertGreater(len(session._server.outbound_chunks), 1)
+                    self.assertTrue(all(1 <= c <= ppa.MAX_TRANSFER_CHUNK_BYTES for c in session._server.outbound_chunks))
+
+                    self.assertTrue(out_psd.is_file())
+                    self.assertEqual(out_psd.stat().st_size, total_size)
+                    actual_sha = hashlib.sha256()
+                    with out_psd.open('rb') as f:
+                        for block in iter(lambda: f.read(1024 * 1024), b''):
+                            actual_sha.update(block)
+                    self.assertEqual(actual_sha.hexdigest(), expected_sha)
+
+                    # Also prove 100 MB all-zero outbound PSD never triggers ERR_STRING_TOO_LONG in PipeTransport2!
+                    session._server.outbound_chunks.clear()
+                    session._server.output = out_100mb
+                    res100 = session._run_script('EMIT_100MB_ZERO')
+                    self.assertIn('ZERO100_OK', res100.get('echoes', []))
+                    self.assertEqual(res100.get('uploaded'), 1)
+                    self.assertTrue(all(1 <= c <= ppa.MAX_TRANSFER_CHUNK_BYTES for c in session._server.outbound_chunks))
+                    self.assertEqual(out_100mb.stat().st_size, 100 * 1024 * 1024)
+                    with out_100mb.open('rb') as f:
+                        self.assertEqual(f.read(4), b'8BPS')
+        finally:
+            mock_srv.shutdown()
+            mock_thread.join(timeout=2.0)
+            mock_srv.server_close()
 
 
 @unittest.skipUnless(

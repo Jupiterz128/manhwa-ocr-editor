@@ -10,6 +10,7 @@ import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 from text_layout import FONT_NAME, FONT_POSTSCRIPT, resolve_font, _read_font_entry, _match_entry
 
@@ -17,6 +18,8 @@ PHOTOPEA_URL='https://www.photopea.com'
 TALL_IMAGE_THRESHOLD = 16000
 TALL_CHUNK_MAX_PX = 10000
 TALL_TIMEOUT_MS = 240000
+MAX_TRANSFER_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB strict upper limit per binary transfer chunk
+TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024      # 4 MB default chunk size (<= 8 MB)
 
 
 HOST_HTML="""<!doctype html>
@@ -25,6 +28,7 @@ HOST_HTML="""<!doctype html>
 <body style="margin:0;overflow:hidden">
 <iframe id="pp" style="width:1280px;height:800px;border:0"></iframe>
 <script>
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const iframe = document.getElementById('pp');
 let pending = null;
 window.addEventListener('message', (e) => {
@@ -35,6 +39,9 @@ window.addEventListener('message', (e) => {
     p.resolve(p.result);
   } else if (e.data instanceof ArrayBuffer) {
     pending.result.buffers.push(e.data);
+  } else if (ArrayBuffer.isView(e.data)) {
+    const v = e.data;
+    pending.result.buffers.push(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
   } else {
     pending.result.echoes.push(String(e.data));
   }
@@ -44,6 +51,7 @@ window.__ppAbort = (reason) => {
   if (!pending) return;
   const p = pending;
   pending = null;
+  if (p.result && p.result.buffers) p.result.buffers.length = 0;
   p.reject(new Error(reason || 'Photopea aborted'));
 };
 
@@ -54,31 +62,67 @@ window.__ppInit = (url, timeoutMs) => new Promise((resolve, reject) => {
   }, timeoutMs || 90000);
   pending = {
     result: { echoes: [], buffers: [] },
-    resolve: (res) => { clearTimeout(timer); resolve(res); },
+    resolve: (res) => {
+      clearTimeout(timer);
+      const bufferCount = res.buffers.length;
+      res.buffers.length = 0;
+      resolve({ echoes: res.echoes, bufferCount });
+    },
     reject: (err) => { clearTimeout(timer); reject(err); }
   };
   iframe.src = url;
 });
 
-window.__ppSendAsset = async (assetUrl, timeoutMs) => {
-  const resp = await fetch(assetUrl);
-  if (!resp.ok) throw new Error('Asset fetch failed: ' + resp.status);
-  const buf = await resp.arrayBuffer();
-  return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending = null;
-      reject(new Error('Photopea asset load timed out'));
-    }, timeoutMs || 90000);
-    pending = {
-      result: { echoes: [], buffers: [] },
-      resolve: (res) => { clearTimeout(timer); resolve({ echoes: res.echoes, bufferCount: res.buffers.length }); },
-      reject: (err) => { clearTimeout(timer); reject(err); }
-    };
-    iframe.contentWindow.postMessage(buf, '*', [buf]);
-  });
+window.__ppSendAsset = async (assetUrl, totalSize, chunkSize, timeoutMs) => {
+  const size = Math.max(0, Number(totalSize) || 0);
+  const step = Math.max(1, Math.min(Number(chunkSize) || MAX_CHUNK_BYTES, MAX_CHUNK_BYTES));
+  let assembled = new Uint8Array(size);
+  let offset = 0;
+  let chunkIndex = 0;
+  try {
+    while (offset < size) {
+      const len = Math.min(step, size - offset);
+      const sep = assetUrl.includes('?') ? '&' : '?';
+      const resp = await fetch(`${assetUrl}${sep}offset=${offset}&length=${len}&chunk=${chunkIndex}`, {
+        cache: 'no-store'
+      });
+      if (!resp.ok) throw new Error('Asset chunk fetch failed: ' + resp.status);
+      let chunkBuf = await resp.arrayBuffer();
+      if (chunkBuf.byteLength !== len) {
+        throw new Error('Asset chunk size mismatch: expected ' + len + ', got ' + chunkBuf.byteLength);
+      }
+      assembled.set(new Uint8Array(chunkBuf), offset);
+      chunkBuf = null;
+      offset += len;
+      chunkIndex++;
+    }
+    let buf = assembled.buffer;
+    assembled = null;
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending = null;
+        reject(new Error('Photopea asset load timed out'));
+      }, timeoutMs || 90000);
+      pending = {
+        result: { echoes: [], buffers: [] },
+        resolve: (res) => {
+          clearTimeout(timer);
+          const bufferCount = res.buffers.length;
+          res.buffers.length = 0;
+          resolve({ echoes: res.echoes, bufferCount, chunksSent: chunkIndex, totalBytes: size });
+        },
+        reject: (err) => { clearTimeout(timer); reject(err); }
+      };
+      iframe.contentWindow.postMessage(buf, '*', [buf]);
+      buf = null;
+    });
+  } finally {
+    assembled = null;
+  }
 };
 
-window.__ppRunScript = async (script, uploadUrl, timeoutMs) => {
+window.__ppRunScript = async (script, uploadUrl, chunkSize, timeoutMs) => {
+  const step = Math.max(1, Math.min(Number(chunkSize) || MAX_CHUNK_BYTES, MAX_CHUNK_BYTES));
   const res = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending = null;
@@ -92,12 +136,52 @@ window.__ppRunScript = async (script, uploadUrl, timeoutMs) => {
     iframe.contentWindow.postMessage(script, '*');
   });
   let uploaded = 0;
-  for (const buf of res.buffers) {
-    const up = await fetch(uploadUrl, { method: 'POST', body: buf });
-    if (!up.ok) throw new Error('PSD buffer upload failed: ' + up.status);
-    uploaded++;
+  let chunksUploaded = 0;
+  let totalBytes = 0;
+  try {
+    for (let bi = 0; bi < res.buffers.length; bi++) {
+      let buf = res.buffers[bi];
+      res.buffers[bi] = null;
+      if (!buf) continue;
+      const total = buf.byteLength;
+      if (total < 4) throw new Error('Invalid PSD output buffer size: ' + total);
+      let view = new Uint8Array(buf);
+      const chunkCount = Math.max(1, Math.ceil(total / step));
+      let offset = 0;
+      let ci = 0;
+      while (offset < total) {
+        const end = Math.min(total, offset + step);
+        let chunk = view.subarray(offset, end);
+        const sep = uploadUrl.includes('?') ? '&' : '?';
+        const up = await fetch(
+          `${uploadUrl}${sep}index=${ci}&total=${chunkCount}&offset=${offset}&total_size=${total}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Chunk-Index': String(ci),
+              'X-Chunk-Count': String(chunkCount),
+              'X-Chunk-Offset': String(offset),
+              'X-Total-Size': String(total),
+            },
+            body: chunk,
+          }
+        );
+        chunk = null;
+        if (!up.ok) throw new Error('PSD chunk upload failed: ' + up.status);
+        offset = end;
+        ci++;
+        chunksUploaded++;
+      }
+      totalBytes += total;
+      view = null;
+      buf = null;
+      uploaded++;
+    }
+  } finally {
+    if (res && res.buffers) res.buffers.length = 0;
   }
-  return { echoes: res.echoes, uploaded };
+  return { echoes: res.echoes, uploaded, chunksUploaded, totalBytes };
 };
 </script>
 </body>
@@ -444,53 +528,182 @@ def _photopea_build_pass2_script(payload):
 
 
 class _TransferHandler(BaseHTTPRequestHandler):
-    """Stream only the current job's named assets over a session-private loopback URL."""
+    """Stream the current job's named assets and PSD output in <= 8 MB chunks over loopback."""
     def log_message(self, *args):
         pass
 
+    def _send_cors_headers(self):
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header(
+            'Access-Control-Allow-Headers',
+            'Content-Type, X-Chunk-Index, X-Chunk-Count, X-Chunk-Offset, X-Total-Size',
+        )
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
+        self.send_header('Cache-Control', 'no-store')
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
+
     def do_GET(self):
         transfer = self.server
-        if self.path == transfer.prefix:
-            body = HOST_HTML.encode()
+        parsed = urlsplit(self.path)
+        if parsed.path == transfer.prefix:
+            body = HOST_HTML.encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
             self.send_header('Referrer-Policy', 'no-referrer')
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(body)
             return
-        entry = transfer.assets.get(self.path)
+        entry = transfer.assets.get(parsed.path)
         if entry is None:
             self.send_error(404)
             return
         path, mime = entry
+        file_size = path.stat().st_size
+        qs = parse_qs(parsed.query)
+        try:
+            if 'offset' in qs or 'length' in qs:
+                offset = int(qs.get('offset', ['0'])[0])
+                length = int(qs.get('length', [str(max(0, file_size - offset))])[0])
+            else:
+                offset = 0
+                length = file_size
+        except ValueError:
+            self.send_error(400)
+            return
+        if length > MAX_TRANSFER_CHUNK_BYTES:
+            self.send_error(413, 'Chunk exceeds 8 MB limit')
+            return
+        if offset < 0 or length < 0 or offset + length > file_size:
+            self.send_error(400)
+            return
         with path.open('rb') as src:
+            src.seek(offset)
             self.send_response(200)
-            self.send_header('Content-Type',mime)
-            self.send_header('Content-Length',str(path.stat().st_size))
-            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(length))
+            self._send_cors_headers()
             self.end_headers()
-            shutil.copyfileobj(src,self.wfile,1024*1024)
+            remaining = length
+            while remaining > 0:
+                part = src.read(min(remaining, 1024 * 1024))
+                if not part:
+                    break
+                self.wfile.write(part)
+                remaining -= len(part)
+        with transfer.stats_lock:
+            transfer.inbound_chunks.append(length)
 
     def do_POST(self):
         transfer = self.server
         output = transfer.output
-        if self.path != transfer.prefix+'result' or output is None:
+        parsed = urlsplit(self.path)
+        if parsed.path != transfer.prefix + 'result' or output is None:
             self.send_error(404)
             return
-        length = int(self.headers.get('Content-Length','0'))
-        if not 4 <= length <= 2**31:
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
             self.send_error(400)
             return
-        with output.open('wb') as dst:
-            while length:
-                part = self.rfile.read(min(length,1024*1024))
-                if not part:
+        if length > MAX_TRANSFER_CHUNK_BYTES:
+            self.send_error(413, 'Chunk exceeds 8 MB limit')
+            return
+        if length < 1:
+            self.send_error(400)
+            return
+        qs = parse_qs(parsed.query)
+        try:
+            index = int(qs.get('index', [self.headers.get('X-Chunk-Index', '0')])[0])
+            total = int(qs.get('total', [self.headers.get('X-Chunk-Count', '1')])[0])
+            offset = int(qs.get('offset', [self.headers.get('X-Chunk-Offset', '0')])[0])
+            total_size = int(qs.get('total_size', [self.headers.get('X-Total-Size', str(length))])[0])
+        except ValueError:
+            self.send_error(400)
+            return
+        if total < 1 or not (0 <= index < total):
+            self.send_error(400)
+            return
+        if not (4 <= total_size <= 4 * 1024 * 1024 * 1024):
+            self.send_error(400)
+            return
+        if offset < 0 or offset + length > total_size:
+            self.send_error(400)
+            return
+
+        part_path = output.with_name(output.name + '.part')
+        with transfer.write_lock:
+            if index == 0:
+                if offset != 0:
                     self.send_error(400)
                     return
-                dst.write(part)
-                length -= len(part)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                transfer._rx_offset = 0
+                transfer._rx_total = total_size
+                transfer._rx_chunks = 0
+                mode = 'wb'
+            else:
+                if offset != transfer._rx_offset or total_size != transfer._rx_total:
+                    self.send_error(400)
+                    return
+                mode = 'ab'
+            remaining = length
+            try:
+                with part_path.open(mode) as dst:
+                    while remaining > 0:
+                        part = self.rfile.read(min(remaining, 1024 * 1024))
+                        if not part:
+                            raise OSError('Unexpected EOF while reading PSD chunk')
+                        dst.write(part)
+                        remaining -= len(part)
+            except Exception:
+                part_path.unlink(missing_ok=True)
+                transfer._rx_offset = 0
+                transfer._rx_total = 0
+                transfer._rx_chunks = 0
+                self.send_error(400)
+                return
+            transfer._rx_offset += length
+            transfer._rx_chunks += 1
+            if index == total - 1:
+                if transfer._rx_offset != total_size:
+                    part_path.unlink(missing_ok=True)
+                    transfer._rx_offset = 0
+                    transfer._rx_total = 0
+                    transfer._rx_chunks = 0
+                    self.send_error(400)
+                    return
+                os.replace(part_path, output)
+                transfer._rx_offset = 0
+                transfer._rx_total = 0
+                transfer._rx_chunks = 0
+        with transfer.stats_lock:
+            transfer.outbound_chunks.append(length)
         self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self._send_cors_headers()
         self.end_headers()
+
+
+def _create_transfer_server():
+    server = ThreadingHTTPServer(('127.0.0.1', 0), _TransferHandler)
+    server.assets = {}
+    server.output = None
+    server.prefix = '/' + secrets.token_urlsafe(24) + '/'
+    server.write_lock = threading.Lock()
+    server.stats_lock = threading.Lock()
+    server.inbound_chunks = []
+    server.outbound_chunks = []
+    server._rx_offset = 0
+    server._rx_total = 0
+    server._rx_chunks = 0
+    return server
 
 
 def _slice_image_chunks(img_path, chunk_dir, prefix, max_px=TALL_CHUNK_MAX_PX):
@@ -764,11 +977,13 @@ class _SessionWorkerThread:
 class PhotopeaSession:
     """Reusable headless Playwright Chromium session driving Photopea's Live Messaging API."""
 
-    def __init__(self, url=PHOTOPEA_URL, headless=True, timeout_ms=120000, fonts_dir=None, disable_webgl=False):
+    def __init__(self, url=PHOTOPEA_URL, headless=True, timeout_ms=120000, fonts_dir=None, disable_webgl=False,
+                 chunk_bytes=TRANSFER_CHUNK_BYTES):
         self.url=url
         self.headless=headless
         self.timeout_ms=int(timeout_ms)
         self.disable_webgl=bool(disable_webgl)
+        self.chunk_bytes=max(1, min(int(chunk_bytes), MAX_TRANSFER_CHUNK_BYTES))
         self._pw_cm=None
         self._playwright=None
         self._driver_proc=None
@@ -866,10 +1081,7 @@ class PhotopeaSession:
             self._page=self._context.new_page()
             self._page.on('console',self._on_console)
             self._page.on('pageerror',self._on_pageerror)
-            self._server = ThreadingHTTPServer(('127.0.0.1',0),_TransferHandler)
-            self._server.assets = {}
-            self._server.output = None
-            self._server.prefix = '/'+secrets.token_urlsafe(24)+'/'
+            self._server = _create_transfer_server()
             self._host = f'http://127.0.0.1:{self._server.server_port}'+self._server.prefix
             self._server_thread = threading.Thread(target=self._server.serve_forever,args=(.05,),daemon=True)
             self._server_thread.start()
@@ -951,20 +1163,23 @@ class PhotopeaSession:
             self._font_alerts+=1
 
     def _on_pageerror(self,err):
-        self._page_errors.append(str(err))
+        msg=str(err)[:2000]
+        self._page_errors.append(msg)
         if self._page is not None:
             try:
-                self._page.evaluate('r => window.__ppAbort(r)', f'Photopea page error: {err}')
+                self._page.evaluate('r => window.__ppAbort(r)', f'Photopea page error: {msg}')
             except Exception:
                 pass
 
     def _send_asset(self,key,path,content_type):
+        asset_path=Path(path)
+        total_size=asset_path.stat().st_size
         route=self._server.prefix+'asset/'+key
-        self._server.assets[route]=(Path(path),content_type)
+        self._server.assets[route]=(asset_path,content_type)
         try:
             return self._page.evaluate(
-                '([u, t]) => window.__ppSendAsset(u, t)',
-                [self._host+'asset/'+key, self.timeout_ms],
+                '([u, sz, ch, t]) => window.__ppSendAsset(u, sz, ch, t)',
+                [self._host+'asset/'+key, total_size, self.chunk_bytes, self.timeout_ms],
             )
         finally:
             self._server.assets.pop(route,None)
@@ -972,8 +1187,8 @@ class PhotopeaSession:
     def _run_script(self,script):
         self._page_errors.clear()
         res=self._page.evaluate(
-            '([s, u, t]) => window.__ppRunScript(s, u, t)',
-            [script, self._host+'result', self.timeout_ms],
+            '([s, u, ch, t]) => window.__ppRunScript(s, u, ch, t)',
+            [script, self._host+'result', self.chunk_bytes, self.timeout_ms],
         )
         if self._page_errors:
             raise RuntimeError('Photopea error: '+'; '.join(self._page_errors))
@@ -1324,6 +1539,8 @@ class PhotopeaSession:
             if res2.get('uploaded') != 1:
                 raise RuntimeError('Photopea ไม่ส่งข้อมูลไฟล์ PSD กลับมา')
         except BaseException:
+            part_path = Path(job['output']).with_name(Path(job['output']).name + '.part')
+            part_path.unlink(missing_ok=True)
             self.close()
             raise
         self._server.output=None
