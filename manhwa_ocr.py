@@ -393,6 +393,71 @@ class Bubble:
     manual_font: bool = False
 
 
+def normalize_image_overlay(raw, base_dir=None):
+    if not isinstance(raw, dict):
+        return None
+    oid = str(raw.get('id') or '').strip() or ('ov_' + uid()[:10])
+    name = str(raw.get('name') or 'Overlay').strip()[:120] or 'Overlay'
+    img_raw = str(raw.get('image_path') or '').strip()
+    img_path = img_raw
+    if img_raw:
+        p_img = Path(img_raw)
+        if not p_img.is_absolute() and base_dir is not None:
+            p_img = Path(base_dir) / p_img
+        try:
+            img_path = str(p_img.resolve())
+        except OSError:
+            img_path = str(p_img)
+    def _num(val, default):
+        try:
+            v = float(val)
+            return v if np.isfinite(v) else float(default)
+        except Exception:
+            return float(default)
+    x = _num(raw.get('x', 0.0), 0.0)
+    y = _num(raw.get('y', 0.0), 0.0)
+    w = max(4.0, _num(raw.get('width', 100.0), 100.0))
+    h = max(4.0, _num(raw.get('height', 100.0), 100.0))
+    rot = _num(raw.get('rotation', 0.0), 0.0)
+    while rot > 180.0:
+        rot -= 360.0
+    while rot < -180.0:
+        rot += 360.0
+    if abs(rot) < 1e-6:
+        rot = 0.0
+    try:
+        op = int(round(float(raw.get('opacity', 100))))
+    except Exception:
+        op = 100
+    op = max(0, min(100, op))
+    vis = bool(raw.get('visible', True))
+    out = {
+        'id': oid,
+        'name': name,
+        'image_path': img_path,
+        'x': round(x, 2),
+        'y': round(y, 2),
+        'width': round(w, 2),
+        'height': round(h, 2),
+        'rotation': round(rot, 2),
+        'opacity': op,
+        'visible': vis,
+    }
+    if raw.get('asset_id'):
+        out['asset_id'] = str(raw.get('asset_id'))
+    if raw.get('natural_width'):
+        try:
+            out['natural_width'] = max(1, int(round(float(raw['natural_width']))))
+        except Exception:
+            pass
+    if raw.get('natural_height'):
+        try:
+            out['natural_height'] = max(1, int(round(float(raw['natural_height']))))
+        except Exception:
+            pass
+    return out
+
+
 @dataclass
 class Page:
     path: str
@@ -405,6 +470,7 @@ class Page:
     source_psd_path: str = ''
     inpaint_layer_name: str = ''
     inpaint_base_hash: str = ''
+    image_overlays: list = field(default_factory=list)
 
 
 def format_output(pages):
@@ -1792,6 +1858,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
     ts_all=data.get('tsData') if isinstance(data.get('tsData'),dict) else {}
     ocr_all=data.get('ocrData') if isinstance(data.get('ocrData'),dict) else {}
     tl_all=data.get('textLayersData') if isinstance(data.get('textLayersData'),dict) else {}
+    ov_all=data.get('studioImageOverlays') if isinstance(data.get('studioImageOverlays'),dict) else {}
 
     def safe_font(raw_name):
         cand=normalize_font_choice(raw_name)
@@ -1980,6 +2047,29 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                     emit(('log',f'จัด Text {clean_name}: {exc}'))
 
         p_obj=Page(str(img_dest.resolve()),page_bubbles,'',True,uid(),patches_out)
+        ov_page=_mtp_page_lookup(ov_all,raw_name,idx)
+        if ov_page:
+            ov_dir=extract_dir/'overlays'
+            ov_dir.mkdir(parents=True,exist_ok=True)
+            for ov_idx,ov_it in enumerate(ov_page):
+                if not isinstance(ov_it,dict):
+                    continue
+                ov_url=str(ov_it.get('dataUrl') or '').strip()
+                ov_path=str(ov_it.get('image_path') or '').strip()
+                if ov_url:
+                    try:
+                        ov_bytes=_decode_data_url(ov_url)
+                        oid_safe=re.sub(r'[^A-Za-z0-9_-]+','_',str(ov_it.get('id') or f'ov_{idx}_{ov_idx}'))[:48]
+                        ov_dest=ov_dir/f'{oid_safe}.png'
+                        ov_dest.write_bytes(ov_bytes)
+                        ov_path=str(ov_dest.resolve())
+                    except Exception:
+                        continue
+                if not ov_path or not Path(ov_path).is_file():
+                    continue
+                norm_ov=normalize_image_overlay(dict(ov_it,image_path=ov_path),extract_dir)
+                if norm_ov:
+                    p_obj.image_overlays.append(norm_ov)
         pages_out.append(p_obj)
         total_bubbles+=len(page_bubbles);total_patches+=len(patches_out)
         emit(('progress',(idx+1)/len(files_list)*100))
@@ -1992,7 +2082,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
 
 
 def write_mtp(path, tasks, preset_map, cancel, emit):
-    files_arr=[];ocr_dict={};ts_dict={};tl_dict={}
+    files_arr=[];ocr_dict={};ts_dict={};tl_dict={};ov_dict={}
     for idx,p in enumerate(tasks):
         if cancel.is_set():raise Cancelled()
         name=Path(p.path).name
@@ -2069,6 +2159,22 @@ def write_mtp(path, tasks, preset_map, cancel, emit):
                 'text':'','originalText':'','translation':'','isExternalEdit':False,
             })
         ocr_dict[name]=ocr_list;ts_dict[name]=ts_list;tl_dict[name]=tl_list
+        ov_list=[]
+        for ov_it in (getattr(p,'image_overlays',None) or []):
+            norm_ov=normalize_image_overlay(ov_it)
+            if not norm_ov:continue
+            ip=norm_ov.get('image_path','')
+            if not ip or not Path(ip).is_file():continue
+            try:
+                with Image.open(ip) as ov_im:
+                    ov_rgba=ov_im.convert('RGBA')
+                rec_ov=dict(norm_ov)
+                rec_ov['dataUrl']=_encode_data_url(ov_rgba,'PNG')
+                ov_list.append(rec_ov)
+            except Exception:
+                continue
+        if ov_list:
+            ov_dict[name]=ov_list
         emit(('progress',(idx+1)/len(tasks)*100))
 
     mtp_obj={
@@ -2093,6 +2199,7 @@ def write_mtp(path, tasks, preset_map, cancel, emit):
         'fontRealNameMap':{},'fontPresetStyles':{},'fontFilesData':{},
         'files':files_arr,'bannerData':{'top':None,'bottom':None},
         'ocrData':ocr_dict,'tsData':ts_dict,'textLayersData':tl_dict,
+        'studioImageOverlays':ov_dict,
         'textGroupsData':{},'detectedBubbles':{},'paintData':{},
         'originalImages':{},'originalTsData':{},'originalOcrData':{},
     }
@@ -2372,6 +2479,11 @@ def read_project_pages(data,path):
             p.source_psd_path=str(sp.resolve())
         p.inpaint_layer_name=str(record.get('inpaint_layer_name','') or '')
         p.inpaint_base_hash=str(record.get('inpaint_base_hash','') or '')
+        p.image_overlays=[]
+        for raw_ov in (record.get('image_overlays') or []):
+            norm_ov=normalize_image_overlay(raw_ov,Path(path).parent)
+            if norm_ov:
+                p.image_overlays.append(norm_ov)
         for patch in p.clean_patches:decode_patch(patch)
         for bid,draft in record.get('clean_drafts',{}).items():
             if bid not in {b.id for b in bs}:raise ValueError('มาสก์อ้างถึงกรอบที่ไม่มีในโปรเจกต์')

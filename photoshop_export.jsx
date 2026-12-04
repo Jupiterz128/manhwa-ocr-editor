@@ -49,7 +49,7 @@
     }
     var previous=null, document=null, opened=null;
     var oldDialogs=app.displayDialogs, oldUnits=app.preferences.rulerUnits, oldType=app.preferences.typeUnits;
-    var report={ok:false,photoshop:app.version,text_layers:[],clean_layers:0};
+    var report={ok:false,photoshop:app.version,text_layers:[],clean_layers:0,overlay_layers:0};
     try {
         if(app.documents.length) previous=app.activeDocument;
         app.displayDialogs=DialogModes.NO;
@@ -61,17 +61,18 @@
             if(!fontFound) throw new Error('Photoshop cannot find '+job.font+'. Restart Photoshop after installing the font.');
         }
         var isRoundTrip = Boolean(job.source_psd);
+        var inpaintAnchor = null;
         if (isRoundTrip) {
             document = app.open(new File(job.source_psd));
             app.activeDocument = document;
             removeVisibleTextLayers(document, true);
+            var targetName = job.inpaint_layer_name || 'inpaint';
+            var inpaintLayer = findImageLayerCI(document, targetName);
+            if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
+                inpaintLayer = findImageLayerCI(document, 'inpaint');
+            }
             if (job.inpaint_replace_path) {
                 cancelled();
-                var targetName = job.inpaint_layer_name || 'inpaint';
-                var inpaintLayer = findImageLayerCI(document, targetName);
-                if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
-                    inpaintLayer = findImageLayerCI(document, 'inpaint');
-                }
                 opened = app.open(new File(job.inpaint_replace_path));
                 if (inpaintLayer) {
                     var origName = inpaintLayer.name;
@@ -89,14 +90,18 @@
                     repl.visible = origVis;
                     inpaintLayer.remove();
                     repl.name = origName;
+                    inpaintAnchor = repl;
                 } else {
                     var addedInp = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
                     opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
                     var rb2 = bounds(addedInp);
                     addedInp.translate(-rb2[0], -rb2[1]);
                     addedInp.name = targetName || 'inpaint';
+                    inpaintAnchor = addedInp;
                 }
                 report.clean_layers++;
+            } else {
+                inpaintAnchor = inpaintLayer;
             }
         } else {
             document=app.open(new File(job.background));
@@ -111,6 +116,30 @@
                 var b=bounds(added);added.translate(patch.left-b[0],patch.top-b[1]);
                 report.clean_layers++;
             }
+        }
+        var overlays = job.overlays || [];
+        var lastOvAnchor = inpaintAnchor;
+        for (var oi = 0; oi < overlays.length; oi++) {
+            cancelled();
+            var ov = overlays[oi];
+            opened = app.open(new File(ov.path));
+            var addedOv;
+            if (isRoundTrip && lastOvAnchor) {
+                addedOv = opened.activeLayer.duplicate(lastOvAnchor, ElementPlacement.PLACEBEFORE);
+            } else {
+                addedOv = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
+            }
+            opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
+            addedOv.name = ov.name || ('Overlay ' + (oi + 1));
+            var ob = bounds(addedOv);
+            if (ob[2] > ob[0] && ob[3] > ob[1]) {
+                addedOv.translate(ov.left - ob[0], ov.top - ob[1]);
+            }
+            if (ov.opacity !== undefined && ov.opacity !== null) {
+                try { addedOv.opacity = Number(ov.opacity); } catch (eOvOp) {}
+            }
+            if (isRoundTrip) lastOvAnchor = addedOv;
+            report.overlay_layers++;
         }
         var docRes = (document.resolution && document.resolution > 0) ? document.resolution : 72.0;
         var ptScale = 72.0 / docRes;

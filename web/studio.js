@@ -449,7 +449,7 @@ async function project(k,title){
   localStorage.setItem('studio-preset',selectedPreset);
   renderPresets();
  }
- $('projectName').textContent=title;n=0;setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';abortStaleImageFetches();clearBitmapCache();
+ $('projectName').textContent=title;n=0;selectedOverlayId='';hideOverlayBar();setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';abortStaleImageFetches();clearBitmapCache();
  if(pages.some(p=>p.source_psd))view='thai';
  fit();refresh();centerViewport(false);
 }
@@ -609,7 +609,7 @@ async function selectPage(i){
  if(maskEdit)await cancelMaskEdit(true);
  if(cropMode)cancelCropMode(true);
  if(brushMode){await brushWriteChain.catch(()=>{});exitBrushMode(false,true)}
- n=i;setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';
+ n=i;selectedOverlayId='';hideOverlayBar();setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';lastArtCacheKey='';
  const origEl=$('artOrig');
  if(origEl&&origEl.getAttribute('src'))origEl.removeAttribute('src');
  fit();refresh();centerViewport(false);
@@ -649,6 +649,7 @@ function syncSelectionVisuals(changedIds){
  updateTextBarVisibility();
 }
 function selectBubble(i,additive=false){
+ if(selectedOverlayId)clearOverlaySelection(true);
  if(gradModalOpen&&i!==id)closeGradModal(false);
  if(strokeModalOpen&&i!==id)closeStrokeModal(false);
  if(outerGlowModalOpen&&i!==id)closeOuterGlowModal(false);
@@ -1306,7 +1307,7 @@ function getViewportRect(force=false){
  return vpRectCache;
 }
 function invalidateViewportRectCache(){vpRectCache=null;topBarBottomCache=0}
-window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleBrushBar()},{passive:true});
+window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleBrushBar();scheduleOverlayBar()},{passive:true});
 
 function positionTextBar(){
  textBarFrame=0;
@@ -2162,7 +2163,7 @@ async function applyCropMode(){
  },'กำลัง Crop ภาพ…');
 }
 
-maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar();scheduleCropBar()},{passive:true});
+maskViewport.addEventListener('scroll',()=>{scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleOverlayBar()},{passive:true});
 const BRUSH_COLOR_KEY='manhwa_brush_color';
 const BRUSH_SIZE_KEY='manhwa_brush_size';
 const brushBar=$('brushBar'), brushColorInput=$('brushColor'), brushColorHex=$('brushColorHex'), brushSizeInput=$('brushSize'), brushSizeVal=$('brushSizeVal');
@@ -2563,6 +2564,16 @@ async function applyTransformSnap(snap,toastMsg){
   origVersion++;origImgKey='';revision++;clearBitmapCache(key,n);
   refresh();info(toastMsg);return;
  }
+ if(snap.cleanSnapId){
+  const res=await api(key+'/page/'+n+'/clean_restore',{snapshot_id:snap.cleanSnapId});
+  if(res?.page)pages[n]=res.page;
+  clearBitmapCache(key,n);
+  invalidateCurrentPageMaskCache(FREEHAND_MASK_ID);
+  if(id)invalidateCurrentPageMaskCache(id);
+  revision++;
+  image();sidebar();draw();
+  info(toastMsg);return;
+ }
  if(snap.brushUndoPatchId){
   const res=await api(key+'/page/'+n+'/brush-undo',{patch_id:snap.brushUndoPatchId});
   if(res?.page)pages[n]=res.page;
@@ -2584,6 +2595,32 @@ async function applyTransformSnap(snap,toastMsg){
    if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
   }
   image();info(toastMsg);return;
+ }
+ if(snap.overlaySnap){
+  const ov=snap.overlaySnap;
+  const res=await api(key+'/page/'+n+'/overlays/'+encodeURIComponent(ov.id),{
+   name:ov.name,x:ov.x,y:ov.y,width:ov.width,height:ov.height,rotation:ov.rotation,opacity:ov.opacity,visible:ov.visible
+  },{method:'PATCH'});
+  if(res?.page)pages[n]=res.page;
+  selectedOverlayId=ov.id;
+  renderImageOverlays();
+  info(toastMsg);return;
+ }
+ if(snap.overlayRestore){
+  const rec=snap.overlayRestore;
+  const res=await api(key+'/page/'+n+'/overlays',{restore:rec.overlay,index:rec.index});
+  if(res?.page)pages[n]=res.page;
+  selectedOverlayId=res?.overlay?.id||rec.overlay?.id||'';
+  selectedIds.clear();id='';
+  draw();info(toastMsg);return;
+ }
+ if(snap.overlayDeleteId){
+  const oid=snap.overlayDeleteId;
+  const res=await api(key+'/page/'+n+'/overlays/'+encodeURIComponent(oid),null,{method:'DELETE'});
+  if(res?.page)pages[n]=res.page;
+  if(selectedOverlayId===oid){selectedOverlayId='';hideOverlayBar()}
+  renderImageOverlays();
+  info(toastMsg);return;
  }
  if(snap.restoreBubbles){
   const res=await api(key+'/page/'+n+'/restore_bubbles',{items:snap.restoreBubbles});
@@ -3645,6 +3682,7 @@ function draw(){
   }
  });
  syncCompareButton();
+ renderImageOverlays();
  scheduleMaskBar();
  scheduleTextBar();
  if(cropMode){renderCropOverlay();scheduleCropBar()}
@@ -5672,6 +5710,13 @@ async function applyMaskEdit(){
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_apply',payload,{timeoutMs:90000});
   pages[pageIdx]=res.page;
+  if(res?.before_clean_snap_id&&res?.after_clean_snap_id&&key===projKey&&n===pageIdx){
+   pushHistoryEntry(
+    {cleanSnapId:res.before_clean_snap_id},
+    {cleanSnapId:res.after_clean_snap_id},
+    isFreehand?'การคลีนอิสระ (J)':'การคลีนช่อง (M)'
+   );
+  }
   maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
   resetMaskStrokeState();
   invalidateCurrentPageMaskCache(bid);
@@ -5956,6 +6001,7 @@ $('viewport').onpointerdown=e=>{
   $('viewport').setPointerCapture(e.pointerId);return
  }
  if(target){
+  if(selectedOverlayId)clearOverlaySelection(true);
   const tid=target.dataset.id;
   if((e.ctrlKey||e.metaKey)&&e.button===0){
    e.preventDefault();
@@ -6026,7 +6072,44 @@ $('viewport').onpointerdown=e=>{
   }else{
    drag={kind:'moveBox',handle:hName,p,rect:[...b.box],before}
   }
- }else drag={kind:'pan',p:[e.clientX,e.clientY],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop};
+ }else{
+  const ovEl=e.target.closest('.img-overlay');
+  if(ovEl&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame){
+   const oid=ovEl.dataset.oid;
+   const ov=overlayById(oid);
+   if(ov){
+    e.preventDefault();
+    if(selectedOverlayId!==oid)selectOverlay(oid,false);
+    if(!move){return}
+    const ovHandleEl=e.target.closest('.ov-handle');
+    const ovRotEl=e.target.closest('.ov-rot-zone');
+    const before=captureOverlaySnap(ov);
+    if(!ovHandleEl&&ovRotEl){
+     const cx=Number(ov.x||0)+Number(ov.width||100)/2;
+     const cy=Number(ov.y||0)+Number(ov.height||100)/2;
+     const startAngle=Math.atan2(p[1]-cy,p[0]-cx)*180/Math.PI;
+     const baseRot=Number(ov.rotation||0);
+     drag={kind:'ovRotate',oid,ov,node:ovEl,rotEl:ovRotEl,cx,cy,startAngle,baseRot,lastRot:baseRot,moved:false,before};
+     ovEl.classList.add('rotating');
+     ovRotEl.classList.add('active-rot');
+     $('overlayBar')?.classList.add('dragging-hide');
+     $('viewport').setPointerCapture(e.pointerId);return;
+    }
+    if(ovHandleEl){
+     const hName=ovHandleEl.dataset.ovHandle||'se';
+     const sw=Math.max(8,Number(ov.width||100)), sh=Math.max(8,Number(ov.height||100));
+     drag={kind:'ovResize',oid,ov,node:ovEl,handle:hName,p,startX:Number(ov.x||0),startY:Number(ov.y||0),startW:sw,startH:sh,aspect:sw/sh,rot:Number(ov.rotation||0),moved:false,before};
+     $('overlayBar')?.classList.add('dragging-hide');
+     $('viewport').setPointerCapture(e.pointerId);return;
+    }
+    drag={kind:'ovMove',oid,ov,node:ovEl,p,startX:Number(ov.x||0),startY:Number(ov.y||0),moved:false,before};
+    $('overlayBar')?.classList.add('dragging-hide');
+    $('viewport').setPointerCapture(e.pointerId);return;
+   }
+  }
+  if(selectedOverlayId)clearOverlaySelection(true);
+  drag={kind:'pan',p:[e.clientX,e.clientY],sx:$('viewport').scrollLeft,sy:$('viewport').scrollTop};
+ }
  $('viewport').setPointerCapture(e.pointerId)
 };
 $('viewport').onpointermove=e=>{
@@ -6158,6 +6241,60 @@ $('viewport').onpointermove=e=>{
    if(item.node)applyLiveBubbleNodeStyle(item.node,item.b);
   }
   updateCoordInfo();
+  return;
+ }
+ if(drag.kind==='ovMove'){
+  const dx=p[0]-drag.p[0], dy=p[1]-drag.p[1];
+  if(Math.hypot(dx,dy)>=0.5)drag.moved=true;
+  const W=page().width, H=page().height;
+  const bw=Number(drag.ov.width||100), bh=Number(drag.ov.height||100);
+  const [nx,ny]=softClampTranslate(drag.startX+dx,drag.startY+dy,bw,bh,W,H);
+  drag.ov.x=Math.round(nx*100)/100;
+  drag.ov.y=Math.round(ny*100)/100;
+  applyOverlayNodeStyle(drag.node,drag.ov);
+  return;
+ }
+ if(drag.kind==='ovResize'){
+  const dx=p[0]-drag.p[0], dy=p[1]-drag.p[1];
+  if(Math.hypot(dx,dy)>=0.5)drag.moved=true;
+  const W=page().width, H=page().height;
+  const theta=(drag.rot||0)*Math.PI/180, c=Math.cos(theta), s=Math.sin(theta);
+  const hx=drag.handle.includes('w')?-1:1, hy=drag.handle.includes('n')?-1:1;
+  const lx=dx*c+dy*s, ly=-dx*s+dy*c;
+  const w=drag.startW, h=drag.startH;
+  const maxSpan=Math.max(Math.max(W,H)*3,4000);
+  const rawW=w+lx*hx, rawH=h+ly*hy;
+  const minF=Math.max(16/w,16/h);
+  const maxF=Math.min(maxSpan/w,maxSpan/h);
+  const rawF=(rawW*w+rawH*h)/(w*w+h*h);
+  const factor=Math.max(minF,Math.min(maxF,rawF));
+  const nw=Math.max(16,w*factor), nh=Math.max(16,h*factor);
+  const shiftX=(nw-w)*hx/2, shiftY=(nh-h)*hy/2;
+  const cx=(drag.startX+w/2)+shiftX*c-shiftY*s;
+  const cy=(drag.startY+h/2)+shiftX*s+shiftY*c;
+  drag.ov.x=Math.round((cx-nw/2)*100)/100;
+  drag.ov.y=Math.round((cy-nh/2)*100)/100;
+  drag.ov.width=Math.round(nw*100)/100;
+  drag.ov.height=Math.round(nh*100)/100;
+  applyOverlayNodeStyle(drag.node,drag.ov);
+  return;
+ }
+ if(drag.kind==='ovRotate'){
+  let cur=Math.atan2(p[1]-drag.cy,p[0]-drag.cx)*180/Math.PI;
+  let delta=cur-drag.startAngle;
+  while(delta>180)delta-=360;while(delta<-180)delta+=360;
+  let rot=drag.baseRot+delta;
+  while(rot>180)rot-=360;while(rot<-180)rot+=360;
+  rot=e.shiftKey?Math.round(rot/15)*15:Math.round(rot);
+  if(rot===-180)rot=180;
+  if(Object.is(rot,-0))rot=0;
+  if(rot!==drag.lastRot||Math.abs(delta)>=0.5)drag.moved=true;
+  drag.ov.rotation=rot;
+  if(drag.node&&rot!==drag.lastRot){
+   applyOverlayNodeStyle(drag.node,drag.ov);
+  }
+  drag.lastRot=rot;
+  showRotBadge(rot,e.clientX,e.clientY,e.shiftKey);
   return;
  }
  if(drag.kind==='rotate'){
@@ -6368,6 +6505,22 @@ $('viewport').onpointerup=e=>{
   scheduleTextBar();
   return;
  }
+ if(d.kind==='ovMove'||d.kind==='ovResize'||d.kind==='ovRotate'){
+  if(d.kind==='ovRotate'){
+   d.node?.classList.remove('rotating');
+   d.rotEl?.classList.remove('active-rot');
+   hideRotBadge();
+  }
+  $('overlayBar')?.classList.remove('dragging-hide');
+  scheduleOverlayBar();
+  if(d.moved){
+   const after=captureOverlaySnap(d.ov);
+   const lbl=d.kind==='ovResize'?'การปรับขนาดภาพซ้อน':(d.kind==='ovRotate'?'การหมุนภาพซ้อน':'การย้ายภาพซ้อน');
+   pushHistoryEntry({overlaySnap:d.before},{overlaySnap:after},lbl);
+   run(()=>commitOverlayPatch(d.ov));
+  }
+  return;
+ }
  if(d.kind==='rotate'){
   d.node?.classList.remove('rotating');
   d.rotEl?.classList.remove('active-rot');
@@ -6427,6 +6580,14 @@ $('viewport').onpointercancel=()=>{
   replayMaskCanvas();
   return;
  }
+ if(drag?.kind==='ovMove'||drag?.kind==='ovResize'||drag?.kind==='ovRotate'){
+  if(drag.kind==='ovRotate'){
+   drag.node?.classList.remove('rotating');
+   drag.rotEl?.classList.remove('active-rot');
+   hideRotBadge();
+  }
+  $('overlayBar')?.classList.remove('dragging-hide');
+ }
  if(drag?.kind==='rotate'){
   drag.node?.classList.remove('rotating');
   drag.rotEl?.classList.remove('active-rot');
@@ -6435,6 +6596,21 @@ $('viewport').onpointercancel=()=>{
  drag=null;textBar?.classList.remove('dragging-hide');$('paint').width=1;run(async()=>{if(key){pages=(await api(key+'/state')).pages;refresh()}})
 };
 $('viewport').addEventListener('dblclick',e=>{
+ const hitOvRot=e.target?.closest?.('.ov-rot-zone')||document.elementFromPoint(e.clientX,e.clientY)?.closest?.('.ov-rot-zone');
+ if(hitOvRot){
+  const ov=selectedOverlay();
+  if(ov&&Math.abs(Number(ov.rotation||0))>=0.05){
+   e.preventDefault();e.stopPropagation();
+   const before=captureOverlaySnap(ov);
+   ov.rotation=0;
+   const node=$('imageOverlays')?.querySelector('.img-overlay[data-oid="'+CSS.escape(ov.id)+'"]');
+   if(node)applyOverlayNodeStyle(node,ov);
+   pushHistoryEntry({overlaySnap:before},{overlaySnap:captureOverlaySnap(ov)},'รีเซ็ตมุมหมุนภาพซ้อน');
+   run(()=>commitOverlayPatch(ov));
+   info('รีเซ็ตมุมหมุนภาพซ้อนเป็น 0° แล้ว');
+  }
+  return;
+ }
  const hitRot=e.target?.closest?.('.rot-zone')||document.elementFromPoint(e.clientX,e.clientY)?.closest?.('.rot-zone');
  if(hitRot){
   e.preventDefault();
@@ -7165,7 +7341,7 @@ const commands={
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
  sfxMaskPage:['✨ สแกน Mask SFX หน้านี้ (ตรวจก่อนคลีน)',runSfxMaskCurrentPage,''],
  sfxCleanAll:['✨ สแกน + คลีน SFX ทั้งตอนอัตโนมัติ',runSfxCleanAllPages,''],
- move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode){exitBrushMode(true,true);return}drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly()}},'V'],
+ move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode){exitBrushMode(true,true);return}drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly();renderImageOverlays()}},'V'],
  addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode)exitBrushMode(false,true);const hadMove=move;move=false;drawFrame=!drawFrame;bars();if(hadMove)syncSelectionHandlesOnly();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'','','success')},'N'],
  brushMode:['แปรงระบายสี Brush (Hardness 100% · Alt+คลิก ดูดสี · [/] ปรับขนาด)',startBrushMode,'B'],
  brushDone:['ออกจากโหมด Brush กลับสู่โหมด Move',()=>exitBrushMode(true,false),'V'],
@@ -7226,6 +7402,7 @@ const commands={
  updateModal:['ตรวจสอบ / อัปเดตโปรแกรม (Code-Only Update)',()=>openUpdateModal(),''],
  export:['ส่งออก PSD / MTP',()=>exportModal('all'),''],
  exportCurrentPage:['ส่งออก PSD เฉพาะหน้านี้',()=>exportModal('current'),''],
+ exportJpg:['ส่งออก JPG (ภาพสำเร็จรูป)',()=>exportModal('all','jpg'),''],
  openPsd:['เปิดไฟล์ .psd (เดี่ยว / หลายหน้า)',openPsdFiles,''],
  openPsdFolder:['เปิดโฟลเดอร์ .psd',openPsdFolder,''],
  open:['เปิดโปรเจกต์',projectList,''],
@@ -7358,10 +7535,11 @@ async function openTxtModal(){
  m.append(bar,area,importBtn,status);
  await loadExport()
 }
-async function exportModal(defaultScope='all'){
+async function exportModal(defaultScope='all',defaultFormat=null){
  if(!key)return;await flush();
  let m=modal('ส่งออกโปรเจกต์');
  const lastDir=localStorage.getItem('studio-export-dir')||'';
+ const savedJpgQ=Math.max(80,Math.min(100,Math.round(Number(localStorage.getItem('studio-jpg-quality')||95))||95));
  const curIdx=Math.max(0,Math.min(Math.max(0,pages.length-1),Number.isInteger(n)?n:0));
  const curNum=curIdx+1;
  const totalPages=pages.length||1;
@@ -7369,35 +7547,67 @@ async function exportModal(defaultScope='all'){
  m.insertAdjacentHTML('beforeend',
   '<label>โฟลเดอร์ปลายทาง</label>'
   +'<div class="export-dir-row"><input id="exportDir" readonly placeholder="โฟลเดอร์โปรเจกต์ (กดเลือกโฟลเดอร์เพื่อเปลี่ยน)"><button type="button" id="pickExportDir">📂 เลือกโฟลเดอร์…</button></div>'
-  +'<label>Backend<select id="backend"><option value="photopea">Photopea Headless</option><option value="photoshop">Adobe Photoshop</option></select></label>'
-  +'<label>รูปแบบ<select id="format"><option value="psd">PSD</option><option value="mtp">MTP</option><option value="all">PSD + MTP</option></select></label>'
+  +'<label id="exportBackendRow">Backend<select id="backend"><option value="photopea">Photopea Headless</option><option value="photoshop">Adobe Photoshop</option></select></label>'
+  +'<label>รูปแบบ<select id="format"><option value="psd">PSD</option><option value="jpg">JPG (ภาพสำเร็จรูป)</option><option value="mtp">MTP</option><option value="all">PSD + MTP</option></select></label>'
   +'<label>ขอบเขต<select id="exportScope">'
   +'<option value="current">เฉพาะหน้านี้ (หน้า '+curNum+')</option>'
   +'<option value="all">ทุกหน้าในโปรเจกต์ ('+totalPages+' หน้า)</option>'
   +'</select></label>'
-  +'<label><input type="checkbox" id="fxOn" checked> แนบ Live Layer Style</label>'
+  +'<div id="exportJpgOpts" class="jpg-export-opts" hidden>'
+  +'<div class="jpg-quality-row"><label for="jpgQuality">คุณภาพ JPG</label><output id="jpgQualityVal">'+savedJpgQ+'%</output></div>'
+  +'<input type="range" id="jpgQuality" min="80" max="100" step="1" value="'+savedJpgQ+'" aria-label="คุณภาพ JPG (%)">'
+  +'<label><input type="checkbox" id="jpgIncludeOverlays" checked> รวมข้อความไทย + fx + ภาพเครดิต</label>'
+  +'</div>'
+  +'<label id="exportFxRow"><input type="checkbox" id="fxOn" checked> แนบ Live Layer Style</label>'
   +'<label><input type="checkbox" id="drive"> อัปโหลด Google Drive</label>'
   +'<progress max="100" value="0"></progress><output id="exportStatus" aria-live="polite"></output><div id="exportResult"></div>'
  );
  $('exportDir').value=lastDir;
  $('exportScope').value=initScope;
- if(initScope==='current')$('format').value='psd';
+ if(defaultFormat&&['psd','jpg','mtp','all'].includes(defaultFormat))$('format').value=defaultFormat;
+ else if(initScope==='current')$('format').value='psd';
+ const syncExportFormatUi=()=>{
+  const isJpg=$('format')?.value==='jpg';
+  if($('exportBackendRow'))$('exportBackendRow').hidden=isJpg;
+  if($('exportFxRow'))$('exportFxRow').hidden=isJpg;
+  if($('exportJpgOpts'))$('exportJpgOpts').hidden=!isJpg;
+ };
+ $('format').onchange=syncExportFormatUi;
+ $('jpgQuality').oninput=()=>{
+  const q=Math.max(80,Math.min(100,Math.round(Number($('jpgQuality').value||95))));
+  if($('jpgQualityVal'))$('jpgQualityVal').textContent=q+'%';
+  try{localStorage.setItem('studio-jpg-quality',String(q))}catch{}
+ };
+ syncExportFormatUi();
  $('pickExportDir').onclick=()=>run(async()=>{
   submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังเลือกโฟลเดอร์…';try{
-  const res=await api('pick-folder',{title:'เลือกโฟลเดอร์ปลายทางสำหรับ Export PSD / MTP',initial_dir:$('exportDir').value});
+  const res=await api('pick-folder',{title:'เลือกโฟลเดอร์ปลายทางสำหรับ Export PSD / JPG / MTP',initial_dir:$('exportDir').value});
   if(res&&!res.cancelled&&res.path){$('exportDir').value=res.path;localStorage.setItem('studio-export-dir',res.path)}else{info('ยกเลิกการเลือกโฟลเดอร์')}
   }finally{submit.disabled=false;submit.classList.remove('working');submit.textContent='ส่งออก'}
  });
  let bar=m.querySelector('progress'),outBox=$('exportResult');
  let submit=btn('ส่งออก',async()=>{
   submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังส่งออก...';$('close').disabled=true;$('dialog').oncancel=e=>e.preventDefault();$('pickExportDir').disabled=true;outBox.replaceChildren();bar.value=0;const status=$('exportStatus');status.className='';status.textContent='0% · กำลังเตรียมส่งออก';
-  const fmtLabel=($('format')?.value||'psd').toUpperCase();
+  const fmtVal=$('format')?.value||'psd';
+  const fmtLabel=fmtVal.toUpperCase();
   const scopeVal=$('exportScope')?.value==='current'?'current':'all';
   const scopeLabel=scopeVal==='current'?(' เฉพาะหน้า '+curNum):'';
   const loadSeq=info('กำลังส่งออก '+fmtLabel+scopeLabel+'…','','loading');
   try{
    const dest=$('exportDir').value.trim();
-   const j=await api(key+'/export',{backend:$('backend').value,format:$('format').value,scope:scopeVal,page_index:curIdx,fx:$('fxOn').checked,drive:$('drive').checked,destination:dest});
+   const jpgQ=Math.max(80,Math.min(100,Math.round(Number($('jpgQuality')?.value||95))));
+   const incOv=!!$('jpgIncludeOverlays')?.checked;
+   const j=await api(key+'/export',{
+    backend:$('backend').value,
+    format:fmtVal,
+    scope:scopeVal,
+    page_index:curIdx,
+    fx:$('fxOn').checked,
+    jpg_quality:jpgQ,
+    include_overlays:incOv,
+    drive:$('drive').checked,
+    destination:dest
+   });
    while(true){
     let r=await api('jobs/'+j+'/progress');bar.value=r.value;status.textContent=r.value+'% · '+(r.status||'กำลังประมวลผล');
     if(r.done){
@@ -7545,7 +7755,7 @@ document.onkeydown=e=>{
   if(code==='KeyZ'&&!e.shiftKey){e.preventDefault();run(maskEdit?undoMaskEdit:performUndo);return}
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
- if(code==='Delete'&&!mod&&!e.altKey){if(!cropMode){e.preventDefault();run(commands.deleteFrame[1])}return}
+ if(code==='Delete'&&!mod&&!e.altKey){if(!cropMode){e.preventDefault();if(selectedOverlay()){run(deleteSelectedOverlay)}else{run(commands.deleteFrame[1])}}return}
  if(brushMode&&!mod&&!e.altKey&&(code==='BracketLeft'||code==='BracketRight')){
   e.preventDefault();
   const step=(e.shiftKey?10:(brushSize>=40?5:2))*(code==='BracketLeft'?-1:1);
@@ -7565,6 +7775,22 @@ document.onkeydown=e=>{
  if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||colorOverlayModalOpen||outerGlowModalOpen))return;
  let c=SINGLE_KEY_COMMANDS[code];
  if(c&&!mod&&!e.altKey){e.preventDefault();run(commands[c][1]);return}
+ if(move&&!maskEdit&&!cropMode&&selectedOverlay()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
+  e.preventDefault();
+  const ov=selectedOverlay();
+  const dx=({ArrowLeft:-1,ArrowRight:1}[code]||0)*(e.shiftKey?5:1),dy=({ArrowUp:-1,ArrowDown:1}[code]||0)*(e.shiftKey?5:1);
+  const W=page().width,H=page().height;
+  const before=captureOverlaySnap(ov);
+  const [nx,ny]=softClampTranslate(Number(ov.x||0)+dx,Number(ov.y||0)+dy,Number(ov.width||100),Number(ov.height||100),W,H);
+  ov.x=Math.round(nx*100)/100;
+  ov.y=Math.round(ny*100)/100;
+  const node=$('imageOverlays')?.querySelector('.img-overlay[data-oid="'+CSS.escape(ov.id)+'"]');
+  if(node)applyOverlayNodeStyle(node,ov);
+  pushHistoryEntry({overlaySnap:before},{overlaySnap:captureOverlaySnap(ov)},'ย้ายภาพซ้อน','ov:'+ov.id);
+  scheduleOverlayPatch(ov);
+  scheduleOverlayBar();
+  return;
+ }
  if(move&&!maskEdit&&!cropMode&&bubble()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
   e.preventDefault();
   const targets=getSelectedBubbles();
@@ -7618,8 +7844,388 @@ const LEFT_TAB_KEY='manhwa_left_tab';
 const LIB_FOLDER_KEY='manhwa_lib_folder';
 let leftTab='bubbles';
 let libSelectedFolder='';
-let styleLibrary={folders:[],styles:[],swatches:[]};
+let styleLibrary={folders:[],styles:[],swatches:[],assets:[]};
 let libraryLoaded=false;
+let selectedOverlayId='', overlayBarFrame=0, overlayOpacityBefore=null, overlayPatchTimer=0;
+const overlayById=oid=>(page()?.image_overlays||[]).find(o=>o.id===oid)||null;
+const selectedOverlay=()=>overlayById(selectedOverlayId);
+function captureOverlaySnap(ov){
+ if(!ov)return null;
+ return {id:ov.id,name:ov.name,x:Number(ov.x||0),y:Number(ov.y||0),width:Number(ov.width||100),height:Number(ov.height||100),rotation:Number(ov.rotation||0),opacity:Number(ov.opacity??100),visible:ov.visible!==false};
+}
+function hideOverlayBar(){
+ const bar=$('overlayBar');
+ if(!bar)return;
+ bar.classList.remove('visible','dragging-hide');
+ bar.inert=true;
+}
+function overlayBarShouldShow(){
+ const ov=selectedOverlay();
+ if(!ov||!page()||maskEdit||cropMode||brushMode||drawFrame)return false;
+ if(view==='original'&&!compareOriginal)return false;
+ return true;
+}
+function syncOverlayBarValues(){
+ const ov=selectedOverlay();
+ if(!ov)return;
+ const nm=$('ovBarName'), rng=$('ovOpacity'), val=$('ovOpacityVal');
+ if(nm){nm.textContent=ov.name||'ภาพซ้อน';nm.title=ov.name||'ภาพซ้อน'}
+ const op=Math.max(10,Math.min(100,Math.round(Number(ov.opacity??100))));
+ if(rng)rng.value=String(op);
+ if(val)val.textContent=op+'%';
+}
+function positionOverlayBar(){
+ overlayBarFrame=0;
+ const bar=$('overlayBar');
+ if(!bar)return;
+ if(!overlayBarShouldShow()){hideOverlayBar();return}
+ syncOverlayBarValues();
+ bar.inert=false;
+ bar.classList.add('visible');
+ const node=$('imageOverlays')?.querySelector('.img-overlay[data-oid="'+CSS.escape(selectedOverlayId)+'"]');
+ const vp=$('viewport');
+ if(!node||!vp)return;
+ const nr=node.getBoundingClientRect();
+ const vr=vp.getBoundingClientRect();
+ const scale=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))||1;
+ const bw=(bar.offsetWidth||310)*scale, bh=(bar.offsetHeight||36)*scale;
+ const pad=10;
+ const minX=Math.max(pad,vr.left+pad);
+ const maxX=Math.min(window.innerWidth-bw-pad,vr.right-bw-pad);
+ let left=nr.left+(nr.width-bw)/2;
+ left=maxX>=minX?Math.max(minX,Math.min(maxX,left)):minX;
+ let top=nr.top-bh-10;
+ const minY=Math.max(pad,vr.top+46);
+ const maxY=Math.min(window.innerHeight-bh-pad,vr.bottom-56-bh);
+ if(top<minY)top=nr.bottom+10;
+ top=maxY>=minY?Math.max(minY,Math.min(maxY,top)):minY;
+ bar.style.transform=`translate3d(${Math.round(left/scale)}px,${Math.round(top/scale)}px,0)`;
+}
+function scheduleOverlayBar(){
+ if(!overlayBarShouldShow()){hideOverlayBar();return}
+ if(!overlayBarFrame)overlayBarFrame=requestAnimationFrame(positionOverlayBar);
+}
+function applyOverlayNodeStyle(node,ov){
+ if(!node||!ov)return;
+ node.style.left=(Number(ov.x||0)*zoom)+'px';
+ node.style.top=(Number(ov.y||0)*zoom)+'px';
+ node.style.width=(Math.max(4,Number(ov.width||100))*zoom)+'px';
+ node.style.height=(Math.max(4,Number(ov.height||100))*zoom)+'px';
+ const op=Math.max(0,Math.min(100,Number(ov.opacity??100)));
+ node.style.opacity=(op/100).toFixed(3);
+ const rot=Number(ov.rotation||0);
+ node.style.transform=Math.abs(rot)>=0.01?('rotate('+rot+'deg)'):'';
+}
+function attachOverlayHandles(node){
+ node.querySelectorAll('.ov-handle,.ov-rot-zone').forEach(x=>x.remove());
+ for(const h of ['nw','ne','se','sw']){
+  const elH=document.createElement('i');
+  elH.className='ov-handle';
+  elH.dataset.ovHandle=h;
+  node.append(elH);
+  const rz=document.createElement('div');
+  rz.className='ov-rot-zone';
+  rz.dataset.ovRot=h;
+  rz.title='ลากเพื่อหมุนภาพ (Shift ล็อกทีละ 15° · ดับเบิลคลิกรีเซ็ต 0°)';
+  const g=document.createElement('span');
+  g.className='rot-guide';
+  g.setAttribute('aria-hidden','true');
+  rz.append(g);
+  node.append(rz);
+ }
+}
+function clearOverlaySelection(updateDom=false){
+ if(!selectedOverlayId&&!updateDom)return;
+ selectedOverlayId='';
+ hideOverlayBar();
+ if(updateDom){
+  $('imageOverlays')?.querySelectorAll('.img-overlay.selected').forEach(nd=>{
+   nd.classList.remove('selected','move-ready','rotating');
+   nd.querySelectorAll('.ov-handle,.ov-rot-zone').forEach(x=>x.remove());
+  });
+ }
+}
+function selectOverlay(oid,activateMove=false){
+ selectedOverlayId=oid||'';
+ if(selectedOverlayId){
+  selectedIds.clear();id='';
+  $('overlay')?.querySelectorAll('.bubble.selected').forEach(nd=>{
+   nd.classList.remove('selected');
+   nd.querySelectorAll('.handle,.rot-zone').forEach(x=>x.remove());
+  });
+  updateTextBarVisibility();
+  inspect();
+  sidebar();
+ }
+ if(activateMove&&!move){move=true;bars()}
+ const host=$('imageOverlays');
+ if(host){
+  host.querySelectorAll('.img-overlay').forEach(nd=>{
+   const on=nd.dataset.oid===selectedOverlayId;
+   nd.classList.toggle('selected',on);
+   nd.classList.toggle('move-ready',on&&move&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame);
+   if(on&&move&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame)attachOverlayHandles(nd);
+   else nd.querySelectorAll('.ov-handle,.ov-rot-zone').forEach(x=>x.remove());
+  });
+ }
+ scheduleOverlayBar();
+}
+function renderImageOverlays(){
+ const host=$('imageOverlays');
+ if(!host)return;
+ const p=page();
+ const list=p?.image_overlays;
+ if(!list||!list.length){
+  if(host.childElementCount)host.replaceChildren();
+  if(selectedOverlayId){selectedOverlayId='';hideOverlayBar()}
+  return;
+ }
+ const hideInView=(view==='original'&&!compareOriginal);
+ host.hidden=hideInView;
+ host.classList.toggle('non-interactive',maskEdit||cropMode||brushMode||drawFrame);
+ if(hideInView){hideOverlayBar();return}
+ if(selectedOverlayId&&!list.some(o=>o.id===selectedOverlayId))selectedOverlayId='';
+ const frag=document.createDocumentFragment();
+ for(const ov of list){
+  if(ov.visible===false)continue;
+  const node=document.createElement('div');
+  node.className='img-overlay';
+  node.dataset.oid=ov.id;
+  const img=document.createElement('img');
+  img.draggable=false;
+  img.alt=ov.name||'';
+  img.src='/api/'+encodeURIComponent(key)+'/page/'+n+'/overlays/'+encodeURIComponent(ov.id)+'/image';
+  node.append(img);
+  applyOverlayNodeStyle(node,ov);
+  if(ov.id===selectedOverlayId){
+   node.classList.add('selected');
+   if(move&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame){
+    node.classList.add('move-ready');
+    attachOverlayHandles(node);
+   }
+  }
+  frag.append(node);
+ }
+ host.replaceChildren(frag);
+ scheduleOverlayBar();
+}
+async function commitOverlayPatch(ov){
+ if(!key||!page()||!ov)return;
+ const res=await api(key+'/page/'+n+'/overlays/'+encodeURIComponent(ov.id),{
+  name:ov.name,x:ov.x,y:ov.y,width:ov.width,height:ov.height,rotation:ov.rotation,opacity:ov.opacity,visible:ov.visible
+ },{method:'PATCH'});
+ if(res?.page)pages[n]=res.page;
+}
+function scheduleOverlayPatch(ov){
+ clearTimeout(overlayPatchTimer);
+ const snap=captureOverlaySnap(ov);
+ overlayPatchTimer=setTimeout(()=>{run(()=>commitOverlayPatch(snap))},180);
+}
+async function deleteSelectedOverlay(){
+ const ov=selectedOverlay();
+ if(!ov||!key||!page())return;
+ const oid=ov.id;
+ const res=await api(key+'/page/'+n+'/overlays/'+encodeURIComponent(oid),null,{method:'DELETE'});
+ if(res?.page)pages[n]=res.page;
+ selectedOverlayId='';
+ hideOverlayBar();
+ if(res?.deleted){
+  pushHistoryEntry(
+   {overlayRestore:{overlay:res.deleted,index:res.index}},
+   {overlayDeleteId:oid},
+   'ลบภาพซ้อน'
+  );
+ }
+ renderImageOverlays();
+ info(res?.note||'ลบภาพซ้อนแล้ว');
+}
+function viewportCenterInPage(){
+ const p=page(), vp=$('viewport'), st=$('stage');
+ if(!p)return {cx:0,cy:0};
+ if(!vp||!st)return {cx:p.width/2,cy:p.height/2};
+ const vr=vp.getBoundingClientRect(), sr=st.getBoundingClientRect();
+ const vx=vr.left+vr.width/2, vy=vr.top+vr.height/2;
+ const cx=Math.max(0,Math.min(p.width,(vx-sr.left)/zoom));
+ const cy=Math.max(0,Math.min(p.height,(vy-sr.top)/zoom));
+ return {cx,cy};
+}
+async function placeLibraryAssetOnPage(asset){
+ if(!page()||!key){info('กรุณาเปิดโปรเจกต์ก่อนวางภาพ','','error');return}
+ if(maskEdit)await cancelMaskEdit(true);
+ if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
+ const {cx,cy}=viewportCenterInPage();
+ const res=await api(key+'/page/'+n+'/overlays',{asset_id:asset.id,name:asset.name,cx,cy});
+ if(res?.page)pages[n]=res.page;
+ const ov=res?.overlay;
+ if(view==='original'&&!compareOriginal)view='thai';
+ if(!move){move=true;bars()}
+ if(ov){
+  selectedOverlayId=ov.id;
+  selectedIds.clear();id='';
+  pushHistoryEntry(
+   {overlayDeleteId:ov.id},
+   {overlayRestore:{overlay:ov,index:(pages[n]?.image_overlays?.length||1)-1}},
+   'วางภาพ "'+ov.name+'"'
+  );
+ }
+ image();draw();
+ info(res?.note||('วางภาพ "'+asset.name+'" ลงหน้านี้แล้ว'));
+}
+async function addOverlayFilesToPage(fileList,dropPt=null){
+ if(!page()||!key)return;
+ const files=Array.from(fileList||[]).filter(f=>/\.(png|jpe?g|webp)$/i.test(f.name||'')||/^image\/(png|jpeg|webp)$/i.test(f.type||''));
+ if(!files.length){info('รองรับไฟล์ภาพ .png / .jpg / .webp เท่านั้น','','error');return}
+ if(maskEdit)await cancelMaskEdit(true);
+ if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
+ const basePt=dropPt||{cx:viewportCenterInPage().cx,cy:viewportCenterInPage().cy};
+ let lastOv=null;
+ for(let i=0;i<files.length;i++){
+  const f=files[i];
+  const form=new FormData();
+  form.append('file',f,f.name||('pasted_'+(i+1)+'.png'));
+  form.append('cx',String(basePt.cx+i*20));
+  form.append('cy',String(basePt.cy+i*20));
+  const res=await api(key+'/page/'+n+'/overlays',form);
+  if(res?.page)pages[n]=res.page;
+  if(res?.overlay){
+   lastOv=res.overlay;
+   pushHistoryEntry(
+    {overlayDeleteId:lastOv.id},
+    {overlayRestore:{overlay:lastOv,index:(pages[n]?.image_overlays?.length||1)-1}},
+    'วางภาพ "'+lastOv.name+'"'
+   );
+  }
+ }
+ if(view==='original'&&!compareOriginal)view='thai';
+ if(!move){move=true;bars()}
+ if(lastOv){selectedOverlayId=lastOv.id;selectedIds.clear();id=''}
+ image();draw();
+ info(files.length>1?('วางภาพซ้อน '+files.length+' รูปลงหน้านี้แล้ว'):('วางภาพ "'+(lastOv?.name||'ภาพซ้อน')+'" ลงหน้านี้แล้ว'));
+}
+async function uploadLibraryAssetFiles(fileList){
+ const files=Array.from(fileList||[]).filter(f=>/\.(png|jpe?g|webp)$/i.test(f.name||'')||/^image\/(png|jpeg|webp)$/i.test(f.type||''));
+ if(!files.length){info('กรุณาเลือกไฟล์ภาพ .png / .jpg / .webp','','error');return}
+ let addedCount=0;
+ for(const f of files){
+  const form=new FormData();
+  form.append('file',f,f.name);
+  if(libSelectedFolder)form.append('folder_id',libSelectedFolder);
+  const res=await api('library/assets',form);
+  if(res?.library)styleLibrary=res.library;
+  addedCount++;
+ }
+ renderStyleLibrary();
+ info(addedCount>1?('เพิ่มภาพลงคลัง '+addedCount+' รูปแล้ว'):('เพิ่มภาพลงคลังรูปภาพ / เครดิตแล้ว'));
+}
+async function deleteLibraryAsset(assetId,assetName=''){
+ const res=await api('library/assets/'+encodeURIComponent(assetId),null,{method:'DELETE'});
+ if(res?.library)styleLibrary=res.library;
+ renderStyleLibrary();
+ info('ลบภาพ'+(assetName?' "'+assetName+'"':'')+' ออกจากคลังแล้ว');
+}
+function initImageOverlayControls(){
+ const rng=$('ovOpacity'), val=$('ovOpacityVal'), cBtn=$('ovCenterBtn'), dBtn=$('ovDeleteBtn');
+ if(rng){
+  rng.addEventListener('pointerdown',()=>{const ov=selectedOverlay();if(ov)overlayOpacityBefore=captureOverlaySnap(ov)});
+  rng.addEventListener('focus',()=>{const ov=selectedOverlay();if(ov&&!overlayOpacityBefore)overlayOpacityBefore=captureOverlaySnap(ov)});
+  rng.addEventListener('input',()=>{
+   const ov=selectedOverlay();if(!ov)return;
+   const v=Math.max(10,Math.min(100,Math.round(Number(rng.value||100))));
+   ov.opacity=v;
+   if(val)val.textContent=v+'%';
+   const node=$('imageOverlays')?.querySelector('.img-overlay[data-oid="'+CSS.escape(ov.id)+'"]');
+   if(node)node.style.opacity=(v/100).toFixed(3);
+  });
+  rng.addEventListener('change',()=>{
+   const ov=selectedOverlay();if(!ov)return;
+   const before=overlayOpacityBefore||captureOverlaySnap(ov);
+   overlayOpacityBefore=null;
+   const after=captureOverlaySnap(ov);
+   pushHistoryEntry({overlaySnap:before},{overlaySnap:after},'ปรับความโปร่งใสภาพซ้อน');
+   run(()=>commitOverlayPatch(ov));
+  });
+ }
+ cBtn?.addEventListener('click',()=>run(async()=>{
+  const ov=selectedOverlay(), p=page();
+  if(!ov||!p)return;
+  const before=captureOverlaySnap(ov);
+  ov.x=Math.round(((p.width-Number(ov.width||100))/2)*100)/100;
+  const node=$('imageOverlays')?.querySelector('.img-overlay[data-oid="'+CSS.escape(ov.id)+'"]');
+  if(node)applyOverlayNodeStyle(node,ov);
+  pushHistoryEntry({overlaySnap:before},{overlaySnap:captureOverlaySnap(ov)},'จัดกึ่งกลางภาพซ้อน');
+  await commitOverlayPatch(ov);
+  scheduleOverlayBar();
+  info('จัดกึ่งกลางภาพซ้อนแล้ว');
+ }));
+ dBtn?.addEventListener('click',()=>run(deleteSelectedOverlay));
+
+ const vp=$('viewport'), art=$('viewport')?.parentElement;
+ const dropHost=art||vp;
+ if(dropHost){
+  let dragDepth=0;
+  const hasFiles=dt=>!!dt&&((dt.files&&dt.files.length>0)||Array.from(dt.types||[]).includes('Files'));
+  dropHost.addEventListener('dragenter',e=>{
+   if(!hasFiles(e.dataTransfer))return;
+   e.preventDefault();
+   dragDepth++;
+   if(page())vp?.classList.add('overlay-drop-active');
+  });
+  dropHost.addEventListener('dragover',e=>{
+   if(!hasFiles(e.dataTransfer))return;
+   e.preventDefault();
+   if(e.dataTransfer)e.dataTransfer.dropEffect='copy';
+   if(page())vp?.classList.add('overlay-drop-active');
+  });
+  dropHost.addEventListener('dragleave',e=>{
+   if(!hasFiles(e.dataTransfer))return;
+   dragDepth=Math.max(0,dragDepth-1);
+   if(dragDepth===0)vp?.classList.remove('overlay-drop-active');
+  });
+  dropHost.addEventListener('drop',e=>{
+   if(!hasFiles(e.dataTransfer))return;
+   e.preventDefault();
+   dragDepth=0;
+   vp?.classList.remove('overlay-drop-active');
+   const dropped=Array.from(e.dataTransfer?.files||[]);
+   if(!dropped.length)return;
+   if(!page()){
+    run(async()=>{
+     const form=new FormData();
+     const firstName=dropped[0].name||'project';
+     for(const f of dropped)form.append('files',f);
+     const loadSeq=info('กำลังเปิดโปรเจกต์…','','loading');
+     try{
+      const k=await api('projects',form);
+      await project(k,firstName);
+      info('เปิดโปรเจกต์แล้ว: '+firstName,'','success');
+     }finally{clearLoadingNotice(loadSeq)}
+    });
+    return;
+   }
+   const pt=point(e);
+   run(()=>addOverlayFilesToPage(dropped,{cx:pt[0],cy:pt[1]}));
+  });
+ }
+
+ document.addEventListener('paste',e=>{
+  if(!page()||$('dialog').open||maskEdit||cropMode||brushMode)return;
+  const items=e.clipboardData?.items;
+  if(!items||!items.length)return;
+  const imgFiles=[];
+  for(const it of items){
+   if(it.kind==='file'&&/^image\/(png|jpeg|webp)$/i.test(it.type||'')){
+    const f=it.getAsFile();
+    if(f)imgFiles.push(f);
+   }
+  }
+  if(!imgFiles.length)return;
+  if(isTypingField(e.target)&&e.clipboardData.getData('text/plain'))return;
+  e.preventDefault();
+  run(()=>addOverlayFilesToPage(imgFiles,null));
+ });
+}
 
 function setLeftTab(tabName,persist=true){
  const next=tabName==='library'?'library':'bubbles';
@@ -7642,7 +8248,8 @@ async function loadStyleLibrary(force=false){
  styleLibrary={
   folders:Array.isArray(data?.folders)?data.folders:[],
   styles:Array.isArray(data?.styles)?data.styles:[],
-  swatches:Array.isArray(data?.swatches)?data.swatches:[]
+  swatches:Array.isArray(data?.swatches)?data.swatches:[],
+  assets:Array.isArray(data?.assets)?data.assets:[]
  };
  libraryLoaded=true;
  if(libSelectedFolder&&!styleLibrary.folders.some(f=>f.id===libSelectedFolder)){
@@ -7762,7 +8369,7 @@ function renderStylePreviewBox(box,st){
 }
 function renderStyleLibrary(){
  const sel=$('libFolderSelect'), delFBtn=$('libDelFolderBtn');
- const grid=$('libStyleGrid'), swGrid=$('libSwatchGrid');
+ const grid=$('libStyleGrid'), swGrid=$('libSwatchGrid'), assetGrid=$('libAssetGrid');
  if(sel){
   const cur=libSelectedFolder;
   sel.replaceChildren(new Option('ทุกเรื่อง (ทั้งหมด)',''));
@@ -7850,6 +8457,48 @@ function renderStyleLibrary(){
     chip.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();run(()=>applyLibrarySwatch(sw.color))}};
     chip.oncontextmenu=e=>{e.preventDefault();run(()=>deleteLibrarySwatch(sw.id,hexUp))};
     swGrid.append(chip);
+   }
+  }
+ }
+
+ if(assetGrid){
+  assetGrid.replaceChildren();
+  const aList=activeFolder
+   ? (styleLibrary.assets||[]).filter(a=>a.folder_id===activeFolder)
+   : (styleLibrary.assets||[]);
+  if(!aList.length){
+   const em=el('div','ยังไม่มีภาพ — กด "+ เพิ่มภาพ" หรือลากไฟล์ .png/.jpg มาวางบนภาพได้ทันที');
+   em.className='lib-empty';
+   em.style.gridColumn='1 / -1';
+   assetGrid.append(em);
+  }else{
+   for(const ast of aList){
+    const card=el('div');
+    card.className='lib-asset-card';
+    card.dataset.assetId=ast.id;
+    card.setAttribute('role','button');
+    card.setAttribute('tabindex','0');
+    const fLabel=ast.folder_id?(folderById.get(ast.folder_id)||''):'';
+    card.title=ast.name+(fLabel?' ['+fLabel+']':'')+` (${ast.width}×${ast.height}) · คลิกเพื่อวางลงหน้าปัจจุบัน`;
+    const thumb=el('div');thumb.className='lib-asset-thumb';
+    const img=document.createElement('img');
+    img.loading='lazy';
+    img.draggable=false;
+    img.alt=ast.name||'';
+    img.src='/api/library/assets/'+encodeURIComponent(ast.id)+'/file';
+    thumb.append(img);
+    const nm=el('div',ast.name);nm.className='lib-asset-name';
+    const delBtn=el('button','×');
+    delBtn.type='button';
+    delBtn.className='lib-style-del';
+    delBtn.title='ลบภาพ "'+ast.name+'" ออกจากคลัง';
+    delBtn.setAttribute('aria-label','ลบภาพ '+ast.name);
+    delBtn.onclick=e=>{e.stopPropagation();run(()=>deleteLibraryAsset(ast.id,ast.name))};
+    card.append(delBtn,thumb,nm);
+    card.onclick=()=>run(()=>placeLibraryAssetOnPage(ast));
+    card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();run(()=>placeLibraryAssetOnPage(ast))}};
+    card.oncontextmenu=e=>{e.preventDefault();run(()=>deleteLibraryAsset(ast.id,ast.name))};
+    assetGrid.append(card);
    }
   }
  }
@@ -8160,6 +8809,12 @@ function initStyleLibrary(){
  $('libDelFolderBtn')?.addEventListener('click',()=>run(deleteSelectedLibraryFolder));
  $('libSaveStyleBtn')?.addEventListener('click',()=>openSaveStyleModal());
  $('libAddSwatchBtn')?.addEventListener('click',()=>run(addCurrentColorSwatch));
+ $('libAddAssetBtn')?.addEventListener('click',()=>$('libAssetFile')?.click());
+ $('libAssetFile')?.addEventListener('change',()=>run(async()=>{
+  const inp=$('libAssetFile');
+  if(!inp||!inp.files||!inp.files.length)return;
+  try{await uploadLibraryAssetFiles(inp.files)}finally{inp.value=''}
+ }));
  setLeftTab(savedTab,false);
 }
 
@@ -8170,6 +8825,7 @@ applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
 }
 initSfxControls();
 initBrushControls();
+initImageOverlayControls();
 initStyleLibrary();
 restorePanels();
 refresh();

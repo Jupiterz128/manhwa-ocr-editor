@@ -2904,6 +2904,49 @@ def rendered_tile(text,size,font_choice=FONT_NAME):
         return renderer.render(render_text.split('\n'))
 
 
+def render_rich_text_tile(layer):
+    """Render a full text_layer dict (base color, alignment, Auto Leading 120%, color_spans, rotation, all 4 fx)."""
+    from windows_text import TextRenderer
+    from text_style_sampler import normalize_color_spans, styled_tile, _parse_color_rgb
+
+    raw_text=str(layer.get('text') or '').replace('\r\n','\n').replace('\r','\n')
+    if not raw_text.strip():
+        return None
+    size=max(6,min(220,round(float(layer.get('font_size') or 24))))
+    font_choice=layer.get('font_choice',FONT_NAME)
+    render_text,info,_=_prepare_render_text_and_font(raw_text,font_choice)
+    lines=render_text.split('\n')
+    alignment=str(layer.get('alignment') or 'center').strip().lower()
+    col=layer.get('color')
+    base_rgb=_parse_color_rgb(col) or [0,0,0]
+    raw_spans=normalize_color_spans(layer.get('color_spans'),len(render_text))
+    line_spans=None
+    if raw_spans:
+        line_spans=[[] for _ in lines]
+        pos=0
+        for li,line in enumerate(lines):
+            l_start=pos
+            l_end=pos+len(line)
+            for sp in raw_spans:
+                ov_s=max(l_start,int(sp['start']))
+                ov_e=min(l_end,int(sp['end']))
+                if ov_e>ov_s:
+                    sp_rgb=_parse_color_rgb(sp.get('color')) or base_rgb
+                    line_spans[li].append((ov_s-l_start,ov_e-l_start,sp_rgb))
+            pos=l_end+1
+    with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
+        tile=renderer.render_rich(lines,alignment=alignment,base_color=tuple(base_rgb),line_spans=line_spans)
+    rot=float(layer.get('rotation') or 0.0)
+    if abs(rot)>=0.05:
+        tile=tile.rotate(-rot,resample=Image.Resampling.BICUBIC,expand=True)
+        bb=tile.getchannel('A').getbbox()
+        if bb:
+            tile=tile.crop(bb)
+    if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
+        tile=styled_tile(tile,layer)
+    return tile
+
+
 def composite_text_crop(crop,bubbles,origin):
     out=crop.convert('RGBA');x,y=origin
     for bubble in bubbles:

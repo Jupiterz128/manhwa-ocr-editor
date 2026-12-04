@@ -253,6 +253,7 @@ class TextRenderer:
         bind(self.g,'GdiFlush',[],w.BOOL)
         bind(self.u,'ScriptStringAnalyse',[ptr,ptr,integer,integer,integer,w.DWORD,integer]+[ptr]*6,w.LONG)
         bind(self.u,'ScriptString_pSize',[ptr],c.POINTER(SIZE))
+        bind(self.u,'ScriptStringCPtoX',[ptr,integer,w.BOOL,c.POINTER(integer)],w.LONG)
         bind(self.u,'ScriptStringOut',[ptr,integer,integer,w.UINT,ptr,integer,integer,w.BOOL],w.LONG)
         bind(self.u,'ScriptStringFree',[c.POINTER(ptr)],w.LONG)
         self.font_path=str(font_path)
@@ -308,6 +309,91 @@ class TextRenderer:
             box=alpha.getbbox()
             if box is None:raise ValueError('ข้อความไม่มีตัวอักษรที่วาดได้')
             tile=Image.new('RGBA',(width,height),(0,0,0,0));tile.putalpha(alpha)
+            return tile.crop(box)
+        finally:
+            self.g.SelectObject(self.dc,previous);self.g.DeleteObject(bitmap)
+
+    def render_rich(self,lines,alignment='center',base_color=(0,0,0),line_spans=None):
+        """Render shaped Thai lines with alignment, base RGB color, Auto Leading 120%, and per-line color_spans."""
+        import numpy as np
+        if not lines:
+            raise ValueError('ไม่มีข้อความสำหรับเรนเดอร์')
+        align=str(alignment or 'center').strip().lower()
+        if align not in ('left','center','right'):
+            align='center'
+        spacing=round(self.size*1.2)
+        sizes=[self.measure(line) for line in lines]
+        max_w=max((v[0] for v in sizes),default=0)
+        max_h=max((v[1] for v in sizes),default=self.size)
+        pad=self.size
+        width=max(2,max_w+pad*2)
+        height=max(2,max_h+(len(lines)-1)*spacing+pad*2)
+        if width*height>24_000_000:
+            raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
+        header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
+        bits=c.c_void_p();bitmap=self.g.CreateDIBSection(self.dc,c.byref(header),0,c.byref(bits),None,0)
+        if not bitmap:
+            raise RuntimeError('สร้างภาพข้อความไม่สำเร็จ')
+        previous=self.g.SelectObject(self.dc,bitmap)
+        rgb_arr=np.empty((height,width,3),dtype=np.uint8)
+        rgb_arr[:,:,0]=max(0,min(255,int(base_color[0])))
+        rgb_arr[:,:,1]=max(0,min(255,int(base_color[1])))
+        rgb_arr[:,:,2]=max(0,min(255,int(base_color[2])))
+        try:
+            c.memset(bits,255,width*height*4)
+            for index,line in enumerate(lines):
+                if not line:
+                    continue
+                lw,lh=sizes[index]
+                if align=='left':
+                    x0=pad
+                elif align=='right':
+                    x0=pad+(max_w-lw)
+                else:
+                    x0=pad+(max_w-lw)//2
+                y0=pad+index*spacing
+                analysis=self.analyse(line)
+                try:
+                    if self.u.ScriptStringOut(analysis,x0,y0,0,None,0,0,False)!=0:
+                        raise RuntimeError('วาดตัวอักษรไม่สำเร็จ')
+                    spans_for_line=(line_spans[index] if (line_spans and index<len(line_spans)) else None)
+                    if spans_for_line:
+                        # Map Python str codepoint indices to UTF-16 code unit indices for Uniscribe
+                        u16_offsets=[0]
+                        acc=0
+                        for ch in line:
+                            acc+=2 if ord(ch)>0xFFFF else 1
+                            u16_offsets.append(acc)
+                        n_chars=len(line)
+                        band_y0=max(0,y0-max(2,self.size//2))
+                        band_y1=min(height,y0+max(lh,spacing)+max(2,self.size//2))
+                        for s_idx,e_idx,sp_rgb in spans_for_line:
+                            s_c=max(0,min(n_chars,int(s_idx)))
+                            e_c=max(0,min(n_chars,int(e_idx)))
+                            if e_c<=s_c:
+                                continue
+                            cp_s=u16_offsets[s_c]
+                            cp_e=max(cp_s,u16_offsets[e_c]-1)
+                            xs=c.c_int(0);xe=c.c_int(0)
+                            r1=self.u.ScriptStringCPtoX(analysis,cp_s,False,c.byref(xs))
+                            r2=self.u.ScriptStringCPtoX(analysis,cp_e,True,c.byref(xe))
+                            if r1==0 and r2==0:
+                                px0=max(0,min(width,x0+min(xs.value,xe.value)))
+                                px1=max(0,min(width,x0+max(xs.value,xe.value)))
+                                if px1>px0:
+                                    rgb_arr[band_y0:band_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
+                                    rgb_arr[band_y0:band_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
+                                    rgb_arr[band_y0:band_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
+                finally:
+                    self.u.ScriptStringFree(c.byref(analysis))
+            self.g.GdiFlush()
+            raw_rgb=Image.frombytes('RGB',(width,height),c.string_at(bits,width*height*4),'raw','BGRX')
+            alpha=raw_rgb.getchannel('R').point(lambda x:255-x)
+            box=alpha.getbbox()
+            if box is None:
+                raise ValueError('ข้อความไม่มีตัวอักษรที่วาดได้')
+            tile=Image.fromarray(rgb_arr,mode='RGB').convert('RGBA')
+            tile.putalpha(alpha)
             return tile.crop(box)
         finally:
             self.g.SelectObject(self.dc,previous);self.g.DeleteObject(bitmap)

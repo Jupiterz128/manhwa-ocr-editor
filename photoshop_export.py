@@ -315,6 +315,65 @@ def _inpaint_was_modified(page):
         return True
 
 
+def _prepare_overlay_jobs(folder, page):
+    """Stage visible image_overlays as cropped RGBA PNGs with exact size/rotation/position."""
+    overlays_out = []
+    raw_list = getattr(page, 'image_overlays', None) or []
+    for idx, ov in enumerate(raw_list):
+        if not isinstance(ov, dict):
+            continue
+        if ov.get('visible', True) is False:
+            continue
+        ip = str(ov.get('image_path') or '').strip()
+        if not ip or not Path(ip).is_file():
+            continue
+        try:
+            with Image.open(ip) as src_im:
+                rgba = src_im.convert('RGBA')
+        except Exception:
+            continue
+        x = float(ov.get('x', 0.0) or 0.0)
+        y = float(ov.get('y', 0.0) or 0.0)
+        w = max(1, int(round(float(ov.get('width', rgba.width) or rgba.width))))
+        h = max(1, int(round(float(ov.get('height', rgba.height) or rgba.height))))
+        rot = float(ov.get('rotation', 0.0) or 0.0)
+        op_raw = ov.get('opacity', 100)
+        op = max(0, min(100, int(round(float(100 if op_raw is None else op_raw)))))
+        if rgba.size != (w, h):
+            rgba = rgba.resize((w, h), Image.Resampling.LANCZOS)
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        if abs(rot) >= 0.05:
+            rgba = rgba.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
+            left = int(round(cx - rgba.width / 2.0))
+            top = int(round(cy - rgba.height / 2.0))
+        else:
+            left = int(round(x))
+            top = int(round(y))
+        bbox = rgba.getchannel('A').getbbox()
+        if bbox is None:
+            continue
+        if bbox != (0, 0, rgba.width, rgba.height):
+            rgba = rgba.crop(bbox)
+            left += bbox[0]
+            top += bbox[1]
+        out_path = folder / f'overlay_{idx:03d}.png'
+        rgba.save(out_path, format='PNG', compress_level=1)
+        name = str(ov.get('name') or f'Overlay {idx + 1}').strip() or f'Overlay {idx + 1}'
+        overlays_out.append({
+            'id': str(ov.get('id') or f'ov_{idx}'),
+            'name': name,
+            'path': str(out_path),
+            'left': int(left),
+            'top': int(top),
+            'width': int(rgba.width),
+            'height': int(rgba.height),
+            'opacity': op,
+            'rotation': rot,
+        })
+    return overlays_out
+
+
 def prepare_job(folder,image,page,include_text=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     src_psd_raw=str(getattr(page,'source_psd_path','') or '').strip()
@@ -347,6 +406,7 @@ def prepare_job(folder,image,page,include_text=True):
             'is_tall':max(image.width,image.height)>TALL_IMAGE_THRESHOLD,
             'font':FONT_POSTSCRIPT,
             'patches':[],
+            'overlays':[],
             'texts':[],
             'output':str(folder/'result.psd'),
             'report':str(folder/'report.json'),
@@ -364,6 +424,7 @@ def prepare_job(folder,image,page,include_text=True):
             'is_tall':max(image.width,image.height)>TALL_IMAGE_THRESHOLD,
             'font':FONT_POSTSCRIPT,
             'patches':[],
+            'overlays':[],
             'texts':[],
             'output':str(folder/'result.psd'),
             'report':str(folder/'report.json'),
@@ -375,6 +436,8 @@ def prepare_job(folder,image,page,include_text=True):
             clean_im=compose_page(image,page.clean_patches)
             clean_im.save(path,compress_level=1)
             job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
+
+    job['overlays']=_prepare_overlay_jobs(folder,page)
 
     if include_text:
         work_im=None

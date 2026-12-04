@@ -67,6 +67,7 @@ from windows_text import (
 
 ROOT = core.DATA_DIR / 'studio4'
 STYLE_LIBRARY_PATH: Path | None = None
+LIBRARY_ASSETS_DIR: Path | None = None
 WEB = Path(__file__).with_name('web')
 VALID_OCR_LANGS = ('ko+en', 'en', 'zh+en', 'zh_tw+en')
 VALID_OCR_ENGINES = ('rapid', 'paddle', 'easy', 'auto')
@@ -77,6 +78,7 @@ jobs = {}
 mask_sessions = {}
 crop_history = {}
 crop_snapshots = {}
+clean_snapshots = {}
 pipelines = {}
 pipeline = None
 ocr_cache = None
@@ -332,6 +334,7 @@ def _clone_pages(pages):
         p_copy = copy.copy(p)
         p_copy.bubbles = [copy.deepcopy(b) for b in p.bubbles]
         p_copy.clean_patches = [dict(pt) for pt in p.clean_patches]
+        p_copy.image_overlays = [dict(ov) for ov in (getattr(p, 'image_overlays', None) or [])]
         out.append(p_copy)
     return out
 
@@ -395,6 +398,13 @@ def _load_full_record(key: str):
     pages = []
     for record in data['pages']:
         record['bubbles'] = [core.Bubble(**b) for b in record['bubbles']]
+        raw_ovs = record.get('image_overlays') or []
+        norm_ovs = []
+        for raw_ov in raw_ovs:
+            nv = core.normalize_image_overlay(raw_ov)
+            if nv:
+                norm_ovs.append(nv)
+        record['image_overlays'] = norm_ovs
         pages.append(core.Page(**record))
     masks = data.get('masks') or {}
     jpath = str(data.get('json_path') or '')
@@ -536,6 +546,12 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
             rec['clean_path'] = str(Path(p.clean_path).resolve())
         if getattr(p, 'source_psd_path', ''):
             rec['source_psd_path'] = str(Path(p.source_psd_path).resolve())
+        norm_ovs = []
+        for raw_ov in (getattr(p, 'image_overlays', None) or []):
+            nv = core.normalize_image_overlay(raw_ov)
+            if nv:
+                norm_ovs.append(nv)
+        rec['image_overlays'] = norm_ovs
         records.append(rec)
     payload = {
         'format': 'manhwa-ocr-project',
@@ -625,6 +641,15 @@ def summary(page):
         source_psd=bool(src_psd),
         inpaint_layer_name=str(getattr(page, 'inpaint_layer_name', '') or ''),
         cleaned_ids=[pt.get('bubble_id') for pt in page.clean_patches if pt.get('bubble_id')],
+        image_overlays=[
+            {
+                k: v
+                for k, v in ov.items()
+                if k in ('id', 'name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible', 'asset_id', 'natural_width', 'natural_height')
+            }
+            for ov in (getattr(page, 'image_overlays', None) or [])
+            if isinstance(ov, dict)
+        ],
         bubbles=[
             {
                 k: v
@@ -1030,6 +1055,42 @@ def style_library_path() -> Path:
     return core.DATA_DIR / 'style_library.json'
 
 
+def library_assets_dir() -> Path:
+    if LIBRARY_ASSETS_DIR is not None:
+        return Path(LIBRARY_ASSETS_DIR)
+    return style_library_path().parent / 'library_assets'
+
+
+def _decode_overlay_image_bytes(raw: bytes):
+    if not raw or len(raw) > 50 * 1024 * 1024:
+        raise ValueError('ขนาดไฟล์ภาพไม่ถูกต้องหรือใหญ่เกิน 50 MB')
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            im.load()
+            w, h = im.size
+            if w <= 0 or h <= 0 or max(w, h) > 16384:
+                raise ValueError('ขนาดภาพไม่ถูกต้อง (รองรับสูงสุด 16,384 px)')
+            has_alpha = ('A' in im.getbands()) or ('transparency' in im.info)
+            rgba = im.convert('RGBA')
+            return rgba, has_alpha
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f'ไม่สามารถอ่านไฟล์ภาพได้ (รองรับ PNG / JPG / WebP): {exc}') from exc
+
+
+def _decode_base64_image_payload(data_url_or_b64: str) -> bytes:
+    raw = str(data_url_or_b64 or '').strip()
+    if not raw:
+        raise ValueError('ไม่พบข้อมูลภาพ')
+    if ',' in raw and raw.lower().startswith('data:'):
+        raw = raw.split(',', 1)[1]
+    try:
+        return base64.b64decode(raw, validate=False)
+    except Exception as exc:
+        raise ValueError('ข้อมูลภาพ Base64 ไม่ถูกต้อง') from exc
+
+
 def _lib_parse_color(val, fallback=(0, 0, 0)):
     if isinstance(val, (list, tuple)) and len(val) == 3:
         try:
@@ -1139,11 +1200,37 @@ def _normalize_library_data(raw) -> dict:
             'created_at': int(item.get('created_at') or 0),
         })
 
+    assets = []
+    seen_aids = set()
+    for item in (src.get('assets') or []):
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get('id') or '').strip()
+        aname = str(item.get('name') or '').strip()
+        fname = Path(str(item.get('filename') or '')).name
+        if not aid or not fname or aid in seen_aids:
+            continue
+        seen_aids.add(aid)
+        fid = str(item.get('folder_id') or '').strip()
+        if fid and fid not in seen_fids:
+            fid = ''
+        assets.append({
+            'id': aid,
+            'folder_id': fid,
+            'name': (aname or Path(fname).stem)[:80],
+            'filename': fname,
+            'width': max(1, int(item.get('width') or 1)),
+            'height': max(1, int(item.get('height') or 1)),
+            'has_alpha': bool(item.get('has_alpha', True)),
+            'created_at': int(item.get('created_at') or 0),
+        })
+
     return {
         'version': 1,
         'folders': folders,
         'styles': styles,
         'swatches': swatches,
+        'assets': assets,
     }
 
 
@@ -1226,6 +1313,17 @@ def api_delete_library_folder(folder_id: str, delete_items: int = 0):
         if delete_items:
             lib['styles'] = [s for s in lib['styles'] if s.get('folder_id') != fid]
             lib['swatches'] = [sw for sw in lib['swatches'] if sw.get('folder_id') != fid]
+            kept_assets = []
+            adir = library_assets_dir()
+            for a in lib.get('assets', []):
+                if a.get('folder_id') == fid:
+                    try:
+                        (adir / Path(a['filename']).name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    kept_assets.append(a)
+            lib['assets'] = kept_assets
         else:
             for s in lib['styles']:
                 if s.get('folder_id') == fid:
@@ -1233,6 +1331,9 @@ def api_delete_library_folder(folder_id: str, delete_items: int = 0):
             for sw in lib['swatches']:
                 if sw.get('folder_id') == fid:
                     sw['folder_id'] = ''
+            for a in lib.get('assets', []):
+                if a.get('folder_id') == fid:
+                    a['folder_id'] = ''
         saved = save_style_library(lib)
         return dict(ok=True, deleted_id=fid, library=saved)
 
@@ -1373,6 +1474,118 @@ def api_delete_library_swatch(
 @app.delete('/api/library/swatches/{swatch_id}')
 def api_delete_library_swatch_by_id(swatch_id: str):
     return _delete_library_swatch_impl(swatch_id=swatch_id)
+
+
+@app.get('/api/library/assets')
+def api_get_library_assets():
+    with lock:
+        lib = load_style_library()
+        return dict(assets=lib.get('assets', []), library=lib)
+
+
+def _save_library_asset_bytes(raw_bytes: bytes, name: str = '', folder_id: str = '', new_folder_name: str = ''):
+    try:
+        rgba, has_alpha = _decode_overlay_image_bytes(raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    aid = 'ast_' + uuid.uuid4().hex[:10]
+    fname = f'{aid}.png'
+    with lock:
+        adir = library_assets_dir()
+        adir.mkdir(parents=True, exist_ok=True)
+        dest = adir / fname
+        rgba.save(dest, format='PNG', compress_level=6)
+        lib = load_style_library()
+        fid, created_folder = _ensure_library_folder(
+            lib,
+            folder_id=folder_id,
+            new_folder_name=new_folder_name,
+        )
+        entry = {
+            'id': aid,
+            'folder_id': fid,
+            'name': (str(name or '').strip()[:80]) or aid,
+            'filename': fname,
+            'width': int(rgba.width),
+            'height': int(rgba.height),
+            'has_alpha': bool(has_alpha),
+            'created_at': int(now_ts()),
+        }
+        lib.setdefault('assets', []).append(entry)
+        saved = save_style_library(lib)
+        return dict(ok=True, asset=entry, folder=created_folder, library=saved)
+
+
+@app.post('/api/library/assets')
+async def api_upload_library_asset(request: Request):
+    ctype = (request.headers.get('content-type') or '').lower()
+    raw_bytes = b''
+    name = ''
+    folder_id = ''
+    new_folder_name = ''
+    if 'multipart/form-data' in ctype:
+        form = await request.form()
+        try:
+            up = form.get('file')
+            if up is None or not hasattr(up, 'read'):
+                raise HTTPException(400, 'กรุณาเลือกไฟล์ภาพ (PNG / JPG / WebP)')
+            raw_bytes = await up.read()
+            orig_name = Path(getattr(up, 'filename', '') or 'asset.png').stem
+            name = str(form.get('name') or orig_name).strip()[:80]
+            folder_id = str(form.get('folder_id') or '').strip()
+            new_folder_name = str(form.get('new_folder_name') or '').strip()
+        finally:
+            await form.close()
+    else:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(400, 'ข้อมูลคำขอไม่ถูกต้อง') from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'ข้อมูลคำขอไม่ถูกต้อง')
+        data_raw = payload.get('data_url') or payload.get('image_b64') or ''
+        raw_bytes = _decode_base64_image_payload(data_raw)
+        name = str(payload.get('name') or 'Credit').strip()[:80]
+        folder_id = str(payload.get('folder_id') or '').strip()
+        new_folder_name = str(payload.get('new_folder_name') or '').strip()
+    return _save_library_asset_bytes(raw_bytes, name=name, folder_id=folder_id, new_folder_name=new_folder_name)
+
+
+@app.delete('/api/library/assets/{asset_id}')
+def api_delete_library_asset(asset_id: str):
+    aid = str(asset_id or '').strip()
+    with lock:
+        lib = load_style_library()
+        target = next((a for a in lib.get('assets', []) if a['id'] == aid), None)
+        if target is None:
+            raise HTTPException(404, 'ไม่พบภาพในคลังที่ต้องการลบ')
+        lib['assets'] = [a for a in lib.get('assets', []) if a['id'] != aid]
+        saved = save_style_library(lib)
+        fpath = library_assets_dir() / Path(target['filename']).name
+        try:
+            fpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return dict(ok=True, deleted_id=aid, library=saved)
+
+
+@app.get('/api/library/assets/{asset_id}/file')
+def api_get_library_asset_file(asset_id: str):
+    aid = str(asset_id or '').strip()
+    with lock:
+        lib = load_style_library()
+        target = next((a for a in lib.get('assets', []) if a['id'] == aid), None)
+    if target is None:
+        raise HTTPException(404, 'ไม่พบภาพในคลัง')
+    fpath = library_assets_dir() / Path(target['filename']).name
+    if not fpath.is_file():
+        raise HTTPException(404, 'ไม่พบไฟล์ภาพในคลัง')
+    return FileResponse(
+        fpath,
+        media_type='image/png',
+        headers={'Cache-Control': 'public, max-age=31536000, immutable'},
+    )
 
 
 @app.get('/api/font-presets')
@@ -2352,6 +2565,7 @@ def _capture_page_crop_snapshot(key, n, p, masks):
         'clean_path': getattr(p, 'clean_path', ''),
         'bubbles': copy.deepcopy(p.bubbles),
         'clean_patches': copy.deepcopy(p.clean_patches),
+        'image_overlays': copy.deepcopy(getattr(p, 'image_overlays', []) or []),
         'masks': saved_masks,
     }
 
@@ -2365,6 +2579,23 @@ def _store_crop_snapshot(snap):
     return sid
 
 
+def _save_clean_snapshot(key, n, p, masks, bubble_id=''):
+    bid = str(bubble_id or '').strip()
+    sid = 'cln_' + uuid.uuid4().hex[:12]
+    clean_snapshots[sid] = {
+        'key': key,
+        'n': int(n),
+        'bubble_id': bid,
+        'clean_patches': copy.deepcopy(p.clean_patches),
+        'mask': copy.deepcopy(masks.get(bid)) if (bid and bid in masks) else None,
+        'had_mask': bool(bid and bid in masks),
+    }
+    if len(clean_snapshots) > 120:
+        for old_key in list(clean_snapshots.keys())[:-80]:
+            clean_snapshots.pop(old_key, None)
+    return sid
+
+
 def _apply_page_crop_snapshot(key, n, p, masks, snap):
     for b in p.bubbles:
         masks.pop(b.id, None)
@@ -2373,6 +2604,7 @@ def _apply_page_crop_snapshot(key, n, p, masks, snap):
     p.clean_path = snap.get('clean_path', '')
     p.bubbles = copy.deepcopy(snap['bubbles'])
     p.clean_patches = copy.deepcopy(snap['clean_patches'])
+    p.image_overlays = copy.deepcopy(snap.get('image_overlays', []))
     for mk, mv in snap['masks'].items():
         masks[mk] = copy.deepcopy(mv)
     for skey in [k for k in mask_sessions if k[0] == key and k[1] == n]:
@@ -2474,6 +2706,16 @@ def _crop_page_in_place(key, n, pages, masks, d):
         npatch['png'] = base64.b64encode(out_buf.getvalue()).decode('ascii')
         new_patches.append(npatch)
     p.clean_patches = new_patches
+    if getattr(p, 'image_overlays', None):
+        shifted_ovs = []
+        for ov in p.image_overlays:
+            if not isinstance(ov, dict):
+                continue
+            nov = dict(ov)
+            nov['x'] = round(float(nov.get('x', 0.0)) - x1, 2)
+            nov['y'] = round(float(nov.get('y', 0.0)) - y1, 2)
+            shifted_ovs.append(nov)
+        p.image_overlays = shifted_ovs
 
     # Crop masks belonging to surviving bubbles; delete masks of removed bubbles
     for rid in removed_ids:
@@ -3004,6 +3246,320 @@ def sfx_clean_all(key: str, d: dict = None):
         )
 
 
+def _overlay_summary_item(ov: dict) -> dict:
+    return {
+        k: v
+        for k, v in ov.items()
+        if k in ('id', 'name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible', 'asset_id', 'natural_width', 'natural_height')
+    }
+
+
+def _page_overlays_dir(key: str) -> Path:
+    d = ROOT / key / 'overlays'
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@app.get('/api/{key}/page/{n}/overlays')
+def api_list_page_overlays(key: str, n: int):
+    with lock:
+        pages, _ = load(key)
+        p, _ = find(pages, n, None)
+        return dict(
+            overlays=[_overlay_summary_item(ov) for ov in (getattr(p, 'image_overlays', None) or [])],
+            page=summary(p),
+        )
+
+
+def _add_page_overlay_impl(key: str, n: int, raw_bytes: bytes = b'', meta: dict | None = None):
+    meta = dict(meta or {})
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        with Image.open(p.path) as pim:
+            pw, ph = pim.size
+        ov_dir = _page_overlays_dir(key)
+
+        # Support Undo/Redo restore of a previously deleted overlay snapshot
+        restore_obj = meta.get('restore')
+        if isinstance(restore_obj, dict):
+            oid = str(restore_obj.get('id') or '').strip() or ('ov_' + uuid.uuid4().hex[:10])
+            cand_path = str(restore_obj.get('image_path') or '').strip()
+            if not cand_path or not Path(cand_path).is_file():
+                fallback_file = ov_dir / f'{oid}.png'
+                if fallback_file.is_file():
+                    cand_path = str(fallback_file.resolve())
+            if not cand_path or not Path(cand_path).is_file():
+                raise HTTPException(404, 'ไม่พบไฟล์ภาพซ้อนสำหรับกู้คืน')
+            restored = core.normalize_image_overlay(dict(restore_obj, id=oid, image_path=cand_path))
+            existing_idx = next((i for i, it in enumerate(p.image_overlays) if it.get('id') == oid), -1)
+            if existing_idx >= 0:
+                p.image_overlays[existing_idx] = restored
+            else:
+                idx_pos = meta.get('index')
+                if idx_pos is not None:
+                    try:
+                        pos = max(0, min(len(p.image_overlays), int(idx_pos)))
+                    except Exception:
+                        pos = len(p.image_overlays)
+                    p.image_overlays.insert(pos, restored)
+                else:
+                    p.image_overlays.append(restored)
+            save(key, '', pages, masks)
+            return dict(ok=True, overlay=_overlay_summary_item(restored), page=summary(p), note=f'กู้คืนภาพ "{restored["name"]}" แล้ว')
+
+        asset_id = str(meta.get('asset_id') or '').strip()
+        rgba = None
+        if raw_bytes:
+            try:
+                rgba, _ = _decode_overlay_image_bytes(raw_bytes)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        elif asset_id:
+            lib = load_style_library()
+            asset_rec = next((a for a in lib.get('assets', []) if a['id'] == asset_id), None)
+            if asset_rec is None:
+                raise HTTPException(404, 'ไม่พบภาพในคลังรูปภาพ / เครดิต')
+            asset_file = library_assets_dir() / Path(asset_rec['filename']).name
+            if not asset_file.is_file():
+                raise HTTPException(404, 'ไม่พบไฟล์ภาพในคลัง')
+            with Image.open(asset_file) as aim:
+                rgba = aim.convert('RGBA')
+            if not meta.get('name'):
+                meta['name'] = asset_rec['name']
+        elif meta.get('data_url') or meta.get('image_b64'):
+            try:
+                raw_dec = _decode_base64_image_payload(meta.get('data_url') or meta.get('image_b64'))
+                rgba, _ = _decode_overlay_image_bytes(raw_dec)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        elif meta.get('image_path'):
+            src_p = Path(str(meta['image_path'])).resolve()
+            if not src_p.is_file():
+                raise HTTPException(404, 'ไม่พบไฟล์ภาพที่ระบุ')
+            with Image.open(src_p) as sim:
+                rgba = sim.convert('RGBA')
+            if not meta.get('name'):
+                meta['name'] = src_p.stem
+        else:
+            raise HTTPException(400, 'กรุณาระบุไฟล์ภาพหรือ asset_id')
+
+        nat_w, nat_h = int(rgba.width), int(rgba.height)
+        oid = str(meta.get('id') or '').strip() or ('ov_' + uuid.uuid4().hex[:10])
+        dest_file = ov_dir / f'{oid}.png'
+        rgba.save(dest_file, format='PNG', compress_level=1)
+
+        def _opt_float(v):
+            if v is None or v == '':
+                return None
+            try:
+                f = float(v)
+                return f if math.isfinite(f) else None
+            except Exception:
+                return None
+
+        req_w = _opt_float(meta.get('width'))
+        req_h = _opt_float(meta.get('height'))
+        if req_w is not None and req_h is not None:
+            disp_w, disp_h = max(8.0, req_w), max(8.0, req_h)
+        elif req_w is not None:
+            disp_w = max(8.0, req_w)
+            disp_h = max(8.0, disp_w * (nat_h / max(1.0, float(nat_w))))
+        elif req_h is not None:
+            disp_h = max(8.0, req_h)
+            disp_w = max(8.0, disp_h * (nat_w / max(1.0, float(nat_h))))
+        else:
+            max_w = max(64.0, pw * 0.85)
+            max_h = max(64.0, ph * 0.85)
+            scale = min(1.0, max_w / max(1.0, float(nat_w)), max_h / max(1.0, float(nat_h)))
+            disp_w = max(8.0, nat_w * scale)
+            disp_h = max(8.0, nat_h * scale)
+
+        req_x = _opt_float(meta.get('x'))
+        req_y = _opt_float(meta.get('y'))
+        req_cx = _opt_float(meta.get('cx'))
+        req_cy = _opt_float(meta.get('cy'))
+        if req_x is None:
+            if req_cx is not None:
+                req_x = req_cx - disp_w / 2.0
+            else:
+                req_x = (pw - disp_w) / 2.0
+        if req_y is None:
+            if req_cy is not None:
+                req_y = req_cy - disp_h / 2.0
+            else:
+                req_y = (ph - disp_h) / 2.0
+
+        rot_val = _opt_float(meta.get('rotation'))
+        op_val = _opt_float(meta.get('opacity'))
+        vis_raw = meta.get('visible')
+        if vis_raw is None or vis_raw == '':
+            vis_val = True
+        elif isinstance(vis_raw, str):
+            vis_val = vis_raw.strip().lower() not in ('0', 'false', 'no', 'off')
+        else:
+            vis_val = bool(vis_raw)
+
+        ov = core.normalize_image_overlay({
+            'id': oid,
+            'name': str(meta.get('name') or 'Overlay').strip()[:120] or 'Overlay',
+            'image_path': str(dest_file.resolve()),
+            'x': req_x,
+            'y': req_y,
+            'width': disp_w,
+            'height': disp_h,
+            'rotation': 0.0 if rot_val is None else rot_val,
+            'opacity': 100 if op_val is None else int(round(op_val)),
+            'visible': vis_val,
+            'asset_id': asset_id,
+            'natural_width': nat_w,
+            'natural_height': nat_h,
+        })
+        p.image_overlays.append(ov)
+        save(key, '', pages, masks)
+        return dict(
+            ok=True,
+            overlay=_overlay_summary_item(ov),
+            page=summary(p),
+            note=f'วางภาพ "{ov["name"]}" ลงหน้านี้แล้ว',
+        )
+
+
+@app.post('/api/{key}/page/{n}/overlays')
+async def api_add_page_overlay(key: str, n: int, request: Request):
+    ctype = (request.headers.get('content-type') or '').lower()
+    raw_bytes = b''
+    meta = {}
+    if 'multipart/form-data' in ctype:
+        form = await request.form()
+        try:
+            up = form.get('file')
+            if up is None or not hasattr(up, 'read'):
+                raise HTTPException(400, 'กรุณาแนบไฟล์ภาพ (PNG / JPG / WebP)')
+            raw_bytes = await up.read()
+            orig_stem = Path(getattr(up, 'filename', '') or 'Overlay').stem
+            meta = {
+                'id': str(form.get('id') or '').strip(),
+                'name': str(form.get('name') or orig_stem).strip()[:120],
+                'x': form.get('x'),
+                'y': form.get('y'),
+                'cx': form.get('cx'),
+                'cy': form.get('cy'),
+                'width': form.get('width'),
+                'height': form.get('height'),
+                'rotation': form.get('rotation'),
+                'opacity': form.get('opacity'),
+                'visible': form.get('visible'),
+            }
+        finally:
+            await form.close()
+    else:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(400, 'ข้อมูลคำขอไม่ถูกต้อง') from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, 'ข้อมูลคำขอไม่ถูกต้อง')
+        meta = dict(body)
+    return _add_page_overlay_impl(key, n, raw_bytes=raw_bytes, meta=meta)
+
+
+def _patch_overlay_record(ov: dict, patch: dict) -> dict:
+    updated = dict(ov)
+    for k in ('name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible'):
+        if k in patch and patch[k] is not None:
+            updated[k] = patch[k]
+    return core.normalize_image_overlay(updated)
+
+
+@app.patch('/api/{key}/page/{n}/overlays')
+def api_patch_page_overlay_body(key: str, n: int, d: dict):
+    payload = d if isinstance(d, dict) else {}
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        items = payload.get('items')
+        if isinstance(items, list) and items:
+            by_id = {ov['id']: idx for idx, ov in enumerate(p.image_overlays) if isinstance(ov, dict)}
+            changed = []
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                oid = str(entry.get('id') or '').strip()
+                if oid in by_id:
+                    idx = by_id[oid]
+                    p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], entry)
+                    changed.append(_overlay_summary_item(p.image_overlays[idx]))
+            save(key, '', pages, masks)
+            return dict(ok=True, overlays=changed, page=summary(p))
+        oid = str(payload.get('id') or '').strip()
+        if not oid:
+            raise HTTPException(400, 'กรุณาระบุรหัสภาพซ้อน (id)')
+        idx = next((i for i, ov in enumerate(p.image_overlays) if ov.get('id') == oid), -1)
+        if idx < 0:
+            raise HTTPException(404, 'ไม่พบภาพซ้อนที่ต้องการแก้ไข')
+        p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], payload)
+        save(key, '', pages, masks)
+        return dict(ok=True, overlay=_overlay_summary_item(p.image_overlays[idx]), page=summary(p))
+
+
+@app.patch('/api/{key}/page/{n}/overlays/{oid}')
+def api_patch_page_overlay_by_id(key: str, n: int, oid: str, d: dict):
+    payload = dict(d or {}, id=oid)
+    return api_patch_page_overlay_body(key, n, payload)
+
+
+def _delete_page_overlay_impl(key: str, n: int, oid: str):
+    oid = str(oid or '').strip()
+    if not oid:
+        raise HTTPException(400, 'กรุณาระบุรหัสภาพซ้อน (id)')
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        idx = next((i for i, ov in enumerate(p.image_overlays) if ov.get('id') == oid), -1)
+        if idx < 0:
+            raise HTTPException(404, 'ไม่พบภาพซ้อนที่ต้องการลบ')
+        removed = p.image_overlays.pop(idx)
+        save(key, '', pages, masks)
+        return dict(
+            ok=True,
+            deleted=dict(removed),
+            index=idx,
+            page=summary(p),
+            note=f'ลบภาพ "{removed.get("name", "")}" แล้ว',
+        )
+
+
+@app.delete('/api/{key}/page/{n}/overlays')
+def api_delete_page_overlay_query(key: str, n: int, id: str = '', d: dict | None = Body(default=None)):
+    oid = id
+    if isinstance(d, dict) and d.get('id'):
+        oid = str(d.get('id'))
+    return _delete_page_overlay_impl(key, n, oid)
+
+
+@app.delete('/api/{key}/page/{n}/overlays/{oid}')
+def api_delete_page_overlay_by_id(key: str, n: int, oid: str):
+    return _delete_page_overlay_impl(key, n, oid)
+
+
+@app.get('/api/{key}/page/{n}/overlays/{oid}/image')
+def api_get_page_overlay_image(key: str, n: int, oid: str):
+    oid = str(oid or '').strip()
+    with lock:
+        pages, _ = load(key)
+        p, _ = find(pages, n, None)
+        ov = next((it for it in (getattr(p, 'image_overlays', None) or []) if it.get('id') == oid), None)
+    fpath = Path(ov['image_path']) if (ov and ov.get('image_path')) else (ROOT / key / 'overlays' / f'{Path(oid).name}.png')
+    if not fpath.is_file():
+        raise HTTPException(404, 'ไม่พบไฟล์ภาพซ้อน')
+    return FileResponse(
+        fpath,
+        media_type='image/png',
+        headers={'Cache-Control': 'private, max-age=3600'},
+    )
+
+
 @app.post('/api/{key}/page/{n}/{action}')
 def action(key: str, n: int, action: str, d: dict):
     with lock:
@@ -3446,10 +4002,15 @@ def action(key: str, n: int, action: str, d: dict):
                 patches, _, _ = _clean_freehand_clusters(
                     cleaner, sess['source'], reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel
                 )
+            before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, '')
             for pt in patches:
                 pt['bubble_id'] = ''
                 p.clean_patches.append(pt)
+            after_clean_snap_id = _save_clean_snapshot(key, n, p, masks, '')
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
+            extra_out['before_clean_snap_id'] = before_clean_snap_id
+            extra_out['after_clean_snap_id'] = after_clean_snap_id
+            extra_out['applied'] = True
             note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
         elif action == 'mask_cancel' and is_freehand:
             skey = (key, n, FREEHAND_MASK_ID)
@@ -3548,9 +4109,14 @@ def action(key: str, n: int, action: str, d: dict):
                 )
                 patch = encode_patch(reg.box, repaired, mask, method, b.id)
                 patch['quality'] = quality
+            before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, b.id)
             masks[b.id] = encode_region(reg)
             p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') != b.id] + [patch]
+            after_clean_snap_id = _save_clean_snapshot(key, n, p, masks, b.id)
             mask_sessions.pop((key, n, b.id), None)
+            extra_out['before_clean_snap_id'] = before_clean_snap_id
+            extra_out['after_clean_snap_id'] = after_clean_snap_id
+            extra_out['applied'] = True
             note = 'บันทึกผล Clean ของกรอบนี้แล้ว'
         elif action == 'mask_cancel':
             cancel_bid = effective_bid or (b.id if b else '')
@@ -3585,6 +4151,22 @@ def action(key: str, n: int, action: str, d: dict):
             _apply_page_crop_snapshot(key, n, p, masks, snap)
             save(key, '', pages, masks)
             return dict(page=summary(p), restored=True, note='คืนสภาพภาพสำเร็จ')
+        elif action == 'clean_restore':
+            sid = str(d.get('snapshot_id') or '').strip()
+            snap = clean_snapshots.get(sid)
+            if not snap or snap.get('key') != key or snap.get('n') != n:
+                raise ValueError('ไม่พบประวัติการคลีนสำหรับคืนค่า')
+            p.clean_patches = copy.deepcopy(snap['clean_patches'])
+            snap_bid = snap.get('bubble_id') or ''
+            if snap_bid:
+                if snap.get('had_mask') and snap.get('mask') is not None:
+                    masks[snap_bid] = copy.deepcopy(snap['mask'])
+                else:
+                    masks.pop(snap_bid, None)
+            for skey in [k for k in mask_sessions if k[0] == key and k[1] == n]:
+                mask_sessions.pop(skey, None)
+            save(key, '', pages, masks)
+            return dict(page=summary(p), restored=True, note='คืนสภาพภาพคลีนแล้ว')
         elif action == 'clean':
             cleaner = get_cleaner()
             review = 0
@@ -3659,14 +4241,113 @@ def stitch_project(key:str,d:dict):
     return dict(key=child,name=name,note=note)
 
 
+def _alpha_composite_clipped(canvas: Image.Image, tile: Image.Image, left: int, top: int):
+    sx = max(0, -left)
+    sy = max(0, -top)
+    dx = max(0, left)
+    dy = max(0, top)
+    if sx >= tile.width or sy >= tile.height or dx >= canvas.width or dy >= canvas.height:
+        return
+    cw = min(tile.width - sx, canvas.width - dx)
+    ch = min(tile.height - sy, canvas.height - dy)
+    if cw <= 0 or ch <= 0:
+        return
+    canvas.alpha_composite(tile, (dx, dy), (sx, sy, sx + cw, sy + ch))
+
+
+def render_page_for_jpg(page, include_overlays: bool = True) -> Image.Image:
+    """Directly composite clean/inpaint -> image_overlays -> Thai text (with color_spans & 4 fx) -> RGB."""
+    from text_layout import is_current, render_rich_text_tile
+    from photoshop_export import _sync_bubble_text_layer
+
+    clean_im = _page_clean_image(page)
+    canvas = clean_im.convert('RGBA')
+
+    if include_overlays:
+        # 1. Image overlays (above clean/inpaint, below Text Layers)
+        for ov in (getattr(page, 'image_overlays', None) or []):
+            if not isinstance(ov, dict) or ov.get('visible', True) is False:
+                continue
+            ip = str(ov.get('image_path') or '').strip()
+            if not ip or not Path(ip).is_file():
+                continue
+            try:
+                with Image.open(ip) as sim:
+                    rgba = sim.convert('RGBA')
+            except Exception:
+                continue
+            x = float(ov.get('x', 0.0) or 0.0)
+            y = float(ov.get('y', 0.0) or 0.0)
+            w = max(1, int(round(float(ov.get('width', rgba.width) or rgba.width))))
+            h = max(1, int(round(float(ov.get('height', rgba.height) or rgba.height))))
+            rot = float(ov.get('rotation', 0.0) or 0.0)
+            op_raw = ov.get('opacity', 100)
+            op = max(0, min(100, int(round(float(100 if op_raw is None else op_raw)))))
+            if op <= 0:
+                continue
+            if rgba.size != (w, h):
+                rgba = rgba.resize((w, h), Image.Resampling.LANCZOS)
+            if op < 100:
+                alpha = rgba.getchannel('A')
+                scale_a = op / 100.0
+                alpha = alpha.point(lambda a: int(round(a * scale_a)))
+                rgba.putalpha(alpha)
+            cx = x + w / 2.0
+            cy = y + h / 2.0
+            if abs(rot) >= 0.05:
+                rgba = rgba.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
+                left = int(round(cx - rgba.width / 2.0))
+                top = int(round(cy - rgba.height / 2.0))
+            else:
+                left = int(round(x))
+                top = int(round(y))
+            _alpha_composite_clipped(canvas, rgba, left, top)
+
+        # 2. Thai text layers (topmost, with color_spans + Stroke/Color Overlay/Gradient/Outer Glow + Auto Leading 120%)
+        orig_im = None
+        for b in (page.bubbles or []):
+            if not (b.translation or '').strip():
+                continue
+            if isinstance(b.text_layer, dict) and b.text_layer.get('hidden'):
+                continue
+            if not is_current(b):
+                if orig_im is None:
+                    orig_im = _page_original_image(page)
+                layer_data = _sync_bubble_text_layer(orig_im, clean_im, clean_im, page, b)
+            else:
+                layer_data = b.text_layer
+            if not isinstance(layer_data, dict) or not layer_data.get('box'):
+                continue
+            tile = render_rich_text_tile(layer_data)
+            if tile is None:
+                continue
+            box = layer_data['box']
+            left = int(round((float(box[0]) + float(box[2]) - tile.width) / 2.0))
+            top = int(round((float(box[1]) + float(box[3]) - tile.height) / 2.0))
+            _alpha_composite_clipped(canvas, tile, left, top)
+
+    bg = Image.new('RGB', canvas.size, (255, 255, 255))
+    bg.paste(canvas, mask=canvas.getchannel('A'))
+    return bg
+
+
 @app.post('/api/{key}/export')
 def export(key: str, d: dict):
     from photoshop_export import PhotopeaSession, export_psd
 
     pages, _ = load(key)
-    fmt = d.get('format', 'psd')
-    if fmt not in ('psd', 'mtp', 'all') or d.get('backend') not in ('photoshop', 'photopea'):
+    fmt = str(d.get('format', 'psd') or 'psd').strip().lower()
+    if fmt not in ('psd', 'mtp', 'all', 'jpg'):
         raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
+    if fmt in ('psd', 'all') and d.get('backend') not in ('photoshop', 'photopea'):
+        raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
+    if fmt == 'mtp' and d.get('backend') not in (None, '', 'photoshop', 'photopea'):
+        raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
+    try:
+        jpg_quality = max(80, min(100, int(round(float(d.get('jpg_quality', 95))))))
+    except Exception:
+        jpg_quality = 95
+    include_overlays = bool(d.get('include_overlays', True))
     scope = str(d.get('scope') or 'all').strip().lower()
     if scope not in ('all', 'current'):
         raise ValueError('ขอบเขตการส่งออกไม่ถูกต้อง')
@@ -3711,68 +4392,84 @@ def export(key: str, d: dict):
             from photopea_export import TALL_IMAGE_THRESHOLD, TALL_TIMEOUT_MS
 
             files = []
-            use_photopea = fmt != 'mtp' and d['backend'] == 'photopea'
-            page_dims = []
-            for p in export_pages:
-                try:
-                    with Image.open(p.path) as pim:
-                        page_dims.append((int(pim.width), int(pim.height)))
-                except Exception:
-                    page_dims.append((0, 0))
-            all_tall = bool(page_dims) and all(max(w, h) > TALL_IMAGE_THRESHOLD for w, h in page_dims)
-            session_ctx = (
-                PhotopeaSession(
-                    timeout_ms=TALL_TIMEOUT_MS if all_tall else 120000,
-                    disable_webgl=all_tall,
-                )
-                if use_photopea
-                else nullcontext()
-            )
             total_export = len(export_items)
-            with session_ctx as session:
+            if fmt == 'jpg':
                 for step_idx, (page_num, p) in enumerate(export_items, 1):
-                    for b in p.bubbles:
-                        if not d.get('fx', True) and b.text_layer:
-                            b.text_layer.update(effects())
-                    if fmt != 'mtp':
-                        visible = copy.copy(p)
-                        visible.bubbles = [b for b in p.bubbles if not (b.text_layer or {}).get('hidden')]
-                        src_psd = str(getattr(p, 'source_psd_path', '') or '')
-                        out_stem = Path(src_psd).stem if src_psd else f'{page_num:02}'
-                        out = _unique_path(folder, out_stem, '.psd')
-                        pw, ph = page_dims[step_idx - 1]
-                        if scope == 'current':
-                            if max(pw, ph) > TALL_IMAGE_THRESHOLD:
-                                progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
+                    src_psd = str(getattr(p, 'source_psd_path', '') or '')
+                    out_stem = Path(src_psd).stem if src_psd else f'{page_num:02}'
+                    out = _unique_path(folder, out_stem, '.jpg')
+                    if scope == 'current':
+                        progress['status'] = f'กำลังส่งออก JPG เฉพาะหน้า {page_num} ({out.name})…'
+                    else:
+                        progress['status'] = f'กำลังส่งออก JPG หน้า {step_idx}/{total_export} ({out.name})…'
+                    started = perf_counter()
+                    rgb_img = render_page_for_jpg(p, include_overlays=include_overlays)
+                    rgb_img.save(out, format='JPEG', quality=jpg_quality, subsampling=0, optimize=True)
+                    print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
+                    files.append(out)
+                    progress['value'] = int(step_idx * 95 / total_export)
+            else:
+                use_photopea = fmt != 'mtp' and d.get('backend') == 'photopea'
+                page_dims = []
+                for p in export_pages:
+                    try:
+                        with Image.open(p.path) as pim:
+                            page_dims.append((int(pim.width), int(pim.height)))
+                    except Exception:
+                        page_dims.append((0, 0))
+                all_tall = bool(page_dims) and all(max(w, h) > TALL_IMAGE_THRESHOLD for w, h in page_dims)
+                session_ctx = (
+                    PhotopeaSession(
+                        timeout_ms=TALL_TIMEOUT_MS if all_tall else 120000,
+                        disable_webgl=all_tall,
+                    )
+                    if use_photopea
+                    else nullcontext()
+                )
+                with session_ctx as session:
+                    for step_idx, (page_num, p) in enumerate(export_items, 1):
+                        for b in p.bubbles:
+                            if not d.get('fx', True) and b.text_layer:
+                                b.text_layer.update(effects())
+                        if fmt != 'mtp':
+                            visible = copy.copy(p)
+                            visible.bubbles = [b for b in p.bubbles if not (b.text_layer or {}).get('hidden')]
+                            src_psd = str(getattr(p, 'source_psd_path', '') or '')
+                            out_stem = Path(src_psd).stem if src_psd else f'{page_num:02}'
+                            out = _unique_path(folder, out_stem, '.psd')
+                            pw, ph = page_dims[step_idx - 1]
+                            if scope == 'current':
+                                if max(pw, ph) > TALL_IMAGE_THRESHOLD:
+                                    progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
+                                else:
+                                    progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({out.name}) ผ่าน {d["backend"]}…'
+                            elif max(pw, ph) > TALL_IMAGE_THRESHOLD:
+                                progress['status'] = f'กำลังส่งออกหน้ายาว {step_idx}/{total_export} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
                             else:
-                                progress['status'] = f'กำลังส่งออกเฉพาะหน้า {page_num} ({out.name}) ผ่าน {d["backend"]}…'
-                        elif max(pw, ph) > TALL_IMAGE_THRESHOLD:
-                            progress['status'] = f'กำลังส่งออกหน้ายาว {step_idx}/{total_export} ({pw:,}×{ph:,} px) ผ่าน {d["backend"]}…'
-                        else:
-                            progress['status'] = f'กำลังส่งออกหน้า {step_idx}/{total_export} ผ่าน {d["backend"]}…'
-                        started = perf_counter()
-                        export_psd(_page_original_image(p), visible, out, backend=d['backend'], session=session)
-                        print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
-                        files.append(out)
-                    if fmt != 'mtp':
-                        progress['value'] = int(step_idx * (80 if fmt == 'all' else 95) / total_export)
-            if fmt != 'psd':
-                mtp_stem = (f'{stem}_page{export_items[0][0]:02}' if scope == 'current' else stem) if dest_dir else (f'project_page{export_items[0][0]:02}' if scope == 'current' else 'project')
-                out = _unique_path(folder, mtp_stem, '.mtp')
-                progress['status'] = 'กำลังบันทึก MTP…'
-                def update_mtp(event):
-                    if event[0] == 'progress':
-                        progress['value'] = int(float(event[1]) * .95) if fmt == 'mtp' else 80 + int(float(event[1]) * .15)
-                    elif event[0] == 'log':
-                        progress['status'] = str(event[1])
-                core.write_mtp(out, export_pages, preset_map, cancel, update_mtp)
-                try:
-                    mtp_obj = json.loads(out.read_text(encoding='utf-8-sig'))
-                    mtp_obj.setdefault('appSettings', {})['studioFontPreset'] = active_preset
-                    core.atomic_json(out, mtp_obj)
-                except Exception:
-                    pass
-                files.append(out)
+                                progress['status'] = f'กำลังส่งออกหน้า {step_idx}/{total_export} ผ่าน {d["backend"]}…'
+                            started = perf_counter()
+                            export_psd(_page_original_image(p), visible, out, backend=d['backend'], session=session)
+                            print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
+                            files.append(out)
+                        if fmt != 'mtp':
+                            progress['value'] = int(step_idx * (80 if fmt == 'all' else 95) / total_export)
+                if fmt != 'psd':
+                    mtp_stem = (f'{stem}_page{export_items[0][0]:02}' if scope == 'current' else stem) if dest_dir else (f'project_page{export_items[0][0]:02}' if scope == 'current' else 'project')
+                    out = _unique_path(folder, mtp_stem, '.mtp')
+                    progress['status'] = 'กำลังบันทึก MTP…'
+                    def update_mtp(event):
+                        if event[0] == 'progress':
+                            progress['value'] = int(float(event[1]) * .95) if fmt == 'mtp' else 80 + int(float(event[1]) * .15)
+                        elif event[0] == 'log':
+                            progress['status'] = str(event[1])
+                    core.write_mtp(out, export_pages, preset_map, cancel, update_mtp)
+                    try:
+                        mtp_obj = json.loads(out.read_text(encoding='utf-8-sig'))
+                        mtp_obj.setdefault('appSettings', {})['studioFontPreset'] = active_preset
+                        core.atomic_json(out, mtp_obj)
+                    except Exception:
+                        pass
+                    files.append(out)
             progress['files'] = [f.name for f in files]
             progress['paths'] = [str(f.resolve()) for f in files]
             if d.get('drive'):

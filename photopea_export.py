@@ -141,20 +141,21 @@ def _photopea_build_pass1_script(payload):
         }
         return removedAny;
     }
-    var out = { ok: false, clean_layers: 0, text_count: 0 };
+    var out = { ok: false, clean_layers: 0, overlay_layers: 0, text_count: 0 };
     try {
         if (app.documents.length < 1) throw new Error('Background document not opened in Photopea');
         var mainDoc = app.documents[0];
         app.activeDocument = mainDoc;
+        var inpaintAnchor = null;
 
         if (job.source_psd) {
             removeVisibleTextLayers(mainDoc, true);
+            var targetName = job.inpaint_layer_name || 'inpaint';
+            var inpaintLayer = findImageLayerCI(mainDoc, targetName);
+            if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
+                inpaintLayer = findImageLayerCI(mainDoc, 'inpaint');
+            }
             if (job.has_inpaint_replace) {
-                var targetName = job.inpaint_layer_name || 'inpaint';
-                var inpaintLayer = findImageLayerCI(mainDoc, targetName);
-                if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
-                    inpaintLayer = findImageLayerCI(mainDoc, 'inpaint');
-                }
                 if (job.inpaint_premerged_name) {
                     var repl = findImageLayerCI(mainDoc, job.inpaint_premerged_name) || mainDoc.layers[0];
                     if (inpaintLayer && repl !== inpaintLayer) {
@@ -169,8 +170,10 @@ def _photopea_build_pass1_script(payload):
                         try { inpaintLayer.allLocked = false; } catch (eLkP) {}
                         inpaintLayer.remove();
                         repl.name = origName;
+                        inpaintAnchor = repl;
                     } else if (repl) {
                         repl.name = targetName || 'inpaint';
+                        inpaintAnchor = repl;
                     }
                     out.clean_layers++;
                 } else {
@@ -205,6 +208,7 @@ def _photopea_build_pass1_script(payload):
                         try { inpaintLayer.allLocked = false; } catch (eLk) {}
                         inpaintLayer.remove();
                         repl.name = origName;
+                        inpaintAnchor = repl;
                     } else {
                         patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
                         patchDoc.close(SaveOptions.DONOTSAVECHANGES);
@@ -213,9 +217,12 @@ def _photopea_build_pass1_script(payload):
                         var rb2 = addedInp.bounds;
                         addedInp.translate(-rb2[0].value, -rb2[1].value);
                         addedInp.name = targetName || 'inpaint';
+                        inpaintAnchor = addedInp;
                     }
                     out.clean_layers++;
                 }
+            } else {
+                inpaintAnchor = inpaintLayer;
             }
         } else if (job.preassembled) {
             out.clean_layers = job.preassembled_clean_layers || 0;
@@ -236,6 +243,86 @@ def _photopea_build_pass1_script(payload):
                     mainDoc.layers[0].translate(patch.left - pb[0].value, patch.top - pb[1].value);
                 }
                 out.clean_layers++;
+            }
+        }
+
+        var overlays = job.overlays || [];
+        var anchorName = inpaintAnchor ? String(inpaintAnchor.name || '') : '';
+        for (var oi = 0; oi < overlays.length; oi++) {
+            var ov = overlays[oi];
+            var ovLyr = null;
+            var finalOvName = ov.name || ('Overlay ' + (oi + 1));
+            if (ov.premerged_name) {
+                ovLyr = findImageLayerCI(mainDoc, ov.premerged_name);
+                if (ovLyr && job.source_psd && anchorName) {
+                    var freshAnchorPre = findImageLayerCI(mainDoc, anchorName);
+                    if (freshAnchorPre) {
+                        var needMovePre = true;
+                        var aPreLC = anchorName.toLowerCase();
+                        for (var sp = 0; sp < mainDoc.layers.length - 1; sp++) {
+                            if (
+                                String(mainDoc.layers[sp].name || '') === String(ov.premerged_name)
+                                && String(mainDoc.layers[sp + 1].name || '').toLowerCase() === aPreLC
+                            ) {
+                                needMovePre = false;
+                                break;
+                            }
+                        }
+                        if (needMovePre) {
+                            try {
+                                mainDoc.activeLayer = ovLyr;
+                                ovLyr.move(freshAnchorPre, ElementPlacement.PLACEBEFORE);
+                            } catch (eMovePre) {}
+                        }
+                    }
+                }
+            } else {
+                if (app.documents.length < 2) throw new Error('Overlay document missing in Photopea');
+                var ovDoc = app.documents[1];
+                app.activeDocument = ovDoc;
+                var tmpOvName = '__MANHWA_OV_TMP_' + oi + '__';
+                ovDoc.activeLayer.name = tmpOvName;
+                ovDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                ovDoc.close(SaveOptions.DONOTSAVECHANGES);
+                mainDoc = app.documents[0];
+                app.activeDocument = mainDoc;
+                ovLyr = findImageLayerCI(mainDoc, tmpOvName) || findImageLayerCI(mainDoc, tmpOvName + ' copy') || mainDoc.layers[0];
+                if (!ovLyr) throw new Error('Overlay layer duplication failed in Photopea');
+                if (job.source_psd && anchorName) {
+                    var ovActualName = String(ovLyr.name || '');
+                    var needMove = true;
+                    var anchorNameLC = anchorName.toLowerCase();
+                    for (var si = 0; si < mainDoc.layers.length - 1; si++) {
+                        if (
+                            String(mainDoc.layers[si].name || '') === ovActualName
+                            && String(mainDoc.layers[si + 1].name || '').toLowerCase() === anchorNameLC
+                        ) {
+                            needMove = false;
+                            break;
+                        }
+                    }
+                    if (needMove) {
+                        var freshAnchor = findImageLayerCI(mainDoc, anchorName);
+                        if (freshAnchor) {
+                            try {
+                                mainDoc.activeLayer = ovLyr;
+                                ovLyr.move(freshAnchor, ElementPlacement.PLACEBEFORE);
+                            } catch (eMoveOv) {}
+                        }
+                    }
+                }
+                var ob = ovLyr.bounds;
+                if (ob[2].value > ob[0].value && ob[3].value > ob[1].value) {
+                    ovLyr.translate(ov.left - ob[0].value, ov.top - ob[1].value);
+                }
+            }
+            if (ovLyr) {
+                if (ov.opacity !== undefined && ov.opacity !== null) {
+                    try { ovLyr.opacity = Number(ov.opacity); } catch (eOvOp) {}
+                }
+                ovLyr.name = finalOvName;
+                if (job.source_psd) anchorName = finalOvName;
+                out.overlay_layers++;
             }
         }
 
@@ -291,7 +378,7 @@ def _photopea_build_pass2_script(payload):
         var s = Math.max(0, Math.min(255, Math.round(n))).toString(16).toUpperCase();
         return s.length < 2 ? '0' + s : s;
     }
-    var report = { ok: false, backend: 'photopea', photoshop: 'Photopea', clean_layers: job.has_inpaint_replace ? 1 : job.patches.length, text_layers: [] };
+    var report = { ok: false, backend: 'photopea', photoshop: 'Photopea', clean_layers: job.has_inpaint_replace ? 1 : job.patches.length, overlay_layers: (job.overlays || []).length, text_layers: [] };
     try {
         var doc = app.activeDocument;
         var docRes = (doc.resolution && doc.resolution > 0) ? doc.resolution : 72.0;
@@ -1080,6 +1167,16 @@ class PhotopeaSession:
             'preassembled':False,
             'preassembled_clean_layers':0,
             'patches':[{'name':p['name'],'left':p.get('left',0),'top':p.get('top',0)} for p in job.get('patches',[])],
+            'overlays':[
+                {
+                    'name':ov['name'],
+                    'left':int(ov.get('left',0)),
+                    'top':int(ov.get('top',0)),
+                    'opacity':int(ov.get('opacity',100)),
+                    'premerged_name':'',
+                }
+                for ov in job.get('overlays',[])
+            ],
             'texts':[],
         }
         if job.get('texts'):
@@ -1166,6 +1263,24 @@ class PhotopeaSession:
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError('หยุดส่งออกแล้ว')
                     self._send_asset(f'patch_{idx}.png',patch['path'],'image/png')
+
+            for oi, ov in enumerate(job.get('overlays', [])):
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError('หยุดส่งออกแล้ว')
+                if is_tall and max(int(ov.get('width', 0)), int(ov.get('height', 0))) > TALL_CHUNK_MAX_PX:
+                    ov_info = _slice_image_chunks(ov['path'], chunk_root, f'ov_{oi}')
+                    merged_ov_name = f'__MANHWA_OV_MERGED_{oi}__'
+                    self._assemble_chunks_into_layer(
+                        ov_info['chunks'],
+                        ov.get('left', 0),
+                        ov.get('top', 0),
+                        merged_ov_name,
+                        flatten_as_background=False,
+                        cancel=cancel,
+                    )
+                    payload['overlays'][oi]['premerged_name'] = merged_ov_name
+                else:
+                    self._send_asset(f'overlay_{oi}.png', ov['path'], 'image/png')
 
             res1=self._run_script(_photopea_build_pass1_script(payload))
             pass1_echo=next((e[6:] for e in res1.get('echoes',[]) if e.startswith('PASS1:')),None)
