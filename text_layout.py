@@ -2904,10 +2904,10 @@ def rendered_tile(text,size,font_choice=FONT_NAME):
         return renderer.render(render_text.split('\n'))
 
 
-def render_rich_text_tile(layer):
-    """Render a full text_layer dict (base color, alignment, Auto Leading 120%, color_spans, rotation, all 4 fx)."""
+def _render_raw_rich_text_tile(layer):
+    """Render shaped, color-spanned, rotated text glyph RGBA tile BEFORE layer style fx."""
     from windows_text import TextRenderer
-    from text_style_sampler import normalize_color_spans, styled_tile, _parse_color_rgb
+    from text_style_sampler import normalize_color_spans, _parse_color_rgb
 
     raw_text=str(layer.get('text') or '').replace('\r\n','\n').replace('\r','\n')
     if not raw_text.strip():
@@ -2942,13 +2942,36 @@ def render_rich_text_tile(layer):
         bb=tile.getchannel('A').getbbox()
         if bb:
             tile=tile.crop(bb)
+    return tile
+
+
+def render_rich_text_tile(layer):
+    """Render a full text_layer dict (base color, alignment, Auto Leading 120%, color_spans, rotation, all 4 fx)."""
+    from text_style_sampler import styled_tile
+    tile=_render_raw_rich_text_tile(layer)
+    if tile is None:
+        return None
     if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
         tile=styled_tile(tile,layer)
     return tile
 
 
+def composite_rich_text_on_canvas(canvas_rgba,layer,center_xy=None):
+    """Composite a full text_layer onto `canvas_rgba` preserving true Outer Glow & Stroke blend modes."""
+    from text_style_sampler import composite_styled_tile
+    tile=_render_raw_rich_text_tile(layer)
+    if tile is None:
+        return False
+    if center_xy is None:
+        box=layer.get('box') or [0,0,tile.width,tile.height]
+        center_xy=((float(box[0])+float(box[2]))/2.0,(float(box[1])+float(box[3]))/2.0)
+    composite_styled_tile(canvas_rgba,tile,layer,center_xy)
+    return True
+
+
 def composite_text_crop(crop,bubbles,origin):
     out=crop.convert('RGBA');x,y=origin
+    from text_style_sampler import composite_styled_tile
     for bubble in bubbles:
         if not is_current(bubble):continue
         layer=bubble.text_layer;b=layer['box']
@@ -2956,7 +2979,7 @@ def composite_text_crop(crop,bubbles,origin):
         glow_cfg=layer.get('outer_glow') or {}
         pad=(max(1,min(20,int(stroke_cfg.get('size',3))))+4) if stroke_cfg.get('enabled') else 0
         if glow_cfg.get('enabled'):
-            pad+=min(128,max(0,int(glow_cfg.get('size',12))))
+            pad+=min(180,max(4,int(round(int(glow_cfg.get('size',12))*1.5))+4))
         if b[2]+pad<=x or b[0]-pad>=x+crop.width or b[3]+pad<=y or b[1]-pad>=y+crop.height:continue
         tile=rendered_tile(layer['text'],layer['font_size'],layer.get('font_choice',FONT_NAME))
         if layer.get('color')==[255,255,255]:
@@ -2966,12 +2989,7 @@ def composite_text_crop(crop,bubbles,origin):
             tile=tile.rotate(-layer['rotation'],resample=Image.Resampling.BICUBIC,expand=True)
             bounds=tile.getchannel('A').getbbox()
             if bounds:tile=tile.crop(bounds)
-        if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
-            from text_style_sampler import styled_tile
-            tile=styled_tile(tile,layer)
-        left=round((b[0]+b[2]-tile.width)/2)-x;top=round((b[1]+b[3]-tile.height)/2)-y
-        sx=max(0,-left);sy=max(0,-top)
-        dx=max(0,left);dy=max(0,top)
-        if sx<tile.width and sy<tile.height and dx<out.width and dy<out.height:
-            out.alpha_composite(tile,(dx,dy),(sx,sy))
+        cx=(float(b[0])+float(b[2]))/2.0-x
+        cy=(float(b[1])+float(b[3]))/2.0-y
+        composite_styled_tile(out,tile,layer,(cx,cy))
     return out.convert('RGB')

@@ -119,7 +119,7 @@ function applyTextFX(doc, layer, data, photopea) {
         fx.putObject(c("SoFi"), c("SoFi"), co);
     }
     if (glow && glow.enabled) {
-        var ogModeStr = String(glow.blend_mode || "screen").toLowerCase().replace(/\s+/g, "_");
+        var ogModeStr = String(glow.blend_mode || "screen").toLowerCase().replace(/[\s-]+/g, "_");
         var ogModeId = ogModeStr === "linear_dodge"
             ? stringIDToTypeID("linearDodge")
             : c(blendMap[ogModeStr] || "Scrn");

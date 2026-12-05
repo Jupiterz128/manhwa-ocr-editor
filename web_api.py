@@ -381,7 +381,13 @@ def store():
         db.execute('PRAGMA synchronous=NORMAL')
     except sqlite3.DatabaseError:
         pass
-    db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT,updated_at REAL DEFAULT 0)')
+    try:
+        cols = {r[1] for r in db.execute('PRAGMA table_info(projects)').fetchall()}
+        if 'updated_at' not in cols:
+            db.execute('ALTER TABLE projects ADD COLUMN updated_at REAL DEFAULT 0')
+    except sqlite3.DatabaseError:
+        pass
     return db
 
 
@@ -496,10 +502,12 @@ def save(key, name, pages, masks, json_path=None, font_preset=None):
         ensure_ascii=False,
         separators=(',', ':'),
     )
+    ts = float(now_ts())
     with closing(store()) as db, db:
         db.execute(
-            'INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state',
-            (key, name, state),
+            'INSERT INTO projects(id,name,state,updated_at) VALUES (?,?,?,?) '
+            'ON CONFLICT(id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at',
+            (key, name, state, ts),
         )
         if not eff_name:
             row = db.execute('SELECT name FROM projects WHERE id=?', (key,)).fetchone()
@@ -1047,6 +1055,245 @@ def api_update_apply(d: dict | None = None):
 @app.get('/api/update/status')
 def api_update_status():
     return app_updater.updater.status()
+
+
+_PROTECTED_STORAGE_NAMES = frozenset({
+    'projects.sqlite3',
+    'projects.sqlite3-wal',
+    'projects.sqlite3-shm',
+    'style_library.json',
+    'library_assets',
+    'font_presets.json',
+    'custom_windows_fonts.json',
+    'gemini_api_key.txt',
+    'discord_release_webhook.txt',
+})
+
+
+def _is_protected_storage_name(name: str) -> bool:
+    low = str(name or '').strip().lower()
+    if not low or low in _PROTECTED_STORAGE_NAMES:
+        return True
+    if low.startswith('projects.sqlite3'):
+        return True
+    return False
+
+
+def _collect_protected_storage_keys(current_key: str) -> set[str]:
+    protected: set[str] = set()
+    cur = str(current_key or '').strip()
+    if not cur:
+        return protected
+    protected.add(cur)
+    db_path = ROOT / 'projects.sqlite3'
+    if not db_path.is_file():
+        return protected
+    try:
+        root_res = ROOT.resolve()
+        with closing(store()) as db:
+            row = db.execute('SELECT state FROM projects WHERE id=?', (cur,)).fetchone()
+        if not row or not row[0]:
+            return protected
+        data = json.loads(row[0])
+        paths_to_check = []
+        for pg in (data.get('pages') or []):
+            if not isinstance(pg, dict):
+                continue
+            for field in ('path', 'clean_path', 'source_psd_path'):
+                val = str(pg.get(field) or '').strip()
+                if val:
+                    paths_to_check.append(val)
+            for ov in (pg.get('image_overlays') or []):
+                if isinstance(ov, dict):
+                    ip = str(ov.get('image_path') or '').strip()
+                    if ip:
+                        paths_to_check.append(ip)
+        for p_str in paths_to_check:
+            try:
+                rel = Path(p_str).resolve().relative_to(root_res)
+                if rel.parts:
+                    protected.add(rel.parts[0])
+            except (OSError, ValueError):
+                continue
+    except Exception:
+        pass
+    return protected
+
+
+def compute_storage_stats() -> dict:
+    """Compute real on-disk byte usage for projects.sqlite3 (+WAL/SHM) and studio4/ cache folders."""
+    db_path = ROOT / 'projects.sqlite3'
+    main_b, wal_b, shm_b = core.sqlite_storage_bytes(db_path)
+    db_bytes = main_b + wal_b + shm_b
+
+    project_count = 0
+    if db_path.is_file():
+        try:
+            with closing(store()) as db:
+                row = db.execute('SELECT COUNT(*) FROM projects').fetchone()
+                project_count = int(row[0] or 0) if row else 0
+        except sqlite3.DatabaseError:
+            project_count = 0
+
+    cache_bytes = 0
+    folder_count = 0
+    if ROOT.is_dir():
+        try:
+            with os.scandir(ROOT) as it:
+                for entry in it:
+                    if _is_protected_storage_name(entry.name):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            sz, _ = core.dir_disk_stats(Path(entry.path))
+                            cache_bytes += sz
+                            folder_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    total_bytes = db_bytes + cache_bytes
+    try:
+        drive = Path(ROOT).resolve().drive or 'C:'
+    except OSError:
+        drive = 'C:'
+    return {
+        'ok': True,
+        'root_path': str(ROOT),
+        'db_path': str(db_path),
+        'drive': drive,
+        'db_bytes': db_bytes,
+        'db_main_bytes': main_b,
+        'db_wal_bytes': wal_b,
+        'db_shm_bytes': shm_b,
+        'project_count': project_count,
+        'cache_bytes': cache_bytes,
+        'folder_count': folder_count,
+        'total_bytes': total_bytes,
+        'db_human': core.format_storage_size(db_bytes),
+        'cache_human': core.format_storage_size(cache_bytes),
+        'total_human': core.format_storage_size(total_bytes),
+    }
+
+
+def cleanup_storage(mode: str = 'older_than_7d', current_key: str = '', max_age_days: float = 7.0) -> dict:
+    """Safely prune old projects/cache inside studio4/ and reclaim disk space via WAL truncate + VACUUM."""
+    norm_mode = str(mode or 'older_than_7d').strip().lower()
+    if norm_mode not in ('older_than_7d', 'all_except_current'):
+        raise HTTPException(400, f'โหมดล้างแคชไม่ถูกต้อง: {mode}')
+
+    before = compute_storage_stats()
+    protected = _collect_protected_storage_keys(current_key)
+    cutoff = float(now_ts()) - max(0.0, float(max_age_days)) * 86400.0
+
+    db_path = ROOT / 'projects.sqlite3'
+    deleted_ids: list[str] = []
+    remaining_ids: set[str] = set()
+
+    if db_path.is_file():
+        with closing(store()) as db:
+            rows = db.execute('SELECT id, updated_at FROM projects').fetchall()
+            for pid, upd in rows:
+                pid_str = str(pid or '')
+                if not pid_str or pid_str in protected:
+                    if pid_str:
+                        remaining_ids.add(pid_str)
+                    continue
+                if norm_mode == 'all_except_current':
+                    deleted_ids.append(pid_str)
+                else:
+                    upd_val = float(upd or 0.0)
+                    if upd_val <= 0.0:
+                        cand_dir = ROOT / pid_str
+                        if cand_dir.is_dir():
+                            _, upd_val = core.dir_disk_stats(cand_dir)
+                    if upd_val < cutoff:
+                        deleted_ids.append(pid_str)
+                    else:
+                        remaining_ids.add(pid_str)
+            if deleted_ids:
+                with db:
+                    db.executemany('DELETE FROM projects WHERE id=?', [(pid,) for pid in deleted_ids])
+
+    deleted_id_set = set(deleted_ids)
+    deleted_folders = 0
+    if ROOT.is_dir():
+        root_res = ROOT.resolve()
+        try:
+            entries = list(ROOT.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if _is_protected_storage_name(entry.name) or entry.name in protected:
+                continue
+            try:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                resolved = entry.resolve()
+                if resolved.parent != root_res:
+                    continue
+            except OSError:
+                continue
+            should_remove = False
+            if norm_mode == 'all_except_current':
+                should_remove = True
+            elif entry.name in deleted_id_set:
+                should_remove = True
+            elif entry.name not in remaining_ids:
+                _, latest_mtime = core.dir_disk_stats(resolved)
+                if latest_mtime < cutoff:
+                    should_remove = True
+            if should_remove:
+                shutil.rmtree(resolved, ignore_errors=True)
+                if not resolved.exists():
+                    deleted_folders += 1
+
+    vacuumed = core.vacuum_sqlite_database(db_path) if db_path.is_file() else False
+
+    with _cache_lock:
+        _PROJECT_CACHE.clear()
+        _BASE_IMAGE_CACHE.clear()
+        _IMAGE_BYTES_CACHE.clear()
+    for pid in deleted_ids:
+        clean_snapshots.pop(pid, None)
+
+    after = compute_storage_stats()
+    freed_bytes = max(0, int(before['total_bytes']) - int(after['total_bytes']))
+    freed_human = core.format_storage_size(freed_bytes)
+    drive = after.get('drive') or 'C:'
+    if freed_bytes > 0:
+        note = f'คืนพื้นที่ไดรฟ์ {drive} ได้ {freed_human} เรียบร้อย!'
+    else:
+        note = 'ล้างแคชและบีบอัดฐานข้อมูล (VACUUM) เรียบร้อยแล้ว (ไม่พบไฟล์เก่าที่ต้องลบ)'
+
+    return {
+        'ok': True,
+        'mode': norm_mode,
+        'protected_keys': sorted(protected),
+        'deleted_projects': len(deleted_ids),
+        'deleted_folders': deleted_folders,
+        'before_bytes': before['total_bytes'],
+        'after_bytes': after['total_bytes'],
+        'freed_bytes': freed_bytes,
+        'freed_human': freed_human,
+        'vacuumed': vacuumed,
+        'stats': after,
+        'note': note,
+    }
+
+
+@app.get('/api/storage/stats')
+def api_storage_stats():
+    return compute_storage_stats()
+
+
+@app.post('/api/storage/cleanup')
+def api_storage_cleanup(d: dict | None = None):
+    payload = d if isinstance(d, dict) else {}
+    mode = str(payload.get('mode') or 'older_than_7d').strip()
+    current_key = str(payload.get('current_key') or '').strip()
+    return cleanup_storage(mode=mode, current_key=current_key)
 
 
 def style_library_path() -> Path:
@@ -4257,7 +4504,7 @@ def _alpha_composite_clipped(canvas: Image.Image, tile: Image.Image, left: int, 
 
 def render_page_for_jpg(page, include_overlays: bool = True) -> Image.Image:
     """Directly composite clean/inpaint -> image_overlays -> Thai text (with color_spans & 4 fx) -> RGB."""
-    from text_layout import is_current, render_rich_text_tile
+    from text_layout import composite_rich_text_on_canvas, is_current
     from photoshop_export import _sync_bubble_text_layer
 
     clean_im = _page_clean_image(page)
@@ -4318,13 +4565,9 @@ def render_page_for_jpg(page, include_overlays: bool = True) -> Image.Image:
                 layer_data = b.text_layer
             if not isinstance(layer_data, dict) or not layer_data.get('box'):
                 continue
-            tile = render_rich_text_tile(layer_data)
-            if tile is None:
-                continue
             box = layer_data['box']
-            left = int(round((float(box[0]) + float(box[2]) - tile.width) / 2.0))
-            top = int(round((float(box[1]) + float(box[3]) - tile.height) / 2.0))
-            _alpha_composite_clipped(canvas, tile, left, top)
+            center_xy = ((float(box[0]) + float(box[2])) / 2.0, (float(box[1]) + float(box[3])) / 2.0)
+            composite_rich_text_on_canvas(canvas, layer_data, center_xy=center_xy)
 
     bg = Image.new('RGB', canvas.size, (255, 255, 255))
     bg.paste(canvas, mask=canvas.getchannel('A'))

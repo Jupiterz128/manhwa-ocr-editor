@@ -64,12 +64,14 @@ _BLEND_MODE_MAP = {
     b'Scrn': 'screen',
     b'Ovrl': 'overlay',
     b'LnrD': 'linear_dodge',
+    b'Lddg': 'linear_dodge',
     b'linearDodge': 'linear_dodge',
     'Nrml': 'normal',
     'Mltp': 'multiply',
     'Scrn': 'screen',
     'Ovrl': 'overlay',
     'LnrD': 'linear_dodge',
+    'Lddg': 'linear_dodge',
     'linearDodge': 'linear_dodge',
 }
 

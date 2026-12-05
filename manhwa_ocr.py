@@ -78,6 +78,80 @@ def verify_clean_components():
     if problems:raise RuntimeError('ไฟล์โปรแกรมคนละรุ่น ต้องวางไฟล์ทั้งหมดจาก ZIP 5.0 แล้วเปิดโปรแกรมใหม่\n'+'\n'.join(problems))
 
 
+def format_storage_size(num_bytes: int | float) -> str:
+    """Format a byte count cleanly in B / KB / MB / GB for the Storage UI."""
+    b = max(0, int(round(float(num_bytes or 0))))
+    if b >= 1024 ** 3:
+        return f'{b / (1024 ** 3):.2f} GB'
+    if b >= 1024 ** 2:
+        return f'{b / (1024 ** 2):.2f} MB'
+    if b >= 1024:
+        return f'{b / 1024:.1f} KB'
+    return f'{b} B'
+
+
+def sqlite_storage_bytes(db_path: Path) -> tuple[int, int, int]:
+    """Return actual on-disk sizes (main, -wal, -shm) in bytes for a SQLite database."""
+    p = Path(db_path)
+    out = []
+    for cand in (p, Path(str(p) + '-wal'), Path(str(p) + '-shm')):
+        try:
+            out.append(int(cand.stat().st_size) if cand.is_file() else 0)
+        except OSError:
+            out.append(0)
+    return out[0], out[1], out[2]
+
+
+def dir_disk_stats(folder: Path) -> tuple[int, float]:
+    """Return (total_bytes, latest_mtime) for a directory tree safely without following symlinks."""
+    root = Path(folder)
+    total = 0
+    try:
+        latest = float(root.stat().st_mtime)
+    except OSError:
+        return 0, 0.0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_mtime > latest:
+                        latest = float(st.st_mtime)
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        total += int(st.st_size)
+        except OSError:
+            continue
+    return total, latest
+
+
+def vacuum_sqlite_database(db_path: Path) -> bool:
+    """Reclaim real disk space from a SQLite WAL database via wal_checkpoint(TRUNCATE) + VACUUM."""
+    p = Path(db_path)
+    if not p.is_file():
+        return False
+    conn = sqlite3.connect(p, timeout=30.0, isolation_level=None)
+    try:
+        try:
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except sqlite3.DatabaseError:
+            pass
+        conn.execute('VACUUM')
+        try:
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except sqlite3.DatabaseError:
+            pass
+        return True
+    finally:
+        conn.close()
+
+
 def uid():
     return uuid.uuid4().hex
 
