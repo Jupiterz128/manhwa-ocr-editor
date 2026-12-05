@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -941,14 +942,121 @@ class PaddleEngine:
         return lines
 
 
+def _clamp_pad_before_border(img, box_x0, box_y0, box_x1, box_y1,
+                             edge_x, edge_y0, edge_y1, pad, h, side='right'):
+    """Clamp horizontal crop padding so it stops before a bubble outline, tail, or panel edge.
+
+    Distinguishes real trailing punctuation (which stays strictly inside the text
+    line band and away from the outer scan margins) from bubble borders / speech
+    tails ('V', ')', '|') or exterior panel backgrounds that cross the vertical
+    margins or enter solidly from the outer edge.
+    """
+    if img is None or pad <= 0.0:
+        return pad
+    try:
+        arr = np.asarray(img)
+    except Exception:
+        return pad
+    if arr.ndim < 2:
+        return pad
+    img_h, img_w = arr.shape[:2]
+    if img_h < 4 or img_w < 4:
+        return pad
+
+    ix0 = max(0, min(img_w - 1, int(math.floor(box_x0))))
+    iy0 = max(0, min(img_h - 1, int(math.floor(box_y0))))
+    ix1 = max(ix0 + 1, min(img_w, int(math.ceil(box_x1))))
+    iy1 = max(iy0 + 1, min(img_h, int(math.ceil(box_y1))))
+    box_roi = arr[iy0:iy1, ix0:ix1]
+    if box_roi.size == 0:
+        return pad
+    box_gray = box_roi[:, :, :3].mean(axis=2) if box_roi.ndim == 3 else box_roi.astype(np.float32)
+    bg_val = float(np.median(box_gray))
+
+    margin_v = max(4, int(round(h * 0.25)))
+    ey0 = max(0, min(img_h - 1, int(math.floor(edge_y0))))
+    ey1 = max(ey0 + 1, min(img_h, int(math.ceil(edge_y1))))
+    sy0 = max(0, ey0 - margin_v)
+    sy1 = min(img_h, ey1 + margin_v)
+    scan_ext = int(math.ceil(pad)) + max(6, int(round(h * 0.25)))
+
+    if side == 'right':
+        sx0 = max(0, min(img_w, int(math.floor(edge_x))))
+        sx1 = min(img_w, sx0 + scan_ext)
+    else:
+        sx1 = max(0, min(img_w, int(math.ceil(edge_x))))
+        sx0 = max(0, sx1 - scan_ext)
+
+    strip_w = sx1 - sx0
+    strip_h = sy1 - sy0
+    if strip_w < 2 or strip_h < 2:
+        return pad
+
+    strip_roi = arr[sy0:sy1, sx0:sx1]
+    strip_gray = (
+        strip_roi[:, :, :3].mean(axis=2).astype(np.float32)
+        if strip_roi.ndim == 3
+        else strip_roi.astype(np.float32)
+    )
+    fg = (np.abs(strip_gray - bg_val) >= 38.0).astype(np.uint8)
+    if not np.any(fg):
+        return pad
+
+    import cv2
+    n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if n_comp <= 1:
+        return pad
+
+    band_y0 = max(0, ey0 - sy0 - 1)
+    band_y1 = min(strip_h, ey1 - sy0 + 1)
+    has_top_margin = (ey0 - sy0) >= 3
+    has_bot_margin = (sy1 - ey1) >= 3
+
+    clamped = pad
+    for i in range(1, n_comp):
+        cx = int(stats[i, cv2.CC_STAT_LEFT])
+        cy = int(stats[i, cv2.CC_STAT_TOP])
+        cw = int(stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+
+        touches_top = has_top_margin and (cy <= 1)
+        touches_bot = has_bot_margin and ((cy + ch) >= strip_h - 1)
+        spans_all = (cy <= 1) and ((cy + ch) >= strip_h - 1)
+        touches_far = ((cx + cw) >= strip_w - 1) if side == 'right' else (cx <= 1)
+
+        is_border = (
+            touches_top
+            or touches_bot
+            or spans_all
+            or (ch >= h * 1.05)
+            or (touches_far and (ch >= h * 0.48 or (cw >= 4 and ch >= h * 0.35)))
+        )
+        if not is_border:
+            continue
+
+        comp_band = (labels[band_y0:band_y1, :] == i)
+        _, xs_b = np.where(comp_band)
+        if len(xs_b) == 0:
+            continue
+        if side == 'right':
+            dist_from_edge = float(xs_b.min())
+        else:
+            dist_from_edge = float((strip_w - 1) - xs_b.max())
+        clamped = min(clamped, max(0.0, dist_from_edge - 2.0))
+
+    return clamped
+
+
 def _pad_line_crop_quad(box, img_w, img_h, all_boxes=(),
-                        pad_right_ratio=0.16, pad_left_ratio=0.12,
+                        pad_right_ratio=0.16, pad_left_ratio=0.04,
                         min_pad_right=10.0, max_pad_right=16.0,
-                        min_pad_left=6.0, max_pad_left=12.0):
+                        min_pad_left=0.0, max_pad_left=2.0,
+                        img=None):
     """Expand a detected text quad along its reading axis before recognition cropping.
 
     Preserves trailing punctuation such as '...', '…', '~', '?', '!' without
-    mutating the original detection polygon or crossing adjacent text boxes.
+    mutating the original detection polygon, bleeding into adjacent word boxes
+    on the same line, or crossing dark bubble borders / speech tails.
     """
     pts = np.asarray(box, dtype=np.float32).reshape(4, 2).copy()
     if img_w <= 1 or img_h <= 1:
@@ -962,15 +1070,56 @@ def _pad_line_crop_quad(box, img_w, img_h, all_boxes=(),
     if w < 1.0 or h < 1.0:
         return pts
 
-    # Vertical text line: pad gently along the vertical reading axis instead of horizontally.
-    if h >= w * 1.5:
+    x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+    x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+
+    # Vertical text line: pad gently along the vertical reading axis instead of horizontally
+    # (unless this narrow box sits inline next to horizontal neighbors on the same row).
+    is_vertical_col = (h >= w * 1.5)
+    if is_vertical_col and all_boxes is not None:
+        for other in all_boxes:
+            o = np.asarray(other, dtype=np.float32).reshape(4, 2)
+            if np.allclose(o, pts, atol=1.0):
+                continue
+            ox0, oy0 = float(o[:, 0].min()), float(o[:, 1].min())
+            ox1, oy1 = float(o[:, 0].max()), float(o[:, 1].max())
+            oh = max(1.0, oy1 - oy0)
+            ov_y = min(y1, oy1) - max(y0, oy0)
+            if ov_y > 0.35 * min(h, oh) and max(ox0 - x1, x0 - ox1) < 1.5 * h:
+                is_vertical_col = False
+                break
+    if is_vertical_col:
         v_axis = left_vec + right_vec
         v_norm = float(np.linalg.norm(v_axis))
         if v_norm < 1e-3:
             return pts
         v = v_axis / v_norm
         pad_bot = float(np.clip(max(w * pad_right_ratio, min(min_pad_right, w * 0.45)), 2.0, max_pad_right))
-        pad_top = float(np.clip(max(w * pad_left_ratio, min(min_pad_left, w * 0.30)), 2.0, max_pad_left))
+        pad_top = float(np.clip(w * pad_left_ratio, min_pad_left, max_pad_left))
+        cy = 0.5 * (y0 + y1)
+        for other in (() if all_boxes is None else all_boxes):
+            o = np.asarray(other, dtype=np.float32).reshape(4, 2)
+            if np.allclose(o, pts, atol=1.0):
+                continue
+            ox0, oy0 = float(o[:, 0].min()), float(o[:, 1].min())
+            ox1, oy1 = float(o[:, 0].max()), float(o[:, 1].max())
+            ow = max(1.0, ox1 - ox0)
+            ov_x = min(x1, ox1) - max(x0, ox0)
+            if ov_x <= 0.35 * min(w, ow):
+                continue
+            ocy = 0.5 * (oy0 + oy1)
+            if ocy > cy and oy1 > y1:
+                gap_b = oy0 - y1
+                if gap_b < 1.5 * w:
+                    pad_bot = 0.0
+                else:
+                    pad_bot = min(pad_bot, gap_b * 0.45)
+            elif ocy < cy and oy0 < y0:
+                gap_t = y0 - oy1
+                if gap_t < 1.5 * w:
+                    pad_top = 0.0
+                else:
+                    pad_top = min(pad_top, gap_t * 0.45)
         pts[0] = pts[0] - v * pad_top
         pts[1] = pts[1] - v * pad_top
         pts[2] = pts[2] + v * pad_bot
@@ -985,11 +1134,11 @@ def _pad_line_crop_quad(box, img_w, img_h, all_boxes=(),
         return pts
     u = axis / norm
     pad_r = float(np.clip(max(h * pad_right_ratio, min(min_pad_right, h * 0.55)), 2.0, max_pad_right))
-    pad_l = float(np.clip(max(h * pad_left_ratio, min(min_pad_left, h * 0.35)), 2.0, max_pad_left))
+    pad_l = float(np.clip(h * pad_left_ratio, min_pad_left, max_pad_left))
 
-    # Avoid bleeding into neighboring boxes on the same horizontal row.
-    x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
-    x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+    # Check all other boxes on the same horizontal line (Y overlap > 35%).
+    # Never expand into or toward a close neighboring word box (gap < 1.5x line height).
+    cx = 0.5 * (x0 + x1)
     for other in (() if all_boxes is None else all_boxes):
         o = np.asarray(other, dtype=np.float32).reshape(4, 2)
         if np.allclose(o, pts, atol=1.0):
@@ -1000,12 +1149,36 @@ def _pad_line_crop_quad(box, img_w, img_h, all_boxes=(),
         ov_y = min(y1, oy1) - max(y0, oy0)
         if ov_y <= 0.35 * min(h, oh):
             continue
-        if ox0 >= x1 - 2.0:
-            gap = max(0.0, ox0 - x1)
-            pad_r = min(pad_r, gap * 0.45)
-        elif ox1 <= x0 + 2.0:
-            gap = max(0.0, x0 - ox1)
-            pad_l = min(pad_l, gap * 0.45)
+        ocx = 0.5 * (ox0 + ox1)
+        if ocx > cx and ox1 > x1:
+            gap_r = ox0 - x1
+            if gap_r < 1.5 * h:
+                pad_r = 0.0
+            else:
+                pad_r = min(pad_r, gap_r * 0.45)
+        elif ocx < cx and ox0 < x0:
+            gap_l = x0 - ox1
+            if gap_l < 1.5 * h:
+                pad_l = 0.0
+            else:
+                pad_l = min(pad_l, gap_l * 0.45)
+
+    # Stop before dark bubble borders / speech tails ('V', ')', '|') when image is available.
+    if img is not None and abs(float(u[1])) < 0.35:
+        if pad_r > 0.0:
+            rx = max(float(pts[1, 0]), float(pts[2, 0]))
+            ry0 = min(float(pts[1, 1]), float(pts[2, 1]))
+            ry1 = max(float(pts[1, 1]), float(pts[2, 1]))
+            pad_r = _clamp_pad_before_border(
+                img, x0, y0, x1, y1, rx, ry0, ry1, pad_r, h, side='right'
+            )
+        if pad_l > 0.0:
+            lx = min(float(pts[0, 0]), float(pts[3, 0]))
+            ly0 = min(float(pts[0, 1]), float(pts[3, 1]))
+            ly1 = max(float(pts[0, 1]), float(pts[3, 1]))
+            pad_l = _clamp_pad_before_border(
+                img, x0, y0, x1, y1, lx, ly0, ly1, pad_l, h, side='left'
+            )
 
     pts[1] = pts[1] + u * pad_r
     pts[2] = pts[2] + u * pad_r
@@ -1028,7 +1201,7 @@ def _install_padded_line_cropper(reader):
         img_h, img_w = img.shape[:2]
         crops = []
         for box in det_boxes:
-            padded = _pad_line_crop_quad(box, img_w, img_h, all_boxes=det_boxes)
+            padded = _pad_line_crop_quad(box, img_w, img_h, all_boxes=det_boxes, img=img)
             crops.append(get_rotate_crop_image(img, padded))
         return crops
 
@@ -1347,7 +1520,7 @@ class RapidEngine:
             'Det.limit_side_len': 1280,
             'Det.thresh': 0.28,
             'Det.box_thresh': 0.42,
-            'Det.unclip_ratio': 1.85,
+            'Det.unclip_ratio': 1.55,
             'Det.use_dilation': True,
             'Rec.engine_type': EngineType.ONNXRUNTIME,
             'Rec.lang_type': language,
@@ -1362,7 +1535,7 @@ class RapidEngine:
         if det_op is not None and hasattr(det_op, 'min_size'):
             det_op.min_size = 2
         _install_padded_line_cropper(self.reader)
-        self.signature = f'rapid:{package_version("rapidocr")}:{package_version("onnxruntime")}:{lang}:ppv5-mobile:max1280:no-cls:v3-punct'
+        self.signature = f'rapid:{package_version("rapidocr")}:{package_version("onnxruntime")}:{lang}:ppv5-mobile:max1280:no-cls:v4-punct'
 
     def read(self, image):
         result = self.reader(image.convert('RGB'), use_det=True, use_cls=False, use_rec=True)

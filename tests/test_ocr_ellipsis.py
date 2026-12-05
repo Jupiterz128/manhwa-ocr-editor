@@ -113,22 +113,23 @@ class RapidConfigAndCropPaddingTests(unittest.TestCase):
             eng = m.RapidEngine('ko+en')
 
         params = captured[0]['params']
-        self.assertGreaterEqual(params['Det.unclip_ratio'], 1.8)
+        self.assertGreaterEqual(params['Det.unclip_ratio'], 1.5)
+        self.assertLessEqual(params['Det.unclip_ratio'], 1.65)
         self.assertLessEqual(params['Det.box_thresh'], 0.45)
         self.assertTrue(params['Det.use_dilation'])
         self.assertEqual(eng.reader.text_det.postprocess_op.min_size, 2)
-        self.assertIn('v3-punct', eng.signature)
+        self.assertIn('v4-punct', eng.signature)
 
     def test_pad_line_crop_quad_expands_horizontally_and_clamps(self):
         box = np.array([[50, 40], [160, 40], [160, 74], [50, 74]], dtype=np.float32)
         padded = m._pad_line_crop_quad(box, img_w=240, img_h=120)
         # Original box must not be mutated.
         self.assertEqual(float(box[1, 0]), 160.0)
-        # Right expanded by ~10-16px, left expanded by ~6-12px.
+        # Rightmost/isolated box expands right by ~10-16px, left padding stays minimal (0-2px).
         self.assertGreaterEqual(float(padded[1, 0]) - 160.0, 8.0)
         self.assertLessEqual(float(padded[1, 0]) - 160.0, 16.5)
-        self.assertGreaterEqual(50.0 - float(padded[0, 0]), 4.0)
-        self.assertLessEqual(50.0 - float(padded[0, 0]), 12.5)
+        self.assertGreaterEqual(50.0 - float(padded[0, 0]), 0.0)
+        self.assertLessEqual(50.0 - float(padded[0, 0]), 2.0)
 
         # Clamped strictly inside image boundary.
         near_edge = np.array([[2, 10], [235, 10], [235, 44], [2, 44]], dtype=np.float32)
@@ -136,10 +137,33 @@ class RapidConfigAndCropPaddingTests(unittest.TestCase):
         self.assertGreaterEqual(float(clamped[:, 0].min()), 0.0)
         self.assertLessEqual(float(clamped[:, 0].max()), 239.0)
 
-        # Does not cross adjacent box on the same horizontal row.
+        # Close right neighbor on the same horizontal row (< 1.5x line height) forbids ANY right expansion.
         right_neighbor = np.array([[166, 40], [220, 40], [220, 74], [166, 74]], dtype=np.float32)
-        no_overlap = m._pad_line_crop_quad(box, img_w=240, img_h=120, all_boxes=[box, right_neighbor])
-        self.assertLess(float(no_overlap[1, 0]), 166.0)
+        no_right_pad = m._pad_line_crop_quad(box, img_w=240, img_h=120, all_boxes=[box, right_neighbor])
+        self.assertAlmostEqual(float(no_right_pad[1, 0]), 160.0, places=3)
+        self.assertAlmostEqual(float(no_right_pad[2, 0]), 160.0, places=3)
+        # And the right neighbor forbids ANY left expansion into the left box, while still expanding right.
+        right_word_pad = m._pad_line_crop_quad(right_neighbor, img_w=240, img_h=120, all_boxes=[box, right_neighbor])
+        self.assertAlmostEqual(float(right_word_pad[0, 0]), 166.0, places=3)
+        self.assertGreaterEqual(float(right_word_pad[1, 0]) - 220.0, 8.0)
+
+        # Even slightly overlapping adjacent boxes (e.g. from DBNet unclip) must NOT expand into each other.
+        overlap_neighbor = np.array([[156, 40], [220, 40], [220, 74], [156, 74]], dtype=np.float32)
+        no_overlap_r = m._pad_line_crop_quad(box, img_w=240, img_h=120, all_boxes=[box, overlap_neighbor])
+        no_overlap_l = m._pad_line_crop_quad(overlap_neighbor, img_w=240, img_h=120, all_boxes=[box, overlap_neighbor])
+        self.assertAlmostEqual(float(no_overlap_r[1, 0]), 160.0, places=3)
+        self.assertAlmostEqual(float(no_overlap_l[0, 0]), 156.0, places=3)
+
+        # Distant box on the same Y band (another bubble >= 1.5x line height away) still allows right expansion.
+        far_bubble = np.array([[260, 40], [340, 40], [340, 74], [260, 74]], dtype=np.float32)
+        far_pad = m._pad_line_crop_quad(box, img_w=400, img_h=120, all_boxes=[box, far_bubble])
+        self.assertGreaterEqual(float(far_pad[1, 0]) - 160.0, 8.0)
+
+        # Dark bubble outline / V-tail / vertical border stops right padding before the dark stroke.
+        canvas = np.full((120, 240, 3), 255, dtype=np.uint8)
+        canvas[20:100, 165:169] = 0  # black bubble border 5px right of box
+        border_safe = m._pad_line_crop_quad(box, img_w=240, img_h=120, all_boxes=[box], img=canvas)
+        self.assertLessEqual(float(border_safe[1, 0]), 163.5)
 
         # Vertical CJK column pads vertically rather than horizontally.
         vert = np.array([[80, 20], [105, 20], [105, 150], [80, 150]], dtype=np.float32)
@@ -449,7 +473,7 @@ class TrailingEllipsisDetectorTests(unittest.TestCase):
             'Det.model_type': ModelType.SMALL,
             'Det.thresh': 0.28,
             'Det.box_thresh': 0.42,
-            'Det.unclip_ratio': 1.85,
+            'Det.unclip_ratio': 1.55,
             'Det.use_dilation': True,
             'Rec.ocr_version': OCRVersion.PPOCRV6,
             'Rec.model_type': ModelType.SMALL,
@@ -467,6 +491,94 @@ class TrailingEllipsisDetectorTests(unittest.TestCase):
             res = reader(im, use_det=True, use_cls=False, use_rec=True)
             joined = m.join_lines(res.txts or [])
             self.assertEqual(joined, sample, f'Expected {sample!r}, got {joined!r}')
+
+    def test_english_multibox_line_and_dark_bubble_tail_no_duplicate_chars(self):
+        """Multi-box English lines with close word spacing and a dark V-tail/border must not duplicate letters."""
+        try:
+            import rapidocr
+            from rapidocr import ModelType, OCRVersion, RapidOCR
+        except ImportError:
+            self.skipTest('rapidocr not installed')
+        mroot = Path(rapidocr.__file__).parent / 'models'
+        if not (mroot / 'PP-OCRv6_det_small.onnx').is_file() or not (mroot / 'PP-OCRv6_rec_small.onnx').is_file():
+            self.skipTest('bundled PP-OCRv6 rapidocr models not available locally')
+
+        font = _find_font(('arialbd.ttf', 'arial.ttf'), 26)
+        reader = RapidOCR(params={
+            'Global.model_root_dir': str(mroot),
+            'Global.use_cls': False,
+            'Global.log_level': 'warning',
+            'Global.text_score': 0.45,
+            'Det.ocr_version': OCRVersion.PPOCRV6,
+            'Det.model_type': ModelType.SMALL,
+            'Det.thresh': 0.28,
+            'Det.box_thresh': 0.42,
+            'Det.unclip_ratio': 1.55,
+            'Det.use_dilation': True,
+            'Rec.ocr_version': OCRVersion.PPOCRV6,
+            'Rec.model_type': ModelType.SMALL,
+        })
+        m._install_padded_line_cropper(reader)
+
+        # Case 1: Multiple adjacent boxes on the same horizontal row (including slight unclip overlap)
+        # plus a black V-shaped bubble tail immediately right of 'STEPMOM?'.
+        im = Image.new('RGB', (560, 260), (130, 130, 130))
+        d = ImageDraw.Draw(im)
+        d.ellipse((16, 16, 515, 240), fill=(255, 255, 255), outline=(0, 0, 0), width=4)
+
+        def _draw_row(segments, x_start, y, word_gap=7, unclip_px=4):
+            x = x_start
+            row_boxes = []
+            for seg in segments:
+                bbox = d.textbbox((x, y), seg, font=font)
+                d.text((x, y), seg, fill=(0, 0, 0), font=font)
+                x0, y0, x1, y1 = bbox
+                row_boxes.append(np.array(
+                    [[x0 - unclip_px, y0 - 2], [x1 + unclip_px, y0 - 2],
+                     [x1 + unclip_px, y1 + 2], [x0 - unclip_px, y1 + 2]],
+                    dtype=np.float32,
+                ))
+                x = x1 + word_gap
+            return row_boxes
+
+        r1 = _draw_row(['DID YOU', 'PLAY'], 135, 52, word_gap=7, unclip_px=4)
+        r2 = _draw_row(['WITH YOURSELF', 'WHILE'], 68, 102, word_gap=7, unclip_px=4)
+        r3 = _draw_row(['I WAS BANGING', 'STEPMOM?'], 55, 152, word_gap=7, unclip_px=2)
+
+        # Draw a dark V-shaped speech bubble tail 4px to the right of 'STEPMOM?'
+        sx1 = int(r3[-1][1][0])
+        sy0, sy1 = int(r3[-1][0][1]), int(r3[-1][2][1])
+        d.line([(sx1 + 4, sy0 - 12), (sx1 + 9, sy1 - 2), (sx1 + 14, sy0 - 12)], fill=(0, 0, 0), width=3)
+
+        all_boxes = np.array(r1 + r2 + r3, dtype=np.float32)
+        arr_bgr = np.asarray(im)[:, :, ::-1].copy()
+
+        # Verify geometry: non-rightmost boxes never expand right; right-side box stops before the V-tail.
+        for row in (r1, r2, r3):
+            left_pad = m._pad_line_crop_quad(row[0], im.width, im.height, all_boxes=all_boxes, img=arr_bgr)
+            right_pad = m._pad_line_crop_quad(row[1], im.width, im.height, all_boxes=all_boxes, img=arr_bgr)
+            self.assertAlmostEqual(float(left_pad[1, 0]), float(row[0][1, 0]), places=3)
+            self.assertAlmostEqual(float(right_pad[0, 0]), float(row[1][0, 0]), places=3)
+        stepmom_pad = m._pad_line_crop_quad(r3[-1], im.width, im.height, all_boxes=all_boxes, img=arr_bgr)
+        self.assertLess(float(stepmom_pad[1, 0]), float(sx1 + 4))
+
+        crops = reader.crop_text_regions(arr_bgr, all_boxes)
+        rec = reader.text_rec(SimpleNamespace(img=crops, return_word_box=False))
+        joined = m.join_lines(rec.txts or [])
+        self.assertEqual(joined, 'DID YOU PLAY WITH YOURSELF WHILE I WAS BANGING STEPMOM?')
+
+        # Case 2: Full det + padded cropper + rec on a tight dark-outlined English bubble.
+        im_full = Image.new('RGB', (560, 260), (140, 140, 140))
+        df = ImageDraw.Draw(im_full)
+        df.ellipse((20, 20, 490, 240), fill=(255, 255, 255), outline=(0, 0, 0), width=4)
+        df.text((135, 52), 'DID YOU PLAY', fill=(0, 0, 0), font=font)
+        df.text((70, 102), 'WITH YOURSELF WHILE', fill=(0, 0, 0), font=font)
+        df.text((62, 152), 'I WAS BANGING STEPMOM?', fill=(0, 0, 0), font=font)
+        res_full = reader(im_full, use_det=True, use_cls=False, use_rec=True)
+        self.assertEqual(
+            m.join_lines(res_full.txts or []),
+            'DID YOU PLAY WITH YOURSELF WHILE I WAS BANGING STEPMOM?',
+        )
 
 
 if __name__ == '__main__':
