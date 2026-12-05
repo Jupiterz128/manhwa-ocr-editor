@@ -466,6 +466,7 @@ class Bubble:
     frame_type_locked: bool = False
     detected_frame_type: str = ''
     manual_font: bool = False
+    visual_center: list = field(default_factory=list)
 
 
 def normalize_image_overlay(raw, base_dir=None):

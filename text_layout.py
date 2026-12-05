@@ -1838,29 +1838,265 @@ def largest_rectangle(mask):
     return best[1]
 
 
-def pole_of_inaccessibility(mask):
-    binary=(mask>0).astype(np.uint8)
+def _distance_core_centroid(mask, core_ratio=0.75):
+    """Weighted centroid of the deepest inscribed core (dist >= core_ratio * max_dist).
+
+    Ignores thin speech tails, asymmetric shout spikes, and crooked bubble walls
+    while staying smoothly centered across flat interior plateaus.
+    """
+    binary = (mask > 0).astype(np.uint8)
     if not np.any(binary):
-        return mask.shape[1]//2,mask.shape[0]//2,0.0
-    distance=cv2.distanceTransform(np.pad(binary,1),cv2.DIST_L2,5)[1:-1,1:-1]
-    r_max=float(distance.max())
-    if r_max<=1.0:
-        ys,xs=np.nonzero(binary)
-        return int(round(float(xs.mean()))),int(round(float(ys.mean()))),r_max
-    peak_y,peak_x=np.unravel_index(int(np.argmax(distance)),distance.shape)
-    core_mask=(distance>=r_max*.55).astype(np.uint8)
-    n,labels=cv2.connectedComponents(core_mask)
-    peak_label=int(labels[peak_y,peak_x])
-    lobe=(labels==peak_label) if peak_label>0 else (distance>=r_max*.55)
-    weight=np.where(lobe,np.maximum(0.0,distance-r_max*.45)**3,0.0)
-    if not np.any(weight):
-        return int(peak_x),int(peak_y),r_max
-    yy,xx=np.indices(mask.shape)
-    cx=int(round(float((xx*weight).sum()/weight.sum())))
-    cy=int(round(float((yy*weight).sum()/weight.sum())))
-    if not binary[cy,cx]:
-        return int(peak_x),int(peak_y),r_max
-    return cx,cy,r_max
+        return mask.shape[1] / 2.0, mask.shape[0] / 2.0, 0.0
+    distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    r_max = float(distance.max())
+    if r_max <= 1.0:
+        ys, xs = np.nonzero(binary)
+        return float(xs.mean()), float(ys.mean()), r_max
+    peak_y, peak_x = np.unravel_index(int(np.argmax(distance)), distance.shape)
+    core_mask = (distance >= r_max * float(core_ratio)).astype(np.uint8)
+    _, labels = cv2.connectedComponents(core_mask)
+    peak_label = int(labels[peak_y, peak_x])
+    lobe = (labels == peak_label) if peak_label > 0 else (core_mask > 0)
+    weight = np.where(lobe, distance, 0.0).astype(np.float64)
+    w_sum = float(weight.sum())
+    if w_sum <= 1e-6:
+        return float(peak_x), float(peak_y), r_max
+    yy, xx = np.indices(mask.shape)
+    cx = float((xx * weight).sum() / w_sum)
+    cy = float((yy * weight).sum() / w_sum)
+    ix = int(np.clip(round(cx), 0, mask.shape[1] - 1))
+    iy = int(np.clip(round(cy), 0, mask.shape[0] - 1))
+    if not binary[iy, ix]:
+        return float(peak_x), float(peak_y), r_max
+    return cx, cy, r_max
+
+
+def pole_of_inaccessibility(mask):
+    cx, cy, r_max = _distance_core_centroid(mask, core_ratio=0.75)
+    return int(round(cx)), int(round(cy)), r_max
+
+
+def _extract_clean_bubble_mask(clean_img, bubble_box, *, seg_mask=None, use_segmenter=True):
+    """Extract an enclosed bubble interior mask on a clean/inpainted image.
+
+    Supports both an explicit / YOLO segment mask and multi-seed flood-fill
+    around `bubble_box`. Returns `(rbox, mask_uint8)` or `None` when the
+    region is unenclosed (e.g. floating text over open background).
+    """
+    W, H = clean_img.size
+    bx0, by0, bx1, by1 = [float(v) for v in bubble_box]
+    bw, bh = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
+    box_area = bw * bh
+
+    if seg_mask is not None:
+        if isinstance(seg_mask, tuple) and len(seg_mask) == 2:
+            rbox, raw_m = seg_mask
+            m_u8 = (np.asarray(raw_m) > 0).astype(np.uint8) * 255
+            if np.count_nonzero(m_u8) >= max(40, int(box_area * 0.08)):
+                return list(rbox), m_u8
+        else:
+            arr_m = (np.asarray(seg_mask) > 0).astype(np.uint8) * 255
+            if arr_m.ndim == 2 and arr_m.shape[0] == H and arr_m.shape[1] == W:
+                if np.count_nonzero(arr_m) >= max(40, int(box_area * 0.08)):
+                    return [0, 0, W, H], arr_m
+
+    if use_segmenter:
+        seg_out = BUBBLE_SEGMENTER.segment_bubble(clean_img, bubble_box, margin=2)
+        if seg_out is not None:
+            rbox, safe = seg_out
+            if np.count_nonzero(safe) >= max(40, int(box_area * 0.12)):
+                return list(rbox), (safe > 0).astype(np.uint8) * 255
+
+    # Multi-seed flood-fill on clean image around bubble_box (handles tails, spikes, skewed outlines).
+    pad1 = max(48, min(260, int(round(max(bw, bh) * 0.65))))
+    pad2 = max(120, min(420, int(round(max(bw, bh) * 1.35))))
+    pads = (pad1, pad2) if pad2 > pad1 else (pad1,)
+    close_k = np.ones((3, 3), np.uint8)
+    ring_k = np.ones((7, 7), np.uint8)
+
+    for pad in pads:
+        rbox = bounded_box(bubble_box, clean_img.size, pad)
+        rw, rh = rbox[2] - rbox[0], rbox[3] - rbox[1]
+        if rw < 12 or rh < 12:
+            return None
+        rgb = np.asarray(clean_img.crop(rbox).convert('RGB'), dtype=np.float32)
+        lx0 = max(0, min(rw - 1, int(round(bx0 - rbox[0]))))
+        ly0 = max(0, min(rh - 1, int(round(by0 - rbox[1]))))
+        lx1 = max(lx0 + 1, min(rw, int(round(bx1 - rbox[0]))))
+        ly1 = max(ly0 + 1, min(rh, int(round(by1 - rbox[1]))))
+        lcx = int(np.clip(round((lx0 + lx1) * 0.5), 0, rw - 1))
+        lcy = int(np.clip(round((ly0 + ly1) * 0.5), 0, rh - 1))
+
+        # Candidate seeds: center first, then a 5x5 grid inside bubble_box so even an extreme tail
+        # pulling bbox center outside the oval still finds the enclosed main chamber.
+        xs = np.linspace(lx0 + max(2, int((lx1 - lx0) * 0.15)), max(lx0 + 2, lx1 - max(2, int((lx1 - lx0) * 0.15))), 5)
+        ys = np.linspace(ly0 + max(2, int((ly1 - ly0) * 0.15)), max(ly0 + 2, ly1 - max(2, int((ly1 - ly0) * 0.15))), 5)
+        seeds = [(lcx, lcy)]
+        for sy in ys:
+            for sx in xs:
+                pt = (int(np.clip(round(sx), 0, rw - 1)), int(np.clip(round(sy), 0, rh - 1)))
+                if pt != (lcx, lcy):
+                    seeds.append(pt)
+
+        best = None  # (score_radius, mask_u8)
+        for tol in (28.0, 42.0):
+            visited = np.zeros((rh, rw), dtype=np.uint8)
+            for sx, sy in seeds:
+                if visited[sy, sx]:
+                    continue
+                seed_rgb = rgb[sy, sx]
+                dist_bg = np.linalg.norm(rgb - seed_rgb, axis=2)
+                barrier = (dist_bg > tol).astype(np.uint8)
+                barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, close_k)
+                free = (barrier == 0).astype(np.uint8)
+                if not free[sy, sx]:
+                    continue
+                ff = free.copy()
+                count, _, _, (fx, fy, fw, fh) = cv2.floodFill(ff, None, (sx, sy), 2)
+                comp = (ff == 2)
+                visited[comp] = 1
+
+                # Reject components that leak to any non-page-edge ROI border (open/floating bg).
+                touches_l = (fx <= 0)
+                touches_r = (fx + fw >= rw)
+                touches_t = (fy <= 0)
+                touches_b = (fy + fh >= rh)
+                leaked_non_edge = (
+                    (rbox[0] > 0 and touches_l)
+                    or (rbox[2] < W and touches_r)
+                    or (rbox[1] > 0 and touches_t)
+                    or (rbox[3] < H and touches_b)
+                )
+                if leaked_non_edge or (int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b) >= 3):
+                    continue
+                if count > rw * rh * 0.85 or count > max(box_area * 5.0, rw * rh * 0.85):
+                    continue
+
+                comp_u8 = comp.astype(np.uint8) * 255
+                # Fill interior holes (e.g. residual specks or uncleaned text strokes).
+                contours, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    continue
+                filled = np.zeros((rh, rw), dtype=np.uint8)
+                main_c = max(contours, key=cv2.contourArea)
+                cv2.drawContours(filled, [main_c], -1, 255, cv2.FILLED)
+
+                overlap_in_box = int(np.count_nonzero(filled[ly0:ly1, lx0:lx1]))
+                if overlap_in_box < max(80, int(box_area * 0.14)):
+                    continue
+
+                # Verify genuine enclosing contrast on the outer perimeter ring.
+                ring = cv2.dilate(filled, ring_k) & (~filled)
+                if not np.any(ring):
+                    continue
+                ring_dist = float(np.median(dist_bg[ring > 0]))
+                if ring_dist < 24.0:
+                    continue
+
+                dmap = cv2.distanceTransform(np.pad((filled > 0).astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+                r_max = float(dmap.max())
+                if r_max < 4.0:
+                    continue
+                # Prefer the enclosed region with the largest inscribed core overlapping bubble_box.
+                score = r_max * (0.65 + 0.35 * min(1.0, overlap_in_box / max(1.0, box_area)))
+                if best is None or score > best[0]:
+                    best = (score, filled)
+                # Fast exit when the primary center seed already found a clean bubble interior.
+                if (sx, sy) == (lcx, lcy) and overlap_in_box >= box_area * 0.25:
+                    return list(rbox), filled
+            if best is not None:
+                return list(rbox), best[1]
+    return None
+
+
+def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior_region=None,
+                                 seg_mask=None, use_segmenter=True):
+    """Compute the true visual center [cx, cy] of a speech bubble on a clean/inpainted image.
+
+    Extracts the enclosed bubble interior mask (supporting YOLO/segment masks and
+    clean-image flood-fill), runs `cv2.distanceTransform`, and computes the
+    distance-weighted centroid of the core (`dist >= 0.75 * max_dist`).
+    For floating/borderless text, safely falls back to the geometric center of `bubble.box`.
+    """
+    box = getattr(bubble, 'box', None) if not isinstance(bubble, dict) else bubble.get('box')
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return [0.0, 0.0]
+    bx0, by0, bx1, by1 = [float(v) for v in box]
+    fallback = [round((bx0 + bx1) / 2.0, 2), round((by0 + by1) / 2.0, 2)]
+    if clean_img is None or bx1 <= bx0 or by1 <= by0:
+        return fallback
+
+    frame_type = (
+        str(getattr(bubble, 'frame_type', '') or '')
+        if not isinstance(bubble, dict)
+        else str(bubble.get('frame_type', '') or '')
+    ).strip().lower()
+    frame_locked = (
+        bool(getattr(bubble, 'frame_type_locked', False))
+        if not isinstance(bubble, dict)
+        else bool(bubble.get('frame_type_locked', False))
+    )
+    if frame_type == 'floating' and frame_locked:
+        return fallback
+
+    rbox = None
+    mask = None
+    if interior_region is not None:
+        ir_box, ir_safe, ir_found = interior_region
+        if ir_found and ir_safe is not None and np.count_nonzero(ir_safe) >= 64:
+            rbox, mask = list(ir_box), (ir_safe > 0).astype(np.uint8) * 255
+
+    if mask is None:
+        extracted = _extract_clean_bubble_mask(
+            clean_img, [bx0, by0, bx1, by1], seg_mask=seg_mask, use_segmenter=use_segmenter
+        )
+        if extracted is not None:
+            rbox, mask = extracted
+
+    if mask is None or rbox is None or not np.any(mask):
+        return fallback
+
+    anchor_local = ((bx0 + bx1) * 0.5 - rbox[0], (by0 + by1) * 0.5 - rbox[1])
+    if 0 <= int(round(anchor_local[1])) < mask.shape[0] and 0 <= int(round(anchor_local[0])) < mask.shape[1]:
+        if mask[int(round(anchor_local[1])), int(round(anchor_local[0]))] > 0:
+            mask = _anchor_lobe(mask, anchor_local)
+
+    if page_bubbles:
+        yy, xx = np.indices(mask.shape)
+        gx = xx + rbox[0]
+        gy = yy + rbox[1]
+        cx_b, cy_b = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+        bid = getattr(bubble, 'id', None) if not isinstance(bubble, dict) else bubble.get('id')
+        interior_ref = mask
+        for other in page_bubbles:
+            oid = getattr(other, 'id', None) if not isinstance(other, dict) else other.get('id')
+            if bid is not None and oid == bid:
+                continue
+            obox = getattr(other, 'box', None) if not isinstance(other, dict) else other.get('box')
+            if not obox or len(obox) != 4:
+                continue
+            ox, oy = (float(obox[0]) + float(obox[2])) * 0.5, (float(obox[1]) + float(obox[3])) * 0.5
+            ix, iy = int(round(ox - rbox[0])), int(round(oy - rbox[1]))
+            if not (0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and interior_ref[iy, ix]):
+                continue
+            dx, dy = ox - cx_b, oy - cy_b
+            d_len = float(np.hypot(dx, dy))
+            if d_len < 1.0:
+                continue
+            if mask is interior_ref:
+                mask = interior_ref.copy()
+            gap = min(4.0, d_len * 0.06)
+            mask[(gx - (cx_b + ox) * 0.5) * dx + (gy - (cy_b + oy) * 0.5) * dy >= -gap * d_len] = 0
+
+    if not np.any(mask):
+        return fallback
+
+    cx_local, cy_local, r_max = _distance_core_centroid(mask, core_ratio=0.75)
+    if r_max <= 1.0:
+        return fallback
+    cx_abs = float(np.clip(rbox[0] + cx_local, 0.0, float(clean_img.width)))
+    cy_abs = float(np.clip(rbox[1] + cy_local, 0.0, float(clean_img.height)))
+    return [round(cx_abs, 2), round(cy_abs, 2)]
 
 
 def centered_rectangle(mask,alternatives=False):
@@ -2354,7 +2590,7 @@ def _tile_fits_safe_mask(tile,safe_mask,safe_origin,center_x,center_y):
 
 def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,
                 *, original=None, cleaned=None, auto_stroke=False, auto_gradient=False, page_bubbles=(), interior_region=None, preferred_size=0,
-                prefer_single_line=False, editor_width=0):
+                prefer_single_line=False, editor_width=0, visual_center=None):
     from text_style_sampler import effects, sample_style
     previous = getattr(bubble, 'text_layer', None) or {}
     pref_sz = float(preferred_size or 0)
@@ -2362,7 +2598,7 @@ def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,
         pref_sz = float(previous.get('psd_font_size') or previous.get('font_size') or 0)
     geometry = original if original is not None else image
     layer = _position_text(geometry,bubble,translation,font_choice,custom_size,custom_width,text_offset,custom_rotation,page_bubbles,interior_region,
-                           preferred_size=pref_sz,prefer_single_line=prefer_single_line,editor_width=editor_width)
+                           preferred_size=pref_sz,prefer_single_line=prefer_single_line,editor_width=editor_width,visual_center=visual_center)
     if geometry is not image:
         layer['color'] = _sample_text_color(image,layer['box'])
     style = effects(previous)
@@ -2381,7 +2617,7 @@ def layout_text(image,bubble,translation=None,font_choice=None,custom_size=None,
     return layer
 
 
-def _position_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,page_bubbles=(),interior_region=None,preferred_size=0,prefer_single_line=False,editor_width=0):
+def _position_text(image,bubble,translation=None,font_choice=None,custom_size=None,custom_width=None,text_offset=None,custom_rotation=None,page_bubbles=(),interior_region=None,preferred_size=0,prefer_single_line=False,editor_width=0,visual_center=None):
     """Fit in the frame's own axes, then carry its rotation and user offset to preview and PSD."""
     chosen=normalize_font_choice(font_choice or getattr(bubble,'font_choice',None) or FONT_NAME)
     c_size=int(getattr(bubble,'custom_size',0) if custom_size is None else custom_size)
@@ -2391,7 +2627,7 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
     q=[list(p) for p in getattr(bubble,'quad',[])]
     if not valid_quad(q) or abs(quad_angle(q))<.1:
         layer=_layout_text(image,bubble,translation,font_choice=chosen,custom_size=c_size,custom_width=c_width,page_bubbles=page_bubbles,interior_region=interior_region,
-                           preferred_size=preferred_size,prefer_single_line=prefer_single_line,editor_width=editor_width)
+                           preferred_size=preferred_size,prefer_single_line=prefer_single_line,editor_width=editor_width,visual_center=visual_center)
         layer['bubble_quad']=q
         if offset:
             old_b=layer['box']
@@ -2541,7 +2777,7 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
     return best
 
 
-def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None,custom_size=0,custom_width=0,local_safe=None,local_origin=None,page_bubbles=(),interior_region=None,preferred_size=0,page_width_hint=0,prefer_single_line=False,editor_width=0):
+def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None,custom_size=0,custom_width=0,local_safe=None,local_origin=None,page_bubbles=(),interior_region=None,preferred_size=0,page_width_hint=0,prefer_single_line=False,editor_width=0,visual_center=None):
     from windows_text import TextRenderer
     raw_text=(bubble.translation if translation is None else translation).strip().replace('\r\n','\n').replace('\r','\n')
     if not raw_text:raise ValueError('กรอบนี้ยังไม่มีคำแปลไทย')
@@ -2570,8 +2806,10 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     c_size=int(custom_size or 0)
     c_width=int(custom_width or 0)
     ed_w=int(round(editor_width or 0))
-    if safe_mask is not None and np.count_nonzero(safe_mask)>=80:
-        pcx,pcy,_=pole_of_inaccessibility(safe_mask)
+    if visual_center is not None and len(visual_center)==2 and all(isinstance(v,(int,float)) and np.isfinite(v) for v in visual_center):
+        cx=float(visual_center[0]);cy=float(visual_center[1])
+    elif safe_mask is not None and np.count_nonzero(safe_mask)>=80:
+        pcx,pcy,_=_distance_core_centroid(safe_mask,core_ratio=0.75)
         cx=float(pcx+safe_origin[0]);cy=float(pcy+safe_origin[1])
     else:
         anchor=max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
@@ -2806,7 +3044,10 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                 size=max(14,size-2)
                 with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
                     tile=renderer.render(lines)
-            bx_c=(box[0]+box[2])/2.0;by_c=(box[1]+box[3])/2.0
+            if visual_center is not None and len(visual_center)==2:
+                bx_c,by_c=float(visual_center[0]),float(visual_center[1])
+            else:
+                bx_c=(box[0]+box[2])/2.0;by_c=(box[1]+box[3])/2.0
             pad_w=max(12,tile.width+6);pad_h=max(12,tile.height+6)
             box=_clamp_box_in_page([bx_c-pad_w/2.0,by_c-pad_h/2.0,bx_c+pad_w/2.0,by_c+pad_h/2.0],image.size)
 
@@ -2834,7 +3075,8 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     out={'text':'\n'.join(lines),'translation':raw_text,'box':box,'bubble_box':list(bubble.box),
          'font':info.postscript,'font_size':size,'color':color,'auto_leading':True,
          'alignment':'center','layout_version':'3.1','paragraph_style':'manga-centred',
-         'boundary_found':bool(found),'needs_review':bool(overflow_fallback or not found or size<14),**CHARACTER_STYLE}
+         'boundary_found':bool(found),'needs_review':bool(overflow_fallback or not found or size<14),
+         'visual_center':[round(float(cx),2),round(float(cy),2)],**CHARACTER_STYLE}
     if chosen!=FONT_NAME:out['font_choice']=chosen
     if chosen!=chosen_req:out['requested_font']=chosen_req
     if c_size>0:out['custom_size']=c_size

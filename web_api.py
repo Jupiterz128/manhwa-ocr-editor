@@ -44,6 +44,7 @@ from text_layout import (
     add_custom_font,
     all_font_choices,
     classify_bubble_type,
+    compute_bubble_visual_center,
     detect_and_parse_translations,
     detect_sfx_boxes,
     export_source_script,
@@ -636,9 +637,90 @@ def _has_clean_image(page):
     return bool(page.clean_patches or (cpath and Path(cpath).is_file()))
 
 
+_VISUAL_CENTER_CACHE = {}
+_MAX_VISUAL_CENTER_CACHE = 2048
+
+
+def _valid_visual_center(vc):
+    return (
+        isinstance(vc, (list, tuple))
+        and len(vc) == 2
+        and all(isinstance(v, (int, float)) and math.isfinite(v) for v in vc)
+    )
+
+
+def _ensure_page_visual_centers(page, clean_img=None, *, force=False, use_segmenter=False):
+    """Ensure every bubble on `page` has a cached `visual_center: [cx, cy]`.
+
+    Uses persisted `b.visual_center` first, then an in-memory LRU cache keyed by
+    clean-image signature + bubble geometry so repeated `state()` calls and drags
+    incur zero image processing overhead.
+    """
+    bubbles = getattr(page, 'bubbles', None) or []
+    if not bubbles:
+        return False
+    missing = [b for b in bubbles if force or not _valid_visual_center(getattr(b, 'visual_center', None))]
+    if not missing:
+        return False
+    try:
+        img_sig = _page_image_state_sig(page, 'clean') if (getattr(page, 'path', '') and Path(page.path).is_file()) else None
+    except Exception:
+        img_sig = None
+
+    still_missing = []
+    updated = False
+    if not force and img_sig is not None:
+        with _cache_lock:
+            for b in missing:
+                ck = (img_sig, b.id, tuple(round(float(v), 2) for v in b.box), str(getattr(b, 'frame_type', '') or ''))
+                hit = _VISUAL_CENTER_CACHE.get(ck)
+                if hit is not None:
+                    b.visual_center = list(hit)
+                    updated = True
+                else:
+                    still_missing.append((b, ck))
+    else:
+        still_missing = [
+            (b, (img_sig, b.id, tuple(round(float(v), 2) for v in b.box), str(getattr(b, 'frame_type', '') or '')))
+            for b in missing
+        ]
+
+    if not still_missing:
+        return updated
+
+    img = clean_img
+    if img is None and img_sig is not None:
+        try:
+            img = _page_clean_image(page)
+        except Exception:
+            img = None
+    for b, ck in still_missing:
+        if img is not None:
+            try:
+                vc = compute_bubble_visual_center(
+                    img, b, page_bubbles=bubbles, use_segmenter=use_segmenter
+                )
+            except Exception:
+                vc = [round((float(b.box[0]) + float(b.box[2])) * 0.5, 2),
+                      round((float(b.box[1]) + float(b.box[3])) * 0.5, 2)]
+        else:
+            vc = [round((float(b.box[0]) + float(b.box[2])) * 0.5, 2),
+                  round((float(b.box[1]) + float(b.box[3])) * 0.5, 2)]
+        val = [round(float(vc[0]), 2), round(float(vc[1]), 2)]
+        b.visual_center = val
+        updated = True
+        if img_sig is not None:
+            with _cache_lock:
+                _VISUAL_CENTER_CACHE[ck] = tuple(val)
+                while len(_VISUAL_CENTER_CACHE) > _MAX_VISUAL_CENTER_CACHE:
+                    _VISUAL_CENTER_CACHE.pop(next(iter(_VISUAL_CENTER_CACHE)))
+    return updated
+
+
 def summary(page):
     with Image.open(page.path) as im:
         width, height = im.size
+    _ensure_page_visual_centers(page)
     src_psd = str(getattr(page, 'source_psd_path', '') or '')
     return dict(
         id=page.id,
@@ -662,7 +744,7 @@ def summary(page):
             {
                 k: v
                 for k, v in asdict(b).items()
-                if k in ('id', 'box', 'text', 'translation', 'score', 'frame_type', 'text_layer', 'font_choice')
+                if k in ('id', 'box', 'text', 'translation', 'score', 'frame_type', 'text_layer', 'font_choice', 'visual_center')
             }
             for b in page.bubbles
         ],
@@ -2055,11 +2137,16 @@ def apply_font_preset(key: str, d: dict):
                 candidate.text_offset = []
                 candidate.custom_rotation = previous.get('custom_rotation') if is_psd_bubble else None
                 candidate.manual_font = False
+                vc = compute_bubble_visual_center(
+                    work_im, candidate, page_bubbles=anchors, interior_region=region
+                )
+                candidate.visual_center = vc
                 if candidate.translation.strip():
                     try:
                         layer = layout_text(work_im, candidate, original=raw_im, cleaned=work_im,
-                                            page_bubbles=anchors,interior_region=region,
-                                            preferred_size=psd_pref_size)
+                                            page_bubbles=anchors, interior_region=region,
+                                            preferred_size=psd_pref_size, visual_center=vc)
+                        layer['visual_center'] = vc
                         layer['editor_box'] = _default_editor_box(candidate, layer, raw_im)
                         if is_psd_bubble:
                             layer['psd_imported'] = True
@@ -2462,6 +2549,7 @@ def text_update(im, page, b, d, font_preset=None):
     if 'bubble_box' in d:
         b.box = _clip_bubble_box(d['bubble_box'], im, allow_outside=True)
         b.quad = []
+        b.visual_center = []
         if b.text_layer:
             b.text_layer['bubble_box'] = list(b.box)
             b.text_layer['bubble_quad'] = []
@@ -2904,6 +2992,8 @@ def _crop_page_in_place(key, n, pages, masks, d):
         b.box = _shift_box(b.box, -x1, -y1, round_int=True)
         if getattr(b, 'quad', None):
             b.quad = _shift_points(b.quad, -x1, -y1)
+        if _valid_visual_center(getattr(b, 'visual_center', None)):
+            b.visual_center = [round(float(b.visual_center[0]) - x1, 2), round(float(b.visual_center[1]) - y1, 2)]
         if getattr(b, 'lines', None):
             new_lines = []
             for ln in b.lines:

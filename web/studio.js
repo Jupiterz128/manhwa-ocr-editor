@@ -657,8 +657,10 @@ function selectBubble(i,additive=false){
  if(i!==id){exitInlineSelectMode();clearTextSelection()}
  if(maskEdit){
   if(maskFreehand){
+   const prevSet=new Set(getSelectedIds());
    setSingleSelection(i);
-   sidebar();inspect();draw();
+   const touched=new Set([...prevSet,i]);
+   syncSelectionVisuals(touched);
    return;
   }
   return (async()=>{
@@ -2269,7 +2271,8 @@ function startBrushMode(){
  move=false;
  compareOriginal=false;
  brushMode=true;
- if(view==='original')view='thai';
+ const hadViewChange=(view==='original');
+ if(hadViewChange)view='thai';
  document.body.classList.add('brush-editing');
  const c=$('paint'), p=page();
  if(c&&p){
@@ -2279,8 +2282,12 @@ function startBrushMode(){
  }
  bars();
  positionBrushBar();
- image();
- draw();
+ if(hadViewChange){
+  image();
+  if(!syncOverlayModeState())draw();
+ }else{
+  syncSelectionHandlesOnly();
+ }
  updateCursor(null,true);
  info('โหมด Brush (Hardness 100%) — ระบายทับภาพคลีนได้เลย · Alt+คลิก ดูดสี · [/] ปรับขนาด · B/Esc/V กลับโหมด Move','','success');
  if(pending||pendingBatch)flush().catch(()=>{});
@@ -2995,6 +3002,7 @@ function ensureInsideStrokeFilter(bid,radiusPx){
  if(!defs)return '';
  const fkey='sin_'+String(bid||'cur').replace(/[^a-zA-Z0-9_-]/g,'_');
  const r=Math.max(0.5,Math.min(100,Number(radiusPx)||1));
+ const rStr=r.toFixed(2);
  let entry=strokeFilterNodes.get(fkey);
  if(!entry){
   const NS='http://www.w3.org/2000/svg';
@@ -3007,7 +3015,7 @@ function ensureInsideStrokeFilter(bid,radiusPx){
   const morph=document.createElementNS(NS,'feMorphology');
   morph.setAttribute('in','SourceAlpha');
   morph.setAttribute('operator','erode');
-  morph.setAttribute('radius',r.toFixed(2));
+  morph.setAttribute('radius',rStr);
   morph.setAttribute('result','eroded');
   const comp=document.createElementNS(NS,'feComposite');
   comp.setAttribute('in','SourceGraphic');
@@ -3015,10 +3023,11 @@ function ensureInsideStrokeFilter(bid,radiusPx){
   comp.setAttribute('operator','out');
   flt.append(morph,comp);
   defs.append(flt);
-  entry={flt,morph};
+  entry={flt,morph,lastRadius:rStr};
   strokeFilterNodes.set(fkey,entry);
- }else{
-  entry.morph.setAttribute('radius',r.toFixed(2));
+ }else if(entry.lastRadius!==rStr){
+  entry.morph.setAttribute('radius',rStr);
+  entry.lastRadius=rStr;
  }
  return 'url(#'+fkey+')';
 }
@@ -3338,6 +3347,13 @@ function applyLabelEffects(fillLabel,strokeLabel,glowLabel,l,textMode,bid){
  const s=normalizeStroke(l?.stroke), g=l?.gradient, co=normalizeColorOverlay(l?.color_overlay), og=normalizeOuterGlow(l?.outer_glow);
  const active=textMode&&!l?.hidden;
  const baseRgb=Array.isArray(l?.color)&&l.color.length===3?l.color:[0,0,0];
+ const gKey=active&&g?.enabled?(g.style+':'+g.angle+':'+g.scale+':'+(g.reverse?1:0)+':'+JSON.stringify(g.stops||[])):'0';
+ const sKey=active&&s.enabled?(s.size+':'+s.position+':'+s.opacity+':'+s.blend_mode+':'+s.color.join(',')):'0';
+ const coKey=active&&co.enabled?(co.color+':'+co.opacity+':'+co.blend_mode):'0';
+ const ogKey=active&&og.enabled?(og.color+':'+og.size+':'+og.spread+':'+og.opacity+':'+og.blend_mode):'0';
+ const fxSig=(active?'1':'0')+'|'+zoom.toFixed(4)+'|'+baseRgb.join(',')+'|'+sKey+'|'+gKey+'|'+coKey+'|'+ogKey;
+ if(fillLabel.dataset.fxSig===fxSig)return;
+ fillLabel.dataset.fxSig=fxSig;
  fillLabel.style.zIndex='2';
  fillLabel.style.webkitTextStroke='';
  fillLabel.style.paintOrder='';
@@ -3663,6 +3679,44 @@ function syncOverlayMaskClasses(){
  syncCompareButton();
  return true;
 }
+function syncOverlayModeState(){
+ const ov=$('overlay'), p=page();
+ if(!ov||!p)return false;
+ const nodes=ov.children;
+ if(nodes.length!==p.bubbles.length)return false;
+ clearRotNear();
+ ov.querySelectorAll('.handle,.rot-zone').forEach(x=>x.remove());
+ const showText=!maskEdit&&(view==='thai'||compareOriginal);
+ const singleSel=selectedIds.size===1;
+ for(let i=0;i<nodes.length;i++){
+  const div=nodes[i], b=p.bubbles[i];
+  if(!b||div.dataset.id!==b.id)return false;
+  if(showText&&div.dataset.textRendered!=='1')return false;
+  const l=b.text_layer||{};
+  const textMode=isTextTransform(b);
+  const rect=textMode?bounds(b):b.box;
+  const [x,y,r,bt]=rect;
+  const rotDeg=textMode?(l.rotation||0):0;
+  div.classList.toggle('view-thai',showText);
+  div.classList.remove('mask-active','mask-dim');
+  if(maskEdit)div.classList.add((!maskFreehand&&b.id===id)?'mask-active':'mask-dim');
+  const isSel=isBubbleSelected(b.id);
+  div.classList.toggle('selected',isSel);
+  div.style.left=(x*zoom)+'px';
+  div.style.top=(y*zoom)+'px';
+  div.style.width=Math.max(2,(r-x)*zoom)+'px';
+  div.style.height=Math.max(2,(bt-y)*zoom)+'px';
+  div.style.transform=Math.abs(rotDeg)>=0.01?('rotate('+rotDeg+'deg)'):'';
+  const badge=div.querySelector('.badge');
+  if(badge&&showText)badge.remove();
+  if(isSel&&singleSel&&b.id===id)attachSelectionHandles(div,b);
+ }
+ syncCompareButton();
+ scheduleMaskBar();
+ scheduleTextBar();
+ updateCoordInfo();
+ return true;
+}
 function updateOverlaySelection(prevId,nextId){
  syncSelectionVisuals([prevId,nextId]);
 }
@@ -3682,6 +3736,7 @@ function createBubbleElement(b,idx,showText,isGhost=false){
  div.className='bubble '+stInfo.cls+(showText?' view-thai':'')+(isGhost?' dup-ghost':'')+(!isGhost&&inlineEditId===b.id?' inline-select':'');
  if(maskEdit&&!isGhost)div.classList.add((!maskFreehand&&b.id===id)?'mask-active':'mask-dim');
  div.dataset.id=b.id;
+ div.dataset.textRendered=showText?'1':'0';
  const rotDeg=textMode?(l.rotation||0):0;
  Object.assign(div.style,{
   left:x*zoom+'px',top:y*zoom+'px',width:Math.max(2,(r-x)*zoom)+'px',height:Math.max(2,(bt-y)*zoom)+'px',
@@ -5484,7 +5539,7 @@ function enterMaskModeInstant(freehand=false){
  bars();
  positionMaskBar();
  image();
- if(hadTextOverlay||!syncOverlayMaskClasses())draw();
+ if(!syncOverlayModeState())draw();
  updateCursor(null,true);
  info(isFh?'โหมดคลีนอิสระ (Remove Tool) — ระบายจุดที่ต้องการลบแล้วกด Enter หรือ ตกลง ได้เลย':'โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview หรือ Enter เพื่อบันทึก','','success');
  return maskStartPromise;
@@ -5640,7 +5695,7 @@ async function runSfxMaskCurrentPage(){
  bars();
  positionMaskBar();
  image();
- if(hadTextOverlay||!syncOverlayMaskClasses())draw();
+ if(!syncOverlayModeState())draw();
  updateCursor(null,true);
  info(res.note||('พบเอฟเฟกต์ (SFX) '+res.count+' จุด — แต่งเพิ่มแล้วกด Enter เพื่อคลีน'),'','success');
  return res;
@@ -5706,8 +5761,8 @@ async function cancelMaskEdit(silent=false){
  if(!wasMask){document.body.classList.remove('mask-editing','mask-painting');return}
  maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
  document.body.classList.remove('mask-editing','mask-painting');
- // Instant local UI restore (<16ms) using cached clean image without bumping revision!
- bars();image();draw();updateCursor();
+ // Instant local UI restore (<16ms) using cached clean image without tearing down #overlay DOM!
+ bars();image();if(!syncOverlayModeState())draw();updateCursor();
  if(!silent)info(wasFreehand?'ยกเลิกโหมดคลีนอิสระแล้ว':'ยกเลิกการแก้ Mask แล้ว','','success');
  const prevWrites=strokeWrites;
  const cancelPayload=wasFreehand
@@ -5938,13 +5993,14 @@ function softClampTranslate(x,y,bw,bh,W,H){
 }
 const SMART_GUIDES_KEY='manhwa_smart_guides';
 const SG_SNAP_SCREEN_PX=6;
+const SG_BUBBLE_CENTER_SNAP_PX=8;
 const SG_DIST_MAX_IMG_PX=350;
 let smartGuidesEnabled=true;
 let moveDragRafId=0, pendingMoveEv=null;
 const sgPool={
  ready:false,active:false,root:null,
- v:[],h:[],dist:[],distNode:[],center:null,
- vVis:[false,false],hVis:[false,false],distVis:[false,false],distTxt:['',''],centerVis:false
+ v:[],h:[],dist:[],distNode:[],center:null,bubbleCross:null,
+ vVis:[false,false],hVis:[false,false],distVis:[false,false],distTxt:['',''],centerVis:false,bubbleCrossVis:false
 };
 function ensureSmartGuidePool(){
  if(sgPool.ready)return sgPool.root?sgPool:null;
@@ -5960,6 +6016,7 @@ function ensureSmartGuidePool(){
   return d.firstChild;
  });
  sgPool.center=$('sgCenterBadge');
+ sgPool.bubbleCross=$('sgBubbleCross');
  return sgPool;
 }
 function hideSmartGuides(){
@@ -5967,6 +6024,7 @@ function hideSmartGuides(){
  sgPool.active=false;
  if(sgPool.root){
   sgPool.root.classList.remove('active');
+  sgPool.root.dataset.bubbleCenterSnap='0';
   sgPool.root.style.display='none';
  }
  for(let i=0;i<2;i++){
@@ -5975,11 +6033,12 @@ function hideSmartGuides(){
   if(sgPool.distVis[i]&&sgPool.dist[i]){sgPool.dist[i].style.display='none';sgPool.distVis[i]=false}
  }
  if(sgPool.centerVis&&sgPool.center){sgPool.center.style.display='none';sgPool.centerVis=false}
+ if(sgPool.bubbleCrossVis&&sgPool.bubbleCross){sgPool.bubbleCross.style.display='none';sgPool.bubbleCrossVis=false}
 }
-function renderSmartGuides(vLines,hLines,dists,isPageCenter,sg){
+function renderSmartGuides(vLines,hLines,dists,isPageCenter,sg,bubbleCross=null){
  const pool=ensureSmartGuidePool();
  if(!pool)return;
- const anyVisible=vLines.length>0||hLines.length>0||dists.length>0||isPageCenter;
+ const anyVisible=vLines.length>0||hLines.length>0||dists.length>0||isPageCenter||!!bubbleCross;
  if(!anyVisible){
   hideSmartGuides();
   return;
@@ -6035,8 +6094,33 @@ function renderSmartGuides(vLines,hLines,dists,isPageCenter,sg){
    pool.center.style.display='none';pool.centerVis=false;
   }
  }
+ pool.root.dataset.bubbleCenterSnap=bubbleCross?'1':'0';
+ if(pool.bubbleCross){
+  if(bubbleCross){
+   const bx=Math.round(bubbleCross.xPx), by=Math.round(bubbleCross.yPx);
+   pool.bubbleCross.style.transform=`translate3d(${bx}px,${by}px,0) translate(-50%,-50%)`;
+   if(!pool.bubbleCrossVis){pool.bubbleCross.style.display='block';pool.bubbleCrossVis=true}
+  }else if(pool.bubbleCrossVis){
+   pool.bubbleCross.style.display='none';pool.bubbleCrossVis=false;
+  }
+ }
 }
-function buildSmartGuideSession(excludeBubbleIds,excludeOverlayIds){
+function getBubbleVisualCenter(b){
+ if(!b)return null;
+ const vc=b.visual_center;
+ if(Array.isArray(vc)&&vc.length===2&&Number.isFinite(Number(vc[0]))&&Number.isFinite(Number(vc[1]))){
+  return [Number(vc[0]),Number(vc[1])];
+ }
+ const lvc=b.text_layer?.visual_center;
+ if(Array.isArray(lvc)&&lvc.length===2&&Number.isFinite(Number(lvc[0]))&&Number.isFinite(Number(lvc[1]))){
+  return [Number(lvc[0]),Number(lvc[1])];
+ }
+ if(Array.isArray(b.box)&&b.box.length===4){
+  return [(Number(b.box[0])+Number(b.box[2]))*0.5,(Number(b.box[1])+Number(b.box[3]))*0.5];
+ }
+ return null;
+}
+function buildSmartGuideSession(excludeBubbleIds,excludeOverlayIds,activeBubble=null){
  ensureSmartGuidePool();
  const p=page();
  if(!p)return null;
@@ -6051,6 +6135,16 @@ function buildSmartGuideSession(excludeBubbleIds,excludeOverlayIds){
  const visBotPx=Math.min(H*curZoom,vpRect.bottom-stRect.top);
  const centerBadgeTopPx=Math.max(4,Math.min(Math.max(4,H*curZoom-26),(topBarBottom-stRect.top)+8));
  const refs=[];
+ let bubbleCenter=null;
+ if(activeBubble){
+  const vc=getBubbleVisualCenter(activeBubble);
+  if(vc){
+   bubbleCenter={
+    cx:vc[0],cy:vc[1],
+    box:(Array.isArray(activeBubble.box)&&activeBubble.box.length===4)?activeBubble.box:null
+   };
+  }
+ }
  if(smartGuidesEnabled){
   const marginImg=SG_DIST_MAX_IMG_PX+80;
   const minY=Math.max(0,(vpRect.top-stRect.top)*invZoom)-marginImg;
@@ -6083,7 +6177,7 @@ function buildSmartGuideSession(excludeBubbleIds,excludeOverlayIds){
  return {
   stageLeft:stRect.left,stageTop:stRect.top,
   zoom:curZoom,invZoom,W,H,pageCenterX:W*0.5,
-  visTopPx,visBotPx,centerBadgeTopPx,refs
+  visTopPx,visBotPx,centerBadgeTopPx,refs,bubbleCenter
  };
 }
 function solveSmartGuides(rawX,rawY,bw,bh,sg,ctrlBypass){
@@ -6092,16 +6186,26 @@ function solveSmartGuides(rawX,rawY,bw,bh,sg,ctrlBypass){
   return {x:rawX,y:rawY};
  }
  const thresh=SG_SNAP_SCREEN_PX*sg.invZoom;
+ const bcThresh=SG_BUBBLE_CENTER_SNAP_PX*sg.invZoom;
  const eps=Math.max(0.5,0.6*sg.invZoom);
  const refs=sg.refs;
  const refLen=refs.length;
  const z=sg.zoom;
+ const bc=sg.bubbleCenter;
 
- // 1. X-axis snap (page center + nearby ref left/cx/right)
+ // 1. X-axis snap (bubble visual_center + page center + nearby ref left/cx/right)
  const dLeft=rawX, dCx=rawX+bw*0.5, dRight=rawX+bw;
- let bestXDelta=0, bestXDist=thresh+1, hasXSnap=false;
+ let bestXDelta=0, bestXDist=Math.max(thresh,bcThresh)+1, hasXSnap=false;
+ if(bc){
+  const bcDistX=Math.abs(dCx-bc.cx);
+  if(bcDistX<=bcThresh){
+   bestXDelta=bc.cx-dCx;
+   bestXDist=bcDistX;
+   hasXSnap=true;
+  }
+ }
  const pcDist=Math.abs(dCx-sg.pageCenterX);
- if(pcDist<=thresh){
+ if(pcDist<=thresh&&(!hasXSnap||pcDist<bestXDist-0.01)){
   bestXDelta=sg.pageCenterX-dCx;
   bestXDist=pcDist;
   hasXSnap=true;
@@ -6118,10 +6222,19 @@ function solveSmartGuides(rawX,rawY,bw,bh,sg,ctrlBypass){
  const sx1=hasXSnap?(rawX+bestXDelta):rawX;
  const sx2=sx1+bw, scx=sx1+bw*0.5;
  const isPageCenter=Math.abs(scx-sg.pageCenterX)<=eps;
+ const bcSnapX=!!(bc&&Math.abs(scx-bc.cx)<=eps);
 
- // 2. Y-axis snap (nearby ref top/cy/bottom + equal vertical spacing)
+ // 2. Y-axis snap (bubble visual_center + nearby ref top/cy/bottom + equal vertical spacing)
  const dTop=rawY, dCy=rawY+bh*0.5, dBot=rawY+bh;
- let bestYDelta=0, bestYDist=thresh+1, hasYSnap=false, eqSnap=null;
+ let bestYDelta=0, bestYDist=Math.max(thresh,bcThresh)+1, hasYSnap=false, eqSnap=null;
+ if(bc){
+  const bcDistY=Math.abs(dCy-bc.cy);
+  if(bcDistY<=bcThresh){
+   bestYDelta=bc.cy-dCy;
+   bestYDist=bcDistY;
+   hasYSnap=true;
+  }
+ }
  for(let i=0;i<refLen;i++){
   const r=refs[i];
   let d;
@@ -6171,8 +6284,24 @@ function solveSmartGuides(rawX,rawY,bw,bh,sg,ctrlBypass){
 
  // 3. Collect vertical & horizontal guide lines (max 2 each)
  const vLines=[], hLines=[];
+ const bcSnapY=!!(bc&&Math.abs(scy-bc.cy)<=eps);
+ const bubbleCross=(bcSnapX&&bcSnapY)?{xPx:bc.cx*z,yPx:bc.cy*z}:null;
  if(isPageCenter){
   vLines.push({xPx:sg.pageCenterX*z,y1Px:sg.visTopPx,y2Px:sg.visBotPx,isGap:false});
+ }
+ if(bcSnapX&&vLines.length<2){
+  const bxPx=bc.cx*z;
+  if(!vLines.length||Math.abs(vLines[0].xPx-bxPx)>=1){
+   const minT=Math.min(sy1,bc.box?bc.box[1]:sy1)-12;
+   const maxB=Math.max(sy2,bc.box?bc.box[3]:sy2)+12;
+   vLines.push({xPx:bxPx,y1Px:Math.max(sg.visTopPx,minT*z),y2Px:Math.min(sg.visBotPx,maxB*z),isGap:false});
+  }
+ }
+ if(bcSnapY&&hLines.length<2){
+  const byPx=bc.cy*z;
+  const minL=Math.min(sx1,bc.box?bc.box[0]:sx1)-12;
+  const maxR=Math.max(sx2,bc.box?bc.box[2]:sx2)+12;
+  hLines.push({yPx:byPx,x1Px:Math.max(0,minL*z),x2Px:Math.min(sg.W*z,maxR*z),isGap:false});
  }
  const xChecks=[sx1,scx,sx2];
  for(let k=0;k<3&&vLines.length<2;k++){
@@ -6281,7 +6410,7 @@ function solveSmartGuides(rawX,rawY,bw,bh,sg,ctrlBypass){
   }
  }
 
- renderSmartGuides(vLines,hLines,dists,isPageCenter,sg);
+ renderSmartGuides(vLines,hLines,dists,isPageCenter,sg,bubbleCross);
  return {x:sx1,y:sy1};
 }
 function computeGroupUnionBox(items){
@@ -6603,7 +6732,7 @@ $('viewport').onpointerdown=e=>{
   if(isTextTransform(b)){
    if(!hName){
     cancelMoveDragRaf();hideSmartGuides();
-    const sg=buildSmartGuideSession(new Set([b.id]),null);
+    const sg=buildSmartGuideSession(new Set([b.id]),null,b);
     const p0=sg?[(e.clientX-sg.stageLeft)*sg.invZoom,(e.clientY-sg.stageTop)*sg.invZoom]:p;
     const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
     drag={kind:'moveText',handle:'',p:p0,rect:bounds(b),size:layer().font_size||24,before,node,sg};
@@ -8026,6 +8155,54 @@ async function openPresetEditor(isNew=false,draftOverride=null){
  m.append(grid,status,actions);
  if(nameInput)nameInput.focus()
 }
+async function centerSelectedBubblesInVisualCenter(){
+ const p=page();
+ if(!p||maskEdit||cropMode||brushMode)return;
+ const targets=getSelectedBubbles();
+ if(!targets.length){info('เลือกกรอบข้อความก่อนจัดกึ่งกลาง (Shift+C)');return}
+ const W=p.width, H=p.height;
+ const textTargets=targets.filter(tb=>tb&&tb.translation&&tb.translation.trim()&&(tb.text_layer?.editor_box||tb.text_layer?.box));
+ if(!textTargets.length){info('กรอบที่เลือกยังไม่มีข้อความไทยสำหรับจัดกึ่งกลาง');return}
+ if(textTargets.length>1){
+  const before=captureGroupProps(textTargets);
+  const batchItems=[];
+  for(const tb of textTargets){
+   const vc=getBubbleVisualCenter(tb);
+   if(!vc)continue;
+   const [x0,y0,x1,y1]=bounds(tb);
+   const bw=x1-x0, bh=y1-y0;
+   const moved=softClampTranslate(vc[0]-bw*0.5,vc[1]-bh*0.5,bw,bh,W,H);
+   tb.text_layer=tb.text_layer||{};
+   tb.text_layer.editor_box=moved;
+   tb.text_layer.box=moved;
+   batchItems.push({id:tb.id,box:moved});
+  }
+  if(!batchItems.length)return;
+  pushHistoryEntry(before,captureGroupProps(textTargets),'จัดกลางบับเบิล ('+batchItems.length+' กรอบ)');
+  applyLiveBubblesStyle(textTargets);
+  scheduleTextBar();
+  queueBatchEdit(batchItems);
+  await flush();
+  info('จัดกึ่งกลางบับเบิล '+batchItems.length+' กรอบแล้ว','','success');
+  return;
+ }
+ const tb=textTargets[0];
+ const vc=getBubbleVisualCenter(tb);
+ if(!vc)return;
+ const before=captureTransform(tb);
+ const [x0,y0,x1,y1]=bounds(tb);
+ const bw=x1-x0, bh=y1-y0;
+ const moved=softClampTranslate(vc[0]-bw*0.5,vc[1]-bh*0.5,bw,bh,W,H);
+ tb.text_layer=tb.text_layer||{};
+ tb.text_layer.editor_box=moved;
+ tb.text_layer.box=moved;
+ pushTransformHistory(before,captureTransform(tb),'จัดกลางบับเบิล');
+ applyLiveBubbleStyle();
+ scheduleTextBar();
+ queueEdit({box:moved});
+ await flush();
+ info('จัดข้อความเข้ากึ่งกลางบับเบิลแล้ว','','success');
+}
 const commands={
  ocrOptions:['1 OCR ทุกหน้า (เลือกภาษาและโมเดล)',openOcrModal,'1'],
  advanced:['เครื่องมือเดิม · Smart Guides, Lasso, OCR ทางเลือก',async()=>{await flush();const r=await api(key+'/legacy',{});info('เปิดเครื่องมือเดิมแล้ว บันทึก JSON แล้วเปิดกลับใน Studio · '+r.path,r.path)},''],
@@ -8036,7 +8213,8 @@ const commands={
  batchClean:['3 Clean ทุกหน้า',()=>batch('clean',{},'clean'),'3'],
  sfxMaskPage:['✨ สแกน Mask SFX หน้านี้ (ตรวจก่อนคลีน)',runSfxMaskCurrentPage,''],
  sfxCleanAll:['✨ สแกน + คลีน SFX ทั้งตอนอัตโนมัติ',runSfxCleanAllPages,''],
- move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode){exitBrushMode(true,true);return}drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();draw()}else{syncSelectionHandlesOnly();renderImageOverlays()}},'V'],
+ move:['Move / Transform (ย้าย/ย่อขยาย 8 มุม · Alt+ลาก ก๊อปปี้)',async()=>{if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode){exitBrushMode(true,true);return}drawFrame=false;move=!move;const needViewSwitch=move&&bubble()?.translation?.trim()&&view!=='thai';if(needViewSwitch)view='thai';bars();if(needViewSwitch){image();if(!syncOverlayModeState())draw()}else{syncSelectionHandlesOnly();if((page()?.image_overlays?.length||0)>0)renderImageOverlays()}},'V'],
+ centerInBubble:['จัดข้อความเข้ากึ่งกลางบับเบิล (Visual Center · รองรับ Multi-Select)',centerSelectedBubblesInVisualCenter,'Shift+C'],
  addFrame:['สร้างกรอบบอลลูนใหม่',async()=>{if(!page())return;if(maskEdit)cancelMaskEdit(true);if(cropMode)cancelCropMode(true);if(brushMode)exitBrushMode(false,true);const hadMove=move;move=false;drawFrame=!drawFrame;bars();if(hadMove)syncSelectionHandlesOnly();info(drawFrame?'ลากบนภาพเพื่อวาดกรอบใหม่ (กด Esc เพื่อยกเลิก)':'','','success')},'N'],
  brushMode:['แปรงระบายสี Brush (Hardness 100% · Alt+คลิก ดูดสี · [/] ปรับขนาด)',startBrushMode,'B'],
  brushDone:['ออกจากโหมด Brush กลับสู่โหมด Move',()=>exitBrushMode(true,false),'V'],
@@ -8340,7 +8518,7 @@ $('eraser').onclick=()=>{erase=true;bars()};
 $('radius').oninput=()=>{$('radiusValue').value=$('radius').value;updateCursor()};
 $('maskToggle').onclick=()=>{if(!hasMaskPreview)return;maskPreviewOn=!maskPreviewOn;if(!maskPreviewOn&&restoreLocalMaskDraft()){bars();updateCursor();return}image();bars()};
 const KEY_TO_CODE={
- v:'KeyV',b:'KeyB','ิ':'KeyB',m:'KeyM',j:'KeyJ','่':'KeyJ',n:'KeyN',c:'KeyC',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
+ v:'KeyV',b:'KeyB','ิ':'KeyB',m:'KeyM',j:'KeyJ','่':'KeyJ',n:'KeyN',c:'KeyC','แ':'KeyC','ฉ':'KeyC',t:'KeyT',z:'KeyZ',y:'KeyY',s:'KeyS',k:'KeyK',
  '0':'Digit0','1':'Digit1','2':'Digit2','3':'Digit3',
  '[':'BracketLeft',']':'BracketRight','=':'Equal','-':'Minus','+':'NumpadAdd',
  ' ':'Space',tab:'Tab',delete:'Delete',backspace:'Backspace',escape:'Escape',enter:'Enter',
@@ -8468,6 +8646,11 @@ document.onkeydown=e=>{
   return;
  }
  if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||colorOverlayModalOpen||outerGlowModalOpen))return;
+ if(code==='KeyC'&&e.shiftKey&&!mod&&!e.altKey){
+  e.preventDefault();
+  run(centerSelectedBubblesInVisualCenter);
+  return;
+ }
  let c=SINGLE_KEY_COMMANDS[code];
  if(c&&!mod&&!e.altKey){e.preventDefault();run(commands[c][1]);return}
  if(move&&!maskEdit&&!cropMode&&selectedOverlay()&&(code==='ArrowLeft'||code==='ArrowRight'||code==='ArrowUp'||code==='ArrowDown')){
