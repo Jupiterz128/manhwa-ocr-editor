@@ -1838,7 +1838,7 @@ def largest_rectangle(mask):
     return best[1]
 
 
-def _distance_core_centroid(mask, core_ratio=0.75):
+def _distance_core_centroid(mask, core_ratio=0.75, distance=None):
     """Weighted centroid of the deepest inscribed core (dist >= core_ratio * max_dist).
 
     Ignores thin speech tails, asymmetric shout spikes, and crooked bubble walls
@@ -1847,28 +1847,45 @@ def _distance_core_centroid(mask, core_ratio=0.75):
     binary = (mask > 0).astype(np.uint8)
     if not np.any(binary):
         return mask.shape[1] / 2.0, mask.shape[0] / 2.0, 0.0
-    distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
-    r_max = float(distance.max())
+    if distance is None:
+        bx, by, bw, bh = cv2.boundingRect(binary)
+        if bw <= 0 or bh <= 0:
+            return mask.shape[1] / 2.0, mask.shape[0] / 2.0, 0.0
+        sub = binary[by:by + bh, bx:bx + bw]
+        sub_dist = cv2.distanceTransform(np.pad(sub, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    else:
+        bx, by = 0, 0
+        sub = binary
+        sub_dist = distance
+    r_max = float(sub_dist.max())
     if r_max <= 1.0:
-        ys, xs = np.nonzero(binary)
-        return float(xs.mean()), float(ys.mean()), r_max
-    peak_y, peak_x = np.unravel_index(int(np.argmax(distance)), distance.shape)
-    core_mask = (distance >= r_max * float(core_ratio)).astype(np.uint8)
-    _, labels = cv2.connectedComponents(core_mask)
-    peak_label = int(labels[peak_y, peak_x])
-    lobe = (labels == peak_label) if peak_label > 0 else (core_mask > 0)
-    weight = np.where(lobe, distance, 0.0).astype(np.float64)
-    w_sum = float(weight.sum())
+        ys, xs = np.nonzero(sub)
+        return float(xs.mean()) + bx, float(ys.mean()) + by, r_max
+    peak_y, peak_x = np.unravel_index(int(np.argmax(sub_dist)), sub_dist.shape)
+    core_mask = (sub_dist >= r_max * float(core_ratio)).astype(np.uint8)
+    cx0, cy0, cw, ch = cv2.boundingRect(core_mask)
+    if cw <= 0 or ch <= 0:
+        return float(peak_x + bx), float(peak_y + by), r_max
+    core_crop = core_mask[cy0:cy0 + ch, cx0:cx0 + cw]
+    dist_crop = sub_dist[cy0:cy0 + ch, cx0:cx0 + cw]
+    _, labels = cv2.connectedComponents(core_crop)
+    py_c, px_c = peak_y - cy0, peak_x - cx0
+    peak_label = int(labels[py_c, px_c]) if (0 <= py_c < ch and 0 <= px_c < cw) else 0
+    lobe = (labels == peak_label) if peak_label > 0 else (core_crop > 0)
+    ys, xs = np.nonzero(lobe)
+    if len(xs) == 0:
+        return float(peak_x + bx), float(peak_y + by), r_max
+    w = dist_crop[ys, xs].astype(np.float64)
+    w_sum = float(w.sum())
     if w_sum <= 1e-6:
-        return float(peak_x), float(peak_y), r_max
-    yy, xx = np.indices(mask.shape)
-    cx = float((xx * weight).sum() / w_sum)
-    cy = float((yy * weight).sum() / w_sum)
-    ix = int(np.clip(round(cx), 0, mask.shape[1] - 1))
-    iy = int(np.clip(round(cy), 0, mask.shape[0] - 1))
-    if not binary[iy, ix]:
-        return float(peak_x), float(peak_y), r_max
-    return cx, cy, r_max
+        return float(peak_x + bx), float(peak_y + by), r_max
+    cx_sub = float(np.dot(xs, w) / w_sum) + cx0
+    cy_sub = float(np.dot(ys, w) / w_sum) + cy0
+    ix = max(0, min(sub.shape[1] - 1, int(round(cx_sub))))
+    iy = max(0, min(sub.shape[0] - 1, int(round(cy_sub))))
+    if not sub[iy, ix]:
+        return float(peak_x + bx), float(peak_y + by), r_max
+    return cx_sub + bx, cy_sub + by, r_max
 
 
 def pole_of_inaccessibility(mask):
@@ -1876,136 +1893,192 @@ def pole_of_inaccessibility(mask):
     return int(round(cx)), int(round(cy)), r_max
 
 
-def _extract_clean_bubble_mask(clean_img, bubble_box, *, seg_mask=None, use_segmenter=True):
+def _extract_clean_bubble_mask(clean_img, bubble_box, *, seg_mask=None, use_segmenter=True, work_max_side=0):
     """Extract an enclosed bubble interior mask on a clean/inpainted image.
 
-    Supports both an explicit / YOLO segment mask and multi-seed flood-fill
-    around `bubble_box`. Returns `(rbox, mask_uint8)` or `None` when the
-    region is unenclosed (e.g. floating text over open background).
+    Always operates strictly on a small ROI around `bubble_box` (never runs
+    flood-fill or distanceTransform on a full long webtoon page). Supports both
+    explicit / YOLO segment masks and fast uint8 multi-seed flood-fill.
+    Returns `(rbox, mask_uint8)` (or `(rbox, mask_uint8, scale)` when `work_max_side > 0`)
+    or `None` when unenclosed (floating text).
     """
     W, H = clean_img.size
     bx0, by0, bx1, by1 = [float(v) for v in bubble_box]
     bw, bh = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
     box_area = bw * bh
+    roi_pad = max(80, min(112, int(round(max(bw, bh) * 0.25))))
+    ret_scale = (work_max_side > 0)
+
+    def _pack(rb, m, sc=1.0):
+        return (rb, m, sc) if ret_scale else (rb, m)
 
     if seg_mask is not None:
         if isinstance(seg_mask, tuple) and len(seg_mask) == 2:
             rbox, raw_m = seg_mask
             m_u8 = (np.asarray(raw_m) > 0).astype(np.uint8) * 255
             if np.count_nonzero(m_u8) >= max(40, int(box_area * 0.08)):
-                return list(rbox), m_u8
+                rx, ry, rw_m, rh_m = cv2.boundingRect(m_u8)
+                if rw_m > 0 and rh_m > 0:
+                    return _pack([int(rbox[0]) + rx, int(rbox[1]) + ry, int(rbox[0]) + rx + rw_m, int(rbox[1]) + ry + rh_m], m_u8[ry:ry + rh_m, rx:rx + rw_m])
         else:
-            arr_m = (np.asarray(seg_mask) > 0).astype(np.uint8) * 255
-            if arr_m.ndim == 2 and arr_m.shape[0] == H and arr_m.shape[1] == W:
-                if np.count_nonzero(arr_m) >= max(40, int(box_area * 0.08)):
-                    return [0, 0, W, H], arr_m
+            arr_raw = np.asarray(seg_mask)
+            if arr_raw.ndim == 2 and arr_raw.shape[0] == H and arr_raw.shape[1] == W:
+                rbox = bounded_box(bubble_box, (W, H), roi_pad)
+                roi_m = (arr_raw[rbox[1]:rbox[3], rbox[0]:rbox[2]] > 0).astype(np.uint8) * 255
+                if np.count_nonzero(roi_m) >= max(40, int(box_area * 0.08)):
+                    rx, ry, rw_m, rh_m = cv2.boundingRect(roi_m)
+                    if rw_m > 0 and rh_m > 0:
+                        return _pack([rbox[0] + rx, rbox[1] + ry, rbox[0] + rx + rw_m, rbox[1] + ry + rh_m], roi_m[ry:ry + rh_m, rx:rx + rw_m])
 
     if use_segmenter:
         seg_out = BUBBLE_SEGMENTER.segment_bubble(clean_img, bubble_box, margin=2)
         if seg_out is not None:
             rbox, safe = seg_out
             if np.count_nonzero(safe) >= max(40, int(box_area * 0.12)):
-                return list(rbox), (safe > 0).astype(np.uint8) * 255
+                m_u8 = (safe > 0).astype(np.uint8) * 255
+                rx, ry, rw_m, rh_m = cv2.boundingRect(m_u8)
+                if rw_m > 0 and rh_m > 0:
+                    return _pack([int(rbox[0]) + rx, int(rbox[1]) + ry, int(rbox[0]) + rx + rw_m, int(rbox[1]) + ry + rh_m], m_u8[ry:ry + rh_m, rx:rx + rw_m])
 
-    # Multi-seed flood-fill on clean image around bubble_box (handles tails, spikes, skewed outlines).
-    pad1 = max(48, min(260, int(round(max(bw, bh) * 0.65))))
-    pad2 = max(120, min(420, int(round(max(bw, bh) * 1.35))))
-    pads = (pad1, pad2) if pad2 > pad1 else (pad1,)
-    close_k = np.ones((3, 3), np.uint8)
-    ring_k = np.ones((7, 7), np.uint8)
+    # Fast uint8 multi-seed flood-fill strictly inside a small ROI around bubble_box (margin 80..112px).
+    rbox = bounded_box(bubble_box, clean_img.size, roi_pad)
+    rw_orig, rh_orig = rbox[2] - rbox[0], rbox[3] - rbox[1]
+    if rw_orig < 12 or rh_orig < 12:
+        return None
+    crop = clean_img.crop(rbox)
+    rgb_full = np.asarray(crop if crop.mode == 'RGB' else crop.convert('RGB'), dtype=np.uint8)
+    scale = 1.0
+    if work_max_side > 0 and max(rw_orig, rh_orig) > work_max_side:
+        scale = float(work_max_side) / float(max(rw_orig, rh_orig))
+        rw = max(16, int(round(rw_orig * scale)))
+        rh = max(16, int(round(rh_orig * scale)))
+        rgb_u8 = cv2.resize(rgb_full, (rw, rh), interpolation=cv2.INTER_LINEAR)
+    else:
+        rw, rh = rw_orig, rh_orig
+        rgb_u8 = np.array(rgb_full, dtype=np.uint8, copy=True)
+    sx_ratio = rw / float(rw_orig)
+    sy_ratio = rh / float(rh_orig)
+    s_area = sx_ratio * sy_ratio
+    lx0 = max(0, min(rw - 1, int(round((bx0 - rbox[0]) * sx_ratio))))
+    ly0 = max(0, min(rh - 1, int(round((by0 - rbox[1]) * sy_ratio))))
+    lx1 = max(lx0 + 1, min(rw, int(round((bx1 - rbox[0]) * sx_ratio))))
+    ly1 = max(ly0 + 1, min(rh, int(round((by1 - rbox[1]) * sy_ratio))))
+    lcx = max(0, min(rw - 1, int(round((lx0 + lx1) * 0.5))))
+    lcy = max(0, min(rh - 1, int(round((ly0 + ly1) * 0.5))))
 
-    for pad in pads:
-        rbox = bounded_box(bubble_box, clean_img.size, pad)
-        rw, rh = rbox[2] - rbox[0], rbox[3] - rbox[1]
-        if rw < 12 or rh < 12:
-            return None
-        rgb = np.asarray(clean_img.crop(rbox).convert('RGB'), dtype=np.float32)
-        lx0 = max(0, min(rw - 1, int(round(bx0 - rbox[0]))))
-        ly0 = max(0, min(rh - 1, int(round(by0 - rbox[1]))))
-        lx1 = max(lx0 + 1, min(rw, int(round(bx1 - rbox[0]))))
-        ly1 = max(ly0 + 1, min(rh, int(round(by1 - rbox[1]))))
-        lcx = int(np.clip(round((lx0 + lx1) * 0.5), 0, rw - 1))
-        lcy = int(np.clip(round((ly0 + ly1) * 0.5), 0, rh - 1))
+    # Candidate seeds: center first, then a 4x4 grid inside bubble_box so even an extreme tail
+    # pulling bbox center outside the oval still finds the enclosed main chamber.
+    x_pad = max(1, int((lx1 - lx0) * 0.16))
+    y_pad = max(1, int((ly1 - ly0) * 0.16))
+    x_a, x_b = lx0 + x_pad, max(lx0 + 1, lx1 - x_pad)
+    y_a, y_b = ly0 + y_pad, max(ly0 + 1, ly1 - y_pad)
+    xs_i = [max(0, min(rw - 1, int(round(x_a + (x_b - x_a) * k / 3.0)))) for k in range(4)]
+    ys_i = [max(0, min(rh - 1, int(round(y_a + (y_b - y_a) * k / 3.0)))) for k in range(4)]
+    seeds = [(lcx, lcy)]
+    for sy_p in ys_i:
+        for sx_p in xs_i:
+            pt = (sx_p, sy_p)
+            if pt != (lcx, lcy):
+                seeds.append(pt)
 
-        # Candidate seeds: center first, then a 5x5 grid inside bubble_box so even an extreme tail
-        # pulling bbox center outside the oval still finds the enclosed main chamber.
-        xs = np.linspace(lx0 + max(2, int((lx1 - lx0) * 0.15)), max(lx0 + 2, lx1 - max(2, int((lx1 - lx0) * 0.15))), 5)
-        ys = np.linspace(ly0 + max(2, int((ly1 - ly0) * 0.15)), max(ly0 + 2, ly1 - max(2, int((ly1 - ly0) * 0.15))), 5)
-        seeds = [(lcx, lcy)]
-        for sy in ys:
-            for sx in xs:
-                pt = (int(np.clip(round(sx), 0, rw - 1)), int(np.clip(round(sy), 0, rh - 1)))
-                if pt != (lcx, lcy):
-                    seeds.append(pt)
+    ring_k = np.ones((5, 5), np.uint8)
+    ff_flags = 4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE
+    ff_mask = np.zeros((rh + 2, rw + 2), dtype=np.uint8)
+    box_pix_total = max(1, (lx1 - lx0) * (ly1 - ly0))
+    scaled_box_area = box_area * s_area
 
-        best = None  # (score_radius, mask_u8)
-        for tol in (28.0, 42.0):
-            visited = np.zeros((rh, rw), dtype=np.uint8)
-            for sx, sy in seeds:
-                if visited[sy, sx]:
-                    continue
-                seed_rgb = rgb[sy, sx]
-                dist_bg = np.linalg.norm(rgb - seed_rgb, axis=2)
-                barrier = (dist_bg > tol).astype(np.uint8)
-                barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, close_k)
-                free = (barrier == 0).astype(np.uint8)
-                if not free[sy, sx]:
-                    continue
-                ff = free.copy()
-                count, _, _, (fx, fy, fw, fh) = cv2.floodFill(ff, None, (sx, sy), 2)
-                comp = (ff == 2)
-                visited[comp] = 1
+    best = None  # (score, sub_rbox, sub_filled)
+    for tol_i in (24, 38):
+        visited = np.zeros((rh, rw), dtype=np.uint8)
+        leaked_in_box = 0
+        lo_up = (tol_i, tol_i, tol_i)
+        prev_rect = None
+        for sx, sy in seeds:
+            if visited[sy, sx]:
+                continue
+            if prev_rect is not None:
+                px0, py0, pw, ph = prev_rect
+                ff_mask[py0 + 1:py0 + ph + 1, px0 + 1:px0 + pw + 1] = 0
+            count, _, _, (fx, fy, fw, fh) = cv2.floodFill(rgb_u8, ff_mask, (sx, sy), 0, lo_up, lo_up, ff_flags)
+            prev_rect = (fx, fy, fw, fh)
+            if count <= 0:
+                continue
+            comp_u8 = ff_mask[1:-1, 1:-1]
+            visited[fy:fy + fh, fx:fx + fw] |= comp_u8[fy:fy + fh, fx:fx + fw]
 
-                # Reject components that leak to any non-page-edge ROI border (open/floating bg).
-                touches_l = (fx <= 0)
-                touches_r = (fx + fw >= rw)
-                touches_t = (fy <= 0)
-                touches_b = (fy + fh >= rh)
-                leaked_non_edge = (
-                    (rbox[0] > 0 and touches_l)
-                    or (rbox[2] < W and touches_r)
-                    or (rbox[1] > 0 and touches_t)
-                    or (rbox[3] < H and touches_b)
-                )
-                if leaked_non_edge or (int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b) >= 3):
-                    continue
-                if count > rw * rh * 0.85 or count > max(box_area * 5.0, rw * rh * 0.85):
-                    continue
+            # Reject components that leak to any non-page-edge ROI border (open/floating bg).
+            touches_l = (fx <= 0)
+            touches_r = (fx + fw >= rw)
+            touches_t = (fy <= 0)
+            touches_b = (fy + fh >= rh)
+            leaked_non_edge = (
+                (rbox[0] > 0 and touches_l)
+                or (rbox[2] < W and touches_r)
+                or (rbox[1] > 0 and touches_t)
+                or (rbox[3] < H and touches_b)
+            )
+            if leaked_non_edge or (int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b) >= 3):
+                leaked_in_box += int(np.count_nonzero(comp_u8[ly0:ly1, lx0:lx1]))
+                if leaked_in_box >= int(box_pix_total * 0.85) and best is None:
+                    return None
+                continue
+            if count > rw * rh * 0.85 or count > max(scaled_box_area * 5.0, rw * rh * 0.85):
+                continue
 
-                comp_u8 = comp.astype(np.uint8) * 255
-                # Fill interior holes (e.g. residual specks or uncleaned text strokes).
-                contours, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if not contours:
-                    continue
-                filled = np.zeros((rh, rw), dtype=np.uint8)
-                main_c = max(contours, key=cv2.contourArea)
-                cv2.drawContours(filled, [main_c], -1, 255, cv2.FILLED)
+            # Operate strictly on the tight component bbox (+4px margin for perimeter ring check).
+            cx0 = max(0, fx - 3)
+            cy0 = max(0, fy - 3)
+            cx1 = min(rw, fx + fw + 3)
+            cy1 = min(rh, fy + fh + 3)
+            sub_comp = comp_u8[cy0:cy1, cx0:cx1]
+            contours, _ = cv2.findContours(sub_comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            sub_filled = np.zeros_like(sub_comp)
+            main_c = max(contours, key=cv2.contourArea)
+            cv2.drawContours(sub_filled, [main_c], -1, 255, cv2.FILLED)
 
-                overlap_in_box = int(np.count_nonzero(filled[ly0:ly1, lx0:lx1]))
-                if overlap_in_box < max(80, int(box_area * 0.14)):
-                    continue
+            ox0 = max(lx0, cx0) - cx0
+            oy0 = max(ly0, cy0) - cy0
+            ox1 = min(lx1, cx1) - cx0
+            oy1 = min(ly1, cy1) - cy0
+            if ox1 <= ox0 or oy1 <= oy0:
+                continue
+            overlap_in_box = int(np.count_nonzero(sub_filled[oy0:oy1, ox0:ox1]))
+            if overlap_in_box < max(20, int(scaled_box_area * 0.14)):
+                continue
 
-                # Verify genuine enclosing contrast on the outer perimeter ring.
-                ring = cv2.dilate(filled, ring_k) & (~filled)
-                if not np.any(ring):
-                    continue
-                ring_dist = float(np.median(dist_bg[ring > 0]))
-                if ring_dist < 24.0:
-                    continue
+            # Verify genuine enclosing contrast on the outer perimeter ring (only touches ring pixels).
+            ring = cv2.dilate(sub_filled, ring_k) & (~sub_filled)
+            ring_pix = rgb_u8[cy0:cy1, cx0:cx1][ring > 0]
+            if ring_pix.shape[0] == 0:
+                continue
+            if ring_pix.shape[0] > 512:
+                ring_pix = ring_pix[::max(1, ring_pix.shape[0] // 512)]
+            seed_rgb = rgb_u8[sy, sx].astype(np.int32)
+            diff = ring_pix.astype(np.int32) - seed_rgb
+            ring_dist_sq = diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2]
+            if float(np.median(ring_dist_sq)) < 24.0 * 24.0:
+                continue
 
-                dmap = cv2.distanceTransform(np.pad((filled > 0).astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
-                r_max = float(dmap.max())
-                if r_max < 4.0:
-                    continue
-                # Prefer the enclosed region with the largest inscribed core overlapping bubble_box.
-                score = r_max * (0.65 + 0.35 * min(1.0, overlap_in_box / max(1.0, box_area)))
-                if best is None or score > best[0]:
-                    best = (score, filled)
-                # Fast exit when the primary center seed already found a clean bubble interior.
-                if (sx, sy) == (lcx, lcy) and overlap_in_box >= box_area * 0.25:
-                    return list(rbox), filled
-            if best is not None:
-                return list(rbox), best[1]
+            sub_rbox = [
+                rbox[0] + cx0 / sx_ratio,
+                rbox[1] + cy0 / sy_ratio,
+                rbox[0] + cx1 / sx_ratio,
+                rbox[1] + cy1 / sy_ratio,
+            ]
+            # Fast exit when the primary center seed already found a clean bubble interior.
+            if (sx, sy) == (lcx, lcy) and overlap_in_box >= scaled_box_area * 0.25 and min(fw, fh) >= 6:
+                return _pack(sub_rbox, sub_filled, (sx_ratio, sy_ratio))
+            dmap = cv2.distanceTransform(np.pad((sub_filled > 0).astype(np.uint8), 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+            r_max = float(dmap.max()) / max(sx_ratio, sy_ratio)
+            if r_max < 4.0:
+                continue
+            score = r_max * (0.65 + 0.35 * min(1.0, overlap_in_box / max(1.0, scaled_box_area)))
+            if best is None or score > best[0]:
+                best = (score, sub_rbox, sub_filled)
+        if best is not None:
+            return _pack(best[1], best[2], (sx_ratio, sy_ratio))
     return None
 
 
@@ -2013,8 +2086,9 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
                                  seg_mask=None, use_segmenter=True):
     """Compute the true visual center [cx, cy] of a speech bubble on a clean/inpainted image.
 
-    Extracts the enclosed bubble interior mask (supporting YOLO/segment masks and
-    clean-image flood-fill), runs `cv2.distanceTransform`, and computes the
+    Extracts the enclosed bubble interior mask strictly within a small ROI
+    (supporting YOLO/segment masks and fast clean-image flood-fill), runs
+    `cv2.distanceTransform` once on the tight mask, and computes the
     distance-weighted centroid of the core (`dist >= 0.75 * max_dist`).
     For floating/borderless text, safely falls back to the geometric center of `bubble.box`.
     """
@@ -2041,33 +2115,49 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
 
     rbox = None
     mask = None
+    sx_ratio = sy_ratio = 1.0
     if interior_region is not None:
         ir_box, ir_safe, ir_found = interior_region
         if ir_found and ir_safe is not None and np.count_nonzero(ir_safe) >= 64:
-            rbox, mask = list(ir_box), (ir_safe > 0).astype(np.uint8) * 255
+            m_u8 = (ir_safe > 0).astype(np.uint8) * 255
+            rx, ry, rw_m, rh_m = cv2.boundingRect(m_u8)
+            if rw_m > 0 and rh_m > 0:
+                rbox = [int(ir_box[0]) + rx, int(ir_box[1]) + ry, int(ir_box[0]) + rx + rw_m, int(ir_box[1]) + ry + rh_m]
+                mask = m_u8[ry:ry + rh_m, rx:rx + rw_m]
 
     if mask is None:
         extracted = _extract_clean_bubble_mask(
-            clean_img, [bx0, by0, bx1, by1], seg_mask=seg_mask, use_segmenter=use_segmenter
+            clean_img, [bx0, by0, bx1, by1], seg_mask=seg_mask, use_segmenter=use_segmenter, work_max_side=220
         )
         if extracted is not None:
-            rbox, mask = extracted
+            rbox, mask, sc = extracted
+            if isinstance(sc, tuple):
+                sx_ratio, sy_ratio = float(sc[0]), float(sc[1])
+            else:
+                sx_ratio = sy_ratio = float(sc)
 
     if mask is None or rbox is None or not np.any(mask):
         return fallback
 
-    anchor_local = ((bx0 + bx1) * 0.5 - rbox[0], (by0 + by1) * 0.5 - rbox[1])
-    if 0 <= int(round(anchor_local[1])) < mask.shape[0] and 0 <= int(round(anchor_local[0])) < mask.shape[1]:
-        if mask[int(round(anchor_local[1])), int(round(anchor_local[0]))] > 0:
-            mask = _anchor_lobe(mask, anchor_local)
+    binary = (mask > 0).astype(np.uint8)
+    distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+
+    anchor_local = (((bx0 + bx1) * 0.5 - rbox[0]) * sx_ratio, ((by0 + by1) * 0.5 - rbox[1]) * sy_ratio)
+    ay_i, ax_i = int(round(anchor_local[1])), int(round(anchor_local[0]))
+    if 0 <= ay_i < mask.shape[0] and 0 <= ax_i < mask.shape[1] and mask[ay_i, ax_i] > 0:
+        lobe_mask = _anchor_lobe(mask, anchor_local, distance=distance)
+        if lobe_mask is not mask:
+            mask = lobe_mask
+            distance = None
 
     if page_bubbles:
-        yy, xx = np.indices(mask.shape)
-        gx = xx + rbox[0]
-        gy = yy + rbox[1]
         cx_b, cy_b = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
         bid = getattr(bubble, 'id', None) if not isinstance(bubble, dict) else bubble.get('id')
         interior_ref = mask
+        gx = gy = None
+        mh, mw = mask.shape
+        r0, r1 = float(rbox[0]), float(rbox[1])
+        inv_sx, inv_sy = 1.0 / sx_ratio, 1.0 / sy_ratio
         for other in page_bubbles:
             oid = getattr(other, 'id', None) if not isinstance(other, dict) else other.get('id')
             if bid is not None and oid == bid:
@@ -2076,8 +2166,8 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
             if not obox or len(obox) != 4:
                 continue
             ox, oy = (float(obox[0]) + float(obox[2])) * 0.5, (float(obox[1]) + float(obox[3])) * 0.5
-            ix, iy = int(round(ox - rbox[0])), int(round(oy - rbox[1]))
-            if not (0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and interior_ref[iy, ix]):
+            ix, iy = int(round((ox - r0) * sx_ratio)), int(round((oy - r1) * sy_ratio))
+            if not (0 <= iy < mh and 0 <= ix < mw and interior_ref[iy, ix]):
                 continue
             dx, dy = ox - cx_b, oy - cy_b
             d_len = float(np.hypot(dx, dy))
@@ -2085,17 +2175,21 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
                 continue
             if mask is interior_ref:
                 mask = interior_ref.copy()
+                yy, xx = np.indices((mh, mw))
+                gx = xx * inv_sx + r0
+                gy = yy * inv_sy + r1
+                distance = None
             gap = min(4.0, d_len * 0.06)
             mask[(gx - (cx_b + ox) * 0.5) * dx + (gy - (cy_b + oy) * 0.5) * dy >= -gap * d_len] = 0
 
     if not np.any(mask):
         return fallback
 
-    cx_local, cy_local, r_max = _distance_core_centroid(mask, core_ratio=0.75)
-    if r_max <= 1.0:
+    cx_local, cy_local, r_max = _distance_core_centroid(mask, core_ratio=0.75, distance=distance)
+    if r_max / max(sx_ratio, sy_ratio) <= 1.0:
         return fallback
-    cx_abs = float(np.clip(rbox[0] + cx_local, 0.0, float(clean_img.width)))
-    cy_abs = float(np.clip(rbox[1] + cy_local, 0.0, float(clean_img.height)))
+    cx_abs = max(0.0, min(float(clean_img.width), rbox[0] + (cx_local + 0.5) / sx_ratio - 0.5))
+    cy_abs = max(0.0, min(float(clean_img.height), rbox[1] + (cy_local + 0.5) / sy_ratio - 0.5))
     return [round(cx_abs, 2), round(cy_abs, 2)]
 
 
@@ -2137,15 +2231,36 @@ def _symmetric_row_halfwidths(safe_mask,cx):
     return out
 
 
-def _anchor_lobe(mask, anchor):
+def _anchor_lobe(mask, anchor, distance=None):
     """Keep the chamber nearest this OCR anchor when a narrow neck joins balloons."""
-    distance=cv2.distanceTransform(mask,cv2.DIST_L2,5)
-    x=int(np.clip(round(anchor[0]),0,mask.shape[1]-1))
-    y=int(np.clip(round(anchor[1]),0,mask.shape[0]-1))
+    if distance is None:
+        distance=cv2.distanceTransform(mask,cv2.DIST_L2,5)
+    dmax=float(distance.max())
+    if dmax<=1.0:
+        return mask
+    h,w=distance.shape
+    # Fast coarse check on 2x subsampled distance map: >98% of single bubbles have 1 lobe.
+    if h>=48 and w>=48:
+        d_small=distance[::2,::2]
+        multi_lobe=False
+        for fraction in (.32,.45,.58,.68):
+            seeds_s=(d_small>dmax*fraction).astype(np.uint8)
+            cnt_s,_=cv2.connectedComponents(seeds_s)
+            if cnt_s<3:continue
+            cnt_s,_,stats_s,_=cv2.connectedComponentsWithStats(seeds_s)
+            sizes_s=stats_s[1:,cv2.CC_STAT_AREA]
+            if int(np.count_nonzero(sizes_s>=max(25,sizes_s.max()*.14)))>=2:
+                multi_lobe=True
+                break
+        if not multi_lobe:
+            return mask
+    x=max(0,min(w-1,int(round(anchor[0]))))
+    y=max(0,min(h-1,int(round(anchor[1]))))
     for fraction in (.32,.45,.58,.68):
-        seeds=(distance>distance.max()*fraction).astype(np.uint8)
-        count,labels,stats,_=cv2.connectedComponentsWithStats(seeds)
+        seeds=(distance>dmax*fraction).astype(np.uint8)
+        count,_=cv2.connectedComponents(seeds)
         if count<3:continue
+        count,labels,stats,_=cv2.connectedComponentsWithStats(seeds)
         sizes=stats[1:,cv2.CC_STAT_AREA]
         kept=np.flatnonzero(sizes>=max(100,sizes.max()*.14))+1
         if len(kept)<2:continue

@@ -176,6 +176,95 @@ class VisualCenterAlgorithmTests(unittest.TestCase):
         self.assertIn("'ฉ':'KeyC'", js)
         self.assertIn('function syncOverlayModeState(', js)
         self.assertIn('fillLabel.dataset.fxSig===fxSig', js)
+        self.assertIn('/visual-centers', js)
+        self.assertIn('function schedulePageVisualCentersPrecompute(', js)
+
+    def test_summary_never_computes_visual_center_and_long_page_perf_budgets(self):
+        """Verify 720x10000px 30-bubble budgets: summary <10ms (no sync compute), 30x VC <80ms, add_bubble <50ms, mask_apply no full-page VC."""
+        W, H = 720, 10000
+        im = Image.new('RGB', (W, H), (205, 210, 218))
+        dr = ImageDraw.Draw(im)
+        bubbles = []
+        step_y = (H - 300) // 30
+        for i in range(30):
+            y0 = 80 + i * step_y
+            if i % 3 == 0:
+                # Oval with long speech tail
+                x0 = 70
+                dr.ellipse((x0, y0, x0 + 200, y0 + 140), fill=(255, 255, 255), outline=(12, 12, 12), width=4)
+                dr.polygon([(x0 + 165, y0 + 108), (x0 + 320, y0 + 235), (x0 + 130, y0 + 132)], fill=(255, 255, 255), outline=(12, 12, 12))
+                dr.line([(x0 + 165, y0 + 108), (x0 + 320, y0 + 235), (x0 + 130, y0 + 132)], fill=(12, 12, 12), width=4)
+                dr.ellipse((x0 + 5, y0 + 5, x0 + 195, y0 + 135), fill=(255, 255, 255))
+                box = [x0, y0, x0 + 320, y0 + 235]
+            elif i % 3 == 1:
+                # Open floating text
+                box = [160, y0 + 30, 380, y0 + 120]
+            else:
+                # Standard oval
+                box = [200, y0 + 20, 450, y0 + 160]
+                dr.ellipse(box, fill=(255, 255, 255), outline=(18, 18, 18), width=4)
+            bubbles.append(core.Bubble(box=box, text=f'T{i}', translation=f'คำแปล {i}', score=0.98, frame_type='normal', font_choice=FONT_NAME))
+
+        # 1. 30-bubble compute_bubble_visual_center strictly on ROI must finish in < 80 ms
+        t0 = time.perf_counter()
+        vcs = [compute_bubble_visual_center(im, b, page_bubbles=bubbles, use_segmenter=False) for b in bubbles]
+        vc_total_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(vc_total_ms, 80.0, f'30-bubble visual_center too slow: {vc_total_ms:.2f} ms')
+        # First bubble (long-tail oval centered at 170, 150) must ignore the tail
+        self.assertLess(math.hypot(vcs[0][0] - 170.0, vcs[0][1] - 150.0), 6.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            img_path = tdir / 'long10k.png'
+            im.save(img_path, compress_level=1)
+            pg = core.Page(path=str(img_path), bubbles=bubbles, processed=True)
+
+            with patch.object(studio, 'ROOT', tdir / 'root'), patch.dict(
+                os.environ, {'MANHWA_DISABLE_BUBBLE_SEG': '1'}
+            ):
+                studio._VISUAL_CENTER_CACHE.clear()
+                studio._IMAGE_SIZE_CACHE.clear()
+                studio.save('longperf', 'Long 10k', [pg], {})
+
+                # 2. summary(page) MUST NOT load images or compute visual_center; returns None when uncached & < 10 ms
+                p_loaded, _ = studio.load('longperf')
+                with patch.object(studio, 'compute_bubble_visual_center', side_effect=AssertionError('summary() must not compute visual_center')), \
+                     patch.object(studio, '_page_clean_image', side_effect=AssertionError('summary() must not load clean image')):
+                    t0 = time.perf_counter()
+                    s_out = studio.summary(p_loaded[0])
+                    sum_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(sum_ms, 10.0, f'summary(page) too slow: {sum_ms:.2f} ms')
+                self.assertTrue(all(b['visual_center'] is None for b in s_out['bubbles']))
+
+                # 3. add_bubble (+ กรอบ [N]) must finish in < 50 ms without computing visual_center
+                with patch.object(studio, 'compute_bubble_visual_center', side_effect=AssertionError('add_bubble must not compute visual_center')):
+                    t0 = time.perf_counter()
+                    r_add = studio.action('longperf', 0, 'add_bubble', {'box': [100, 500, 280, 600]})
+                    add_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(add_ms, 50.0, f'add_bubble too slow: {add_ms:.2f} ms')
+                self.assertEqual(len(r_add['page']['bubbles']), 31)
+
+                # 4. mask_apply (J freehand & M bubble) must NOT recompute visual_center across the page
+                studio.action('longperf', 0, 'mask_stroke', {'freehand': True, 'points': [[150, 140], [190, 150]], 'radius': 10})
+                with patch.object(studio, 'compute_bubble_visual_center', side_effect=AssertionError('mask_apply must not compute visual_center')):
+                    r_ma = studio.action('longperf', 0, 'mask_apply', {'freehand': True, 'method': 'inpaint'})
+                self.assertTrue(r_ma.get('applied'))
+
+                bid0 = r_ma['page']['bubbles'][0]['id']
+                studio.action('longperf', 0, 'mask_start', {'id': bid0})
+                studio.action('longperf', 0, 'mask_stroke', {'id': bid0, 'points': [[140, 140], [180, 155]], 'radius': 10})
+                with patch.object(studio, 'compute_bubble_visual_center', side_effect=AssertionError('mask_apply(M) must not compute visual_center')):
+                    r_ma_b = studio.action('longperf', 0, 'mask_apply', {'id': bid0, 'method': 'inpaint'})
+                self.assertTrue(r_ma_b.get('applied'))
+
+                # 5. On-demand visual-centers endpoint (Shift+C) computes selected bubble and caches by clean image signature
+                r_vc = studio.page_visual_centers('longperf', 0, {'ids': [bid0]})
+                vc0 = r_vc['visual_centers'][bid0]
+                self.assertLess(math.hypot(vc0[0] - 170.0, vc0[1] - 150.0), 6.0)
+                # Second call with same clean image signature must hit cache (0 calls to compute_bubble_visual_center!)
+                with patch.object(studio, 'compute_bubble_visual_center', side_effect=AssertionError('should reuse cached visual_center')):
+                    r_vc2 = studio.page_visual_centers('longperf', 0, {'ids': [bid0]})
+                self.assertEqual(r_vc2['visual_centers'][bid0], vc0)
 
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium')

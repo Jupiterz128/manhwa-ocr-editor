@@ -452,6 +452,7 @@ async function project(k,title){
  $('projectName').textContent=title;n=0;selectedOverlayId='';hideOverlayBar();setSingleSelection(page()?.bubbles[0]?.id||'');drawFrame=false;maskEdit=false;maskFreehand=false;compareOriginal=false;origImgKey='';abortStaleImageFetches();clearBitmapCache();
  if(pages.some(p=>p.source_psd))view='thai';
  fit();refresh();centerViewport(false);
+ schedulePageVisualCentersPrecompute(n);
 }
 let isDesktopRuntime=null;
 async function uploadPsdFileList(fileList,isFolder=false){
@@ -613,6 +614,7 @@ async function selectPage(i){
  const origEl=$('artOrig');
  if(origEl&&origEl.getAttribute('src'))origEl.removeAttribute('src');
  fit();refresh();centerViewport(false);
+ schedulePageVisualCentersPrecompute(n);
 }
 function syncSelectionVisuals(changedIds){
  const host=$('layers'), ov=$('overlay'), p=page();
@@ -6105,6 +6107,58 @@ function renderSmartGuides(vLines,hLines,dists,isPageCenter,sg,bubbleCross=null)
   }
  }
 }
+ let vcPrecomputeTimer=null, vcPrecomputeCtrl=null;
+function hasCachedVisualCenter(b){
+ if(!b)return false;
+ const vc=b.visual_center;
+ if(Array.isArray(vc)&&vc.length===2&&Number.isFinite(Number(vc[0]))&&Number.isFinite(Number(vc[1])))return true;
+ const lvc=b.text_layer?.visual_center;
+ return Array.isArray(lvc)&&lvc.length===2&&Number.isFinite(Number(lvc[0]))&&Number.isFinite(Number(lvc[1]));
+}
+async function ensureBubblesVisualCenters(ids,signal=null){
+ if(!key||!page())return false;
+ const curKey=key, curN=n;
+ const body=Array.isArray(ids)&&ids.length?{ids}:{};
+ try{
+  const resp=await fetch('/api/'+curKey+'/page/'+curN+'/visual-centers',{
+   method:'POST',
+   headers:{'Content-Type':'application/json','x-studio':'editor'},
+   body:JSON.stringify(body),
+   signal:signal||undefined,
+  });
+  if(!resp.ok)return false;
+  const r=await resp.json();
+  const map=r&&r.visual_centers;
+  if(!map||key!==curKey||n!==curN)return false;
+  const p=page();
+  if(!p||!Array.isArray(p.bubbles))return false;
+  for(const tb of p.bubbles){
+   const vc=map[tb.id];
+   if(Array.isArray(vc)&&vc.length===2&&Number.isFinite(Number(vc[0]))&&Number.isFinite(Number(vc[1]))){
+    tb.visual_center=[Number(vc[0]),Number(vc[1])];
+   }
+  }
+  return true;
+ }catch(_){
+  return false;
+ }
+}
+function schedulePageVisualCentersPrecompute(pageIdx){
+ if(vcPrecomputeTimer){clearTimeout(vcPrecomputeTimer);vcPrecomputeTimer=null}
+ if(vcPrecomputeCtrl){try{vcPrecomputeCtrl.abort()}catch(_){} vcPrecomputeCtrl=null}
+ const curKey=key, curN=Number(pageIdx);
+ const p=pages[curN];
+ if(!curKey||!p||!Array.isArray(p.bubbles)||!p.bubbles.length)return;
+ if(p.bubbles.every(b=>hasCachedVisualCenter(b)))return;
+ vcPrecomputeTimer=setTimeout(()=>{
+  vcPrecomputeTimer=null;
+  if(key!==curKey||n!==curN)return;
+  const curP=page();
+  if(!curP||!Array.isArray(curP.bubbles)||curP.bubbles.every(b=>hasCachedVisualCenter(b)))return;
+  vcPrecomputeCtrl=new AbortController();
+  ensureBubblesVisualCenters(null,vcPrecomputeCtrl.signal);
+ },150);
+}
 function getBubbleVisualCenter(b){
  if(!b)return null;
  const vc=b.visual_center;
@@ -8163,6 +8217,8 @@ async function centerSelectedBubblesInVisualCenter(){
  const W=p.width, H=p.height;
  const textTargets=targets.filter(tb=>tb&&tb.translation&&tb.translation.trim()&&(tb.text_layer?.editor_box||tb.text_layer?.box));
  if(!textTargets.length){info('กรอบที่เลือกยังไม่มีข้อความไทยสำหรับจัดกึ่งกลาง');return}
+ const missingVcIds=textTargets.filter(tb=>!hasCachedVisualCenter(tb)).map(tb=>tb.id);
+ if(missingVcIds.length){await ensureBubblesVisualCenters(missingVcIds)}
  if(textTargets.length>1){
   const before=captureGroupProps(textTargets);
   const batchItems=[];

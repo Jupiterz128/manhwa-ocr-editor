@@ -466,6 +466,19 @@ def project_font_preset(key):
     return default_preset_name()
 
 
+def _preset_font_choice_fast(preset_name, frame_type='normal'):
+    """Fast font choice lookup for a preset without triggering a cold fontTools catalog scan."""
+    presets = load_font_presets()
+    mapping = presets.get(preset_name) or presets.get('1. มังฮวาเกาหลี') or DEFAULT_FONT_PRESETS['1. มังฮวาเกาหลี']
+    ftype = frame_type or 'normal'
+    avail = set(all_font_choices())
+    for raw in (mapping.get(ftype, FONT_NAME), mapping.get('normal', FONT_NAME), FONT_NAME):
+        cand = normalize_font_choice(raw)
+        if cand in avail:
+            return cand
+    return FONT_NAME
+
+
 def resolve_preset_font(preset_name, frame_type='normal'):
     """Resolve installed (font_choice, postscript) for a given frame_type in the active font profile."""
     presets = load_font_presets()
@@ -639,6 +652,33 @@ def _has_clean_image(page):
 
 _VISUAL_CENTER_CACHE = {}
 _MAX_VISUAL_CENTER_CACHE = 2048
+_VISUAL_CENTER_BG_INFLIGHT: set[tuple] = set()
+_IMAGE_SIZE_CACHE: dict[tuple, tuple[int, int]] = {}
+_MAX_IMAGE_SIZE_CACHE = 512
+
+
+class _SizeOnlyImage:
+    __slots__ = ('width', 'height', 'size')
+
+    def __init__(self, width: int, height: int):
+        self.width = int(width)
+        self.height = int(height)
+        self.size = (self.width, self.height)
+
+
+def _page_image_size(page) -> tuple[int, int]:
+    sig = _file_sig(page.path)
+    with _cache_lock:
+        hit = _IMAGE_SIZE_CACHE.get(sig)
+        if hit is not None:
+            return hit
+    with Image.open(page.path) as im:
+        size = (int(im.width), int(im.height))
+    with _cache_lock:
+        _IMAGE_SIZE_CACHE[sig] = size
+        while len(_IMAGE_SIZE_CACHE) > _MAX_IMAGE_SIZE_CACHE:
+            _IMAGE_SIZE_CACHE.pop(next(iter(_IMAGE_SIZE_CACHE)))
+    return size
 
 
 def _valid_visual_center(vc):
@@ -649,44 +689,68 @@ def _valid_visual_center(vc):
     )
 
 
-def _ensure_page_visual_centers(page, clean_img=None, *, force=False, use_segmenter=False):
-    """Ensure every bubble on `page` has a cached `visual_center: [cx, cy]`.
+def _vc_cache_key(img_sig, b):
+    return (
+        img_sig,
+        b.id,
+        tuple(round(float(v), 2) for v in b.box),
+        str(getattr(b, 'frame_type', '') or ''),
+    )
 
-    Uses persisted `b.visual_center` first, then an in-memory LRU cache keyed by
-    clean-image signature + bubble geometry so repeated `state()` calls and drags
-    incur zero image processing overhead.
+
+def _cached_bubble_visual_center(page, b, img_sig=None):
+    """Read-only lookup of a bubble's cached visual_center (< 0.01 ms, never loads images)."""
+    vc = getattr(b, 'visual_center', None)
+    if _valid_visual_center(vc):
+        return [round(float(vc[0]), 2), round(float(vc[1]), 2)]
+    if img_sig is not None:
+        ck = _vc_cache_key(img_sig, b)
+        with _cache_lock:
+            hit = _VISUAL_CENTER_CACHE.get(ck)
+        if hit is not None:
+            return list(hit)
+    return None
+
+
+def _compute_page_visual_centers(page, bubble_ids=None, clean_img=None, *, force=False, use_segmenter=False):
+    """Compute visual_center for selected (or missing) bubbles on `page` using ROI + cache.
+
+    Never called inside `summary(page)`. Intended for on-demand requests (`Shift+C`,
+    `[จัดฟอนต์ตามโปรไฟล์]`) or non-blocking background precomputation.
     """
     bubbles = getattr(page, 'bubbles', None) or []
     if not bubbles:
-        return False
-    missing = [b for b in bubbles if force or not _valid_visual_center(getattr(b, 'visual_center', None))]
-    if not missing:
-        return False
+        return {}
+    id_filter = set(bubble_ids) if bubble_ids is not None else None
+    targets = [b for b in bubbles if id_filter is None or b.id in id_filter]
+    if not targets:
+        return {}
     try:
         img_sig = _page_image_state_sig(page, 'clean') if (getattr(page, 'path', '') and Path(page.path).is_file()) else None
     except Exception:
         img_sig = None
 
-    still_missing = []
-    updated = False
-    if not force and img_sig is not None:
+    results = {}
+    to_compute = []
+    if not force:
         with _cache_lock:
-            for b in missing:
-                ck = (img_sig, b.id, tuple(round(float(v), 2) for v in b.box), str(getattr(b, 'frame_type', '') or ''))
-                hit = _VISUAL_CENTER_CACHE.get(ck)
+            for b in targets:
+                ck = _vc_cache_key(img_sig, b)
+                hit = _VISUAL_CENTER_CACHE.get(ck) if img_sig is not None else None
                 if hit is not None:
-                    b.visual_center = list(hit)
-                    updated = True
+                    val = list(hit)
+                    b.visual_center = val
+                    results[b.id] = val
+                elif _valid_visual_center(getattr(b, 'visual_center', None)) and id_filter is None:
+                    val = [round(float(b.visual_center[0]), 2), round(float(b.visual_center[1]), 2)]
+                    results[b.id] = val
                 else:
-                    still_missing.append((b, ck))
+                    to_compute.append((b, ck))
     else:
-        still_missing = [
-            (b, (img_sig, b.id, tuple(round(float(v), 2) for v in b.box), str(getattr(b, 'frame_type', '') or '')))
-            for b in missing
-        ]
+        to_compute = [(b, _vc_cache_key(img_sig, b)) for b in targets]
 
-    if not still_missing:
-        return updated
+    if not to_compute:
+        return results
 
     img = clean_img
     if img is None and img_sig is not None:
@@ -694,7 +758,7 @@ def _ensure_page_visual_centers(page, clean_img=None, *, force=False, use_segmen
             img = _page_clean_image(page)
         except Exception:
             img = None
-    for b, ck in still_missing:
+    for b, ck in to_compute:
         if img is not None:
             try:
                 vc = compute_bubble_visual_center(
@@ -708,19 +772,84 @@ def _ensure_page_visual_centers(page, clean_img=None, *, force=False, use_segmen
                   round((float(b.box[1]) + float(b.box[3])) * 0.5, 2)]
         val = [round(float(vc[0]), 2), round(float(vc[1]), 2)]
         b.visual_center = val
-        updated = True
+        results[b.id] = val
         if img_sig is not None:
             with _cache_lock:
                 _VISUAL_CENTER_CACHE[ck] = tuple(val)
                 while len(_VISUAL_CENTER_CACHE) > _MAX_VISUAL_CENTER_CACHE:
                     _VISUAL_CENTER_CACHE.pop(next(iter(_VISUAL_CENTER_CACHE)))
-    return updated
+    return results
+
+
+def _sync_cached_visual_centers_to_project(key: str, n: int, computed: dict, ref_boxes: dict):
+    """Best-effort update of in-memory _PROJECT_CACHE bubble visual_centers without touching global lock or disk."""
+    if not computed:
+        return
+    ck = (str(ROOT.resolve()), str(key))
+    with _cache_lock:
+        ent = _PROJECT_CACHE.get(ck)
+        if ent is None:
+            return
+        pages = ent.get('pages') or []
+        if not (0 <= n < len(pages)):
+            return
+        for b in pages[n].bubbles:
+            vc = computed.get(b.id)
+            if vc is not None and tuple(round(float(v), 2) for v in b.box) == ref_boxes.get(b.id):
+                b.visual_center = list(vc)
+
+
+def _schedule_page_visual_centers_bg(key: str, n: int):
+    """Launch a non-blocking daemon thread to warm visual_centers for page `n` once per clean-image sig."""
+    try:
+        pages, _ = load(key)
+        if not (0 <= n < len(pages)):
+            return False
+        p = pages[n]
+        if not p.bubbles:
+            return False
+        if all(_valid_visual_center(getattr(b, 'visual_center', None)) for b in p.bubbles):
+            return False
+        img_sig = _page_image_state_sig(p, 'clean') if (getattr(p, 'path', '') and Path(p.path).is_file()) else None
+        job_key = (str(ROOT.resolve()), str(key), int(n), img_sig)
+        with _cache_lock:
+            if job_key in _VISUAL_CENTER_BG_INFLIGHT:
+                return False
+            _VISUAL_CENTER_BG_INFLIGHT.add(job_key)
+    except Exception:
+        return False
+
+    def _worker():
+        try:
+            ref_boxes = {b.id: tuple(round(float(v), 2) for v in b.box) for b in p.bubbles}
+            computed = _compute_page_visual_centers(p, use_segmenter=False)
+            _sync_cached_visual_centers_to_project(key, n, computed, ref_boxes)
+        except Exception:
+            pass
+        finally:
+            with _cache_lock:
+                _VISUAL_CENTER_BG_INFLIGHT.discard(job_key)
+
+    threading.Thread(target=_worker, name=f'vc-bg-{key}-{n}', daemon=True).start()
+    return True
+
+
+def _ensure_page_visual_centers(page, clean_img=None, *, force=False, use_segmenter=False):
+    """Explicitly compute missing visual_centers for a page (never called by `summary(page)`)."""
+    return bool(_compute_page_visual_centers(page, clean_img=clean_img, force=force, use_segmenter=use_segmenter))
 
 
 def summary(page):
-    with Image.open(page.path) as im:
-        width, height = im.size
-    _ensure_page_visual_centers(page)
+    width, height = _page_image_size(page)
+    bubbles = page.bubbles or []
+    clean_sig = None
+    if bubbles and _VISUAL_CENTER_CACHE:
+        if any(not _valid_visual_center(getattr(b, 'visual_center', None)) for b in bubbles):
+            try:
+                if getattr(page, 'path', '') and Path(page.path).is_file():
+                    clean_sig = _page_image_state_sig(page, 'clean')
+            except Exception:
+                clean_sig = None
     src_psd = str(getattr(page, 'source_psd_path', '') or '')
     return dict(
         id=page.id,
@@ -742,11 +871,17 @@ def summary(page):
         ],
         bubbles=[
             {
-                k: v
-                for k, v in asdict(b).items()
-                if k in ('id', 'box', 'text', 'translation', 'score', 'frame_type', 'text_layer', 'font_choice', 'visual_center')
+                'id': b.id,
+                'box': list(b.box),
+                'text': b.text,
+                'translation': b.translation,
+                'score': b.score,
+                'frame_type': b.frame_type,
+                'text_layer': b.text_layer,
+                'font_choice': b.font_choice,
+                'visual_center': _cached_bubble_visual_center(page, b, img_sig=clean_sig),
             }
-            for b in page.bubbles
+            for b in bubbles
         ],
     )
 
@@ -2090,6 +2225,10 @@ def apply_font_preset(key: str, d: dict):
         for p in targets:
             raw_im = _page_original_image(p)
             work_im = _page_clean_image(p)
+            try:
+                clean_sig = _page_image_state_sig(p, 'clean') if (getattr(p, 'path', '') and Path(p.path).is_file()) else None
+            except Exception:
+                clean_sig = None
             anchors = [copy.copy(item) for item in p.bubbles]
             for anchor in anchors:
                 if anchor.engine == 'MTP' and len(anchor.lines)==1 and anchor.lines[0].get('engine')=='MTP':
@@ -2137,9 +2276,29 @@ def apply_font_preset(key: str, d: dict):
                 candidate.text_offset = []
                 candidate.custom_rotation = previous.get('custom_rotation') if is_psd_bubble else None
                 candidate.manual_font = False
-                vc = compute_bubble_visual_center(
-                    work_im, candidate, page_bubbles=anchors, interior_region=region
-                )
+                if region is None and candidate.translation.strip():
+                    try:
+                        region = _bubble_interior_region(work_im, candidate, anchors)
+                    except Exception:
+                        region = None
+                vc = None
+                ck = _vc_cache_key(clean_sig, candidate) if clean_sig is not None else None
+                if ck is not None and region is None:
+                    with _cache_lock:
+                        hit_vc = _VISUAL_CENTER_CACHE.get(ck)
+                    if hit_vc is not None:
+                        vc = list(hit_vc)
+                if vc is None:
+                    vc = compute_bubble_visual_center(
+                        work_im, candidate, page_bubbles=anchors, interior_region=region, use_segmenter=False
+                    )
+                    if ck is not None and _valid_visual_center(vc):
+                        val_t = (round(float(vc[0]), 2), round(float(vc[1]), 2))
+                        vc = list(val_t)
+                        with _cache_lock:
+                            _VISUAL_CENTER_CACHE[ck] = val_t
+                            while len(_VISUAL_CENTER_CACHE) > _MAX_VISUAL_CENTER_CACHE:
+                                _VISUAL_CENTER_CACHE.pop(next(iter(_VISUAL_CENTER_CACHE)))
                 candidate.visual_center = vc
                 if candidate.translation.strip():
                     try:
@@ -3897,6 +4056,25 @@ def api_get_page_overlay_image(key: str, n: int, oid: str):
     )
 
 
+@app.post('/api/{key}/page/{n}/visual-centers')
+def page_visual_centers(key: str, n: int, d: dict = None):
+    """Non-blocking on-demand / background visual_center computation for page `n`.
+
+    Does NOT acquire global `lock` or write to SQLite so it never blocks
+    `summary(page)`, `Ctrl+S`, page switching, `add_bubble`, or `mask_apply`.
+    """
+    payload = d if isinstance(d, dict) else {}
+    raw_ids = payload.get('ids')
+    req_ids = [str(x) for x in raw_ids if x] if isinstance(raw_ids, list) and raw_ids else None
+    force = bool(payload.get('force', False))
+    pages, _ = load(key)
+    p, _ = find(pages, n, None)
+    ref_boxes = {b.id: tuple(round(float(v), 2) for v in b.box) for b in p.bubbles}
+    computed = _compute_page_visual_centers(p, bubble_ids=req_ids, force=force, use_segmenter=False)
+    _sync_cached_visual_centers_to_project(key, n, computed, ref_boxes)
+    return dict(page_index=n, visual_centers=computed)
+
+
 @app.post('/api/{key}/page/{n}/{action}')
 def action(key: str, n: int, action: str, d: dict):
     with lock:
@@ -3965,14 +4143,33 @@ def action(key: str, n: int, action: str, d: dict):
                 note='ยกเลิกโหมดคลีนอิสระแล้ว' if is_freehand else 'ยกเลิกการแก้ Mask แล้ว (ไม่บันทึกทับ)',
             )
         targets = [b] if b else p.bubbles
-        im = _page_original_image(p)
-        clean_src = _page_clean_base_image(p)
+        page_w, page_h = _page_image_size(p)
+        size_im = _SizeOnlyImage(page_w, page_h)
+        _im_cache = [None]
+        _clean_src_cache = [None]
+
+        def get_im():
+            if _im_cache[0] is None:
+                _im_cache[0] = _page_original_image(p)
+            return _im_cache[0]
+
+        def get_clean_src():
+            if _clean_src_cache[0] is None:
+                _clean_src_cache[0] = _page_clean_base_image(p)
+            return _clean_src_cache[0]
+
+        def _text_update_im(target_b, patch):
+            tr_val = patch.get('translation', getattr(target_b, 'translation', ''))
+            if str(tr_val or '').strip() and (not getattr(target_b, 'text_layer', None) or 'translation' in patch):
+                return get_im()
+            return size_im
+
         note = ''
         extra_out = {}
         active_preset = str(d.get('font_preset') or project_font_preset(key))
         if action=='pick_color' and (b or is_freehand):
             xy=[int(value) for value in d['point']]
-            pick_im = _page_clean_image(p) if _has_clean_image(p) else im
+            pick_im = _page_clean_image(p) if _has_clean_image(p) else get_im()
             if len(xy)!=2 or not (0<=xy[0]<pick_im.width and 0<=xy[1]<pick_im.height):raise ValueError('เลือกจุดภายในภาพ')
             return dict(color=list(pick_im.convert('RGB').getpixel(tuple(xy))))
         if action == 'batch_edit':
@@ -3991,7 +4188,7 @@ def action(key: str, n: int, action: str, d: dict):
                 target_b = by_id.get(entry.get('id'))
                 if target_b is None:
                     continue
-                text_update(im, p, target_b, entry, font_preset=active_preset)
+                text_update(_text_update_im(target_b, entry), p, target_b, entry, font_preset=active_preset)
                 if 'bubble_box' in entry:
                     masks.pop(target_b.id, None)
                     masks.pop('undo:' + target_b.id, None)
@@ -4068,8 +4265,9 @@ def action(key: str, n: int, action: str, d: dict):
                 dx = float(entry.get('dx') or 0.0)
                 dy = float(entry.get('dy') or 0.0)
                 if 'bubble_box' in entry and entry['bubble_box'] is not None:
-                    cloned_data['box'] = _clip_bubble_box(entry['bubble_box'], im, allow_outside=True)
+                    cloned_data['box'] = _clip_bubble_box(entry['bubble_box'], size_im, allow_outside=True)
                     cloned_data['quad'] = []
+                    cloned_data['visual_center'] = []
                 elif dx or dy:
                     cloned_data['box'] = [
                         int(round(cloned_data['box'][0] + dx)),
@@ -4126,7 +4324,7 @@ def action(key: str, n: int, action: str, d: dict):
             extra_out['created'] = created_records
             note = f'ก๊อปปี้กรอบแล้ว {len(created_ids)} กรอบ'
         elif action == 'edit' and b:
-            text_update(im, p, b, d, font_preset=active_preset)
+            text_update(_text_update_im(b, d), p, b, d, font_preset=active_preset)
             if 'font_choice' in d or 'frame_type' in d:
                 category = b.frame_type or b.detected_frame_type or 'normal'
                 font = resolve_font(b.font_choice)
@@ -4178,8 +4376,8 @@ def action(key: str, n: int, action: str, d: dict):
             extra_out.update(previous=previous, applied=applied)
             note = f"เปลี่ยนฟอนต์ทั้งหน้า ({len(applied)} บอลลูน) {d.get('font', '')} เรียบร้อย"
         elif action == 'add_bubble':
-            box = _clip_bubble_box(d.get('box'), im)
-            default_font, _ = resolve_preset_font(active_preset, 'normal')
+            box = _clip_bubble_box(d.get('box'), size_im)
+            default_font = _preset_font_choice_fast(active_preset, 'normal')
             new_b = core.Bubble(
                 box=box,
                 text='',
@@ -4202,16 +4400,17 @@ def action(key: str, n: int, action: str, d: dict):
             note = 'ลบกรอบแล้ว'
         elif action == 'ocr_bubble' and b:
             lang = d.get('lang', 'ko+en')
-            txt, sc = _ocr_single_bubble_rapid(im, b, lang=lang)
+            txt, sc = _ocr_single_bubble_rapid(get_im(), b, lang=lang)
             extra_out['text'] = txt
             extra_out['score'] = sc
             note = f'RapidOCR ช่องนี้สำเร็จ ({round(sc * 100)}%)' if txt else 'RapidOCR ไม่พบข้อความในกรอบนี้'
         elif action == 'fx' and b and b.translation:
-            sampled=sample_style(im,_page_clean_image(p) if _has_clean_image(p) else None,b,include_color=True)
+            im_fx = get_im()
+            sampled=sample_style(im_fx,_page_clean_image(p) if _has_clean_image(p) else None,b,include_color=True)
             if 'color' not in sampled:
                 raise ValueError('ดูดสี Auto: แยกเนื้อตัวอักษรจากพื้นหลังไม่ได้')
             color=sampled.pop('color')
-            text_update(im,p,b,{'style':sampled,'color':color})
+            text_update(im_fx,p,b,{'style':sampled,'color':color})
             number=p.bubbles.index(b)+1
             stroke='เปิด' if sampled['stroke']['enabled'] else 'ปิด'
             gradient='เปิด' if sampled['gradient']['enabled'] else 'ปิด'
@@ -4225,7 +4424,7 @@ def action(key: str, n: int, action: str, d: dict):
                 masks.pop(old.id, None)
                 masks.pop('undo:' + old.id, None)
                 mask_sessions.pop((key, n, old.id), None)
-            p.bubbles = _filter_ocr_bubbles(reader(lang=lang, engine=engine, neural=True, type_scan=False).scan(im))
+            p.bubbles = _filter_ocr_bubbles(reader(lang=lang, engine=engine, neural=True, type_scan=False).scan(get_im()))
             for item in p.bubbles:
                 item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
             p.clean_patches = []
@@ -4253,9 +4452,9 @@ def action(key: str, n: int, action: str, d: dict):
             for item in targets:
                 if not item.manual_font and not (item.text_layer or {}).get('manual_font'):
                     item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
-                text_update(im, p, item, {'translation': item.translation}, font_preset=active_preset)
+                text_update(get_im(), p, item, {'translation': item.translation}, font_preset=active_preset)
         elif action == 'paint' and b:
-            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(clean_src, b)
+            reg = decode_region(masks[b.id]) if b.id in masks else prepare_region(get_clean_src(), b)
             history = masks.setdefault('undo:' + b.id, [])
             history.append(masks.get(b.id))
             del history[:-8]
@@ -4364,6 +4563,7 @@ def action(key: str, n: int, action: str, d: dict):
             return dict(page=summary(p), has_preview=False, note='ยกเลิกโหมดคลีนอิสระแล้ว')
         elif action == 'mask_start' and b:
             mask_sessions.pop((key, n, b.id), None)
+            clean_src = get_clean_src()
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
             mask_src = compose_page(clean_src, other) if other else clean_src
             sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
@@ -4375,6 +4575,7 @@ def action(key: str, n: int, action: str, d: dict):
                 note='โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview หรือ Enter เพื่อบันทึก',
             )
         elif action=='mask_rebuild' and b:
+            clean_src = get_clean_src()
             other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
             mask_src = compose_page(clean_src, other) if other else clean_src
             sess=_get_or_init_mask_session(key,n,mask_src,b,masks)
@@ -4386,6 +4587,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'mask_undo' and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
+                clean_src = get_clean_src()
                 other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
                 mask_src = compose_page(clean_src, other) if other else clean_src
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
@@ -4402,11 +4604,12 @@ def action(key: str, n: int, action: str, d: dict):
         elif action in ('mask_preview', 'mask_inpaint') and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
+                clean_src = get_clean_src()
                 other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
                 mask_src = compose_page(clean_src, other) if other else clean_src
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             else:
-                mask_src = sess.get('source') or clean_src
+                mask_src = sess.get('source') or get_clean_src()
             reg = sess['region']
             cleaner = get_cleaner()
             if action == 'mask_inpaint' or d.get('engine') == 'diffusion':
@@ -4432,6 +4635,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'mask_apply' and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
+                clean_src = get_clean_src()
                 other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
                 mask_src = compose_page(clean_src, other) if other else clean_src
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
@@ -4506,6 +4710,7 @@ def action(key: str, n: int, action: str, d: dict):
             return dict(page=summary(p), restored=True, note='คืนสภาพภาพคลีนแล้ว')
         elif action == 'clean':
             cleaner = get_cleaner()
+            clean_src = get_clean_src()
             review = 0
             for item in targets:
                 reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(clean_src,item)
