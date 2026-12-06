@@ -11,6 +11,108 @@ import uuid
 from PIL import Image
 
 COMPONENT_VERSION='5.0'
+SSAA_SMALL_FONT_THRESHOLD=60
+SSAA_SCALE_SMALL=3
+SSAA_SCALE_LARGE=2
+MAX_RENDER_FONT_SIZE=720
+MAX_RENDER_DIB_PIXELS=80_000_000
+
+
+def choose_ssaa_scale(font_size, scale_override=None):
+    """Return SSAA supersampling factor: 3x for small fonts (< 60px), 2x for large fonts (>= 60px)."""
+    if scale_override is not None:
+        return max(1, min(4, int(scale_override)))
+    try:
+        sz=float(font_size)
+    except (TypeError,ValueError):
+        sz=24.0
+    return SSAA_SCALE_SMALL if sz<SSAA_SMALL_FONT_THRESHOLD else SSAA_SCALE_LARGE
+
+
+def pad_rgba_to_scale_multiple(tile_rgba, scale, min_margin_1x=0):
+    """Pad an RGBA tile symmetrically so dimensions are exact multiples of `scale`."""
+    sc=max(1,int(scale or 1))
+    rgba=tile_rgba.convert('RGBA')
+    if sc<=1:
+        return rgba,rgba.size
+    rw,rh=rgba.size
+    margin_1x=max(0,int(min_margin_1x))
+    w_1x=max(1,int((rw+sc-1)//sc)+margin_1x*2)
+    h_1x=max(1,int((rh+sc-1)//sc)+margin_1x*2)
+    w_hi=w_1x*sc
+    h_hi=h_1x*sc
+    if w_hi==rw and h_hi==rh:
+        return rgba,(w_1x,h_1x)
+    left_pad=(w_hi-rw)//2
+    top_pad=(h_hi-rh)//2
+    padded=Image.new('RGBA',(w_hi,h_hi),(0,0,0,0))
+    padded.paste(rgba,(left_pad,top_pad))
+    return padded,(w_1x,h_1x)
+
+
+def downsample_alpha_f32(alpha_f, target_size):
+    """Downsample a float32 alpha field (0..1) to `target_size` using LANCZOS."""
+    import numpy as np
+    tw,th=max(1,int(target_size[0])),max(1,int(target_size[1]))
+    arr=np.ascontiguousarray(alpha_f,dtype=np.float32)
+    if arr.shape[1]==tw and arr.shape[0]==th:
+        return np.clip(arr,0.0,1.0)
+    im_a=Image.fromarray(arr,mode='F')
+    out=np.asarray(im_a.resize((tw,th),Image.Resampling.LANCZOS),dtype=np.float32)
+    return np.clip(out,0.0,1.0)
+
+
+def downsample_rgba_premultiplied(tile_rgba, target_size):
+    """Downsample RGBA image using premultiplied-alpha float32 LANCZOS to eliminate dark/white halos."""
+    import numpy as np
+    tw,th=max(1,int(target_size[0])),max(1,int(target_size[1]))
+    rgba=tile_rgba.convert('RGBA')
+    if rgba.size==(tw,th):
+        return rgba
+    arr=np.asarray(rgba,dtype=np.float32)
+    a=arr[:,:,3]*(1.0/255.0)
+    r_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,0]*a,dtype=np.float32),mode='F').resize((tw,th),Image.Resampling.LANCZOS)
+    g_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,1]*a,dtype=np.float32),mode='F').resize((tw,th),Image.Resampling.LANCZOS)
+    b_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,2]*a,dtype=np.float32),mode='F').resize((tw,th),Image.Resampling.LANCZOS)
+    a_rs=Image.fromarray(np.ascontiguousarray(a,dtype=np.float32),mode='F').resize((tw,th),Image.Resampling.LANCZOS)
+    a_raw=np.asarray(a_rs,dtype=np.float32)
+    aa=np.clip(a_raw,0.0,1.0)
+    mask=a_raw>(0.5/255.0)
+    safe_a=np.where(mask,a_raw,1.0)
+    out=np.zeros((th,tw,4),dtype=np.uint8)
+    out[:,:,0]=np.where(mask,np.clip(np.round(np.asarray(r_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,1]=np.where(mask,np.clip(np.round(np.asarray(g_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,2]=np.where(mask,np.clip(np.round(np.asarray(b_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,3]=np.clip(np.round(aa*255.0),0.0,255.0).astype(np.uint8)
+    return Image.fromarray(out,mode='RGBA')
+
+
+def rotate_rgba_premultiplied(tile_rgba, angle_deg):
+    """Rotate RGBA image using premultiplied-alpha float32 BICUBIC so rotated edges stay fringe-free."""
+    import numpy as np
+    rgba=tile_rgba.convert('RGBA')
+    if abs(float(angle_deg))<0.05:
+        return rgba
+    arr=np.asarray(rgba,dtype=np.float32)
+    a=arr[:,:,3]*(1.0/255.0)
+    rot_ang=-float(angle_deg)
+    r_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,0]*a,dtype=np.float32),mode='F').rotate(rot_ang,resample=Image.Resampling.BICUBIC,expand=True,fillcolor=0.0)
+    g_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,1]*a,dtype=np.float32),mode='F').rotate(rot_ang,resample=Image.Resampling.BICUBIC,expand=True,fillcolor=0.0)
+    b_pm=Image.fromarray(np.ascontiguousarray(arr[:,:,2]*a,dtype=np.float32),mode='F').rotate(rot_ang,resample=Image.Resampling.BICUBIC,expand=True,fillcolor=0.0)
+    a_rt=Image.fromarray(np.ascontiguousarray(a,dtype=np.float32),mode='F').rotate(rot_ang,resample=Image.Resampling.BICUBIC,expand=True,fillcolor=0.0)
+    a_raw=np.asarray(a_rt,dtype=np.float32)
+    aa=np.clip(a_raw,0.0,1.0)
+    mask=a_raw>(0.5/255.0)
+    safe_a=np.where(mask,a_raw,1.0)
+    th,tw=aa.shape
+    out=np.zeros((th,tw,4),dtype=np.uint8)
+    out[:,:,0]=np.where(mask,np.clip(np.round(np.asarray(r_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,1]=np.where(mask,np.clip(np.round(np.asarray(g_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,2]=np.where(mask,np.clip(np.round(np.asarray(b_pm,dtype=np.float32)/safe_a),0.0,255.0),0.0).astype(np.uint8)
+    out[:,:,3]=np.clip(np.round(aa*255.0),0.0,255.0).astype(np.uint8)
+    res=Image.fromarray(out,mode='RGBA')
+    bb=res.getchannel('A').getbbox()
+    return res.crop(bb) if bb else res
 
 WINDOWS_FONT_EXTS=frozenset({'.ttf','.otf','.ttc'})
 _FONT_SCAN_LOCK=threading.RLock()
@@ -500,7 +602,7 @@ class TextRenderer:
         except Exception:self.close();raise
 
     def _get_styled_hfont(self,font_meta=None,size_px=None):
-        sz_i=max(6,min(220,int(round(float(size_px if size_px is not None else self.size)))))
+        sz_i=max(6,min(MAX_RENDER_FONT_SIZE,int(round(float(size_px if size_px is not None else self.size)))))
         if font_meta is None and sz_i==self.size:
             return self.font,self.primary_ascent,self.primary_descent,self.primary_height
         if font_meta is None:
@@ -738,7 +840,7 @@ class TextRenderer:
                 if isinstance(sp,dict):
                     if int(sp.get('start',0))<=idx<int(sp.get('end',0)):
                         if sp.get('size') is not None:
-                            eff_size=max(6,min(220,int(round(float(sp['size'])))))
+                            eff_size=max(6,min(MAX_RENDER_FONT_SIZE,int(round(float(sp['size'])))))
                         if sp.get('font_meta') is not None:
                             eff_meta=sp['font_meta']
             eff_cmap=(eff_meta.get('cmap') if eff_meta is not None else self.primary_cmap)
@@ -821,7 +923,7 @@ class TextRenderer:
                 baselines.append(baselines[-1]+m['leading'])
         width=max(2,max_w+pad*2)
         height=max(2,baselines[-1]+line_metrics[-1]['descent']+pad)
-        if width*height>24_000_000:
+        if width*height>MAX_RENDER_DIB_PIXELS:
             raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
         header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
         bits=c.c_void_p();bitmap=self.g.CreateDIBSection(self.dc,c.byref(header),0,c.byref(bits),None,0)
@@ -916,11 +1018,55 @@ class TextRenderer:
         finally:
             self.g.SelectObject(self.dc,previous);self.g.DeleteObject(bitmap)
 
-    def render_rich(self,lines,alignment='center',base_color=(0,0,0),line_spans=None):
-        """Render shaped Thai lines with alignment, base RGB color, Auto Leading 120%, and per-line style spans."""
+    @staticmethod
+    def _scale_line_spans(line_spans, factor):
+        if not line_spans or factor==1:
+            return line_spans
+        out=[]
+        for ls in line_spans:
+            if not ls:
+                out.append(ls)
+                continue
+            row=[]
+            for sp in ls:
+                if isinstance(sp,dict):
+                    nsp=dict(sp)
+                    if nsp.get('size') is not None:
+                        nsp['size']=float(nsp['size'])*factor
+                    row.append(nsp)
+                else:
+                    row.append(sp)
+            out.append(row)
+        return out
+
+    def render_rich(self,lines,alignment='center',base_color=(0,0,0),line_spans=None,ssaa='auto'):
+        """Render shaped Thai lines with alignment, base RGB color, Auto Leading 120%, per-line style spans, and optional SSAA."""
         import numpy as np
         if not lines:
             raise ValueError('ไม่มีข้อความสำหรับเรนเดอร์')
+        if ssaa=='auto' or ssaa is None:
+            eff_scale=choose_ssaa_scale(self.size) if self.size<=220 else 1
+        else:
+            eff_scale=max(1,min(4,int(ssaa)))
+        if eff_scale>1:
+            for cand_sc in range(eff_scale,0,-1):
+                if cand_sc==1:
+                    break
+                hi_size=int(round(self.size*cand_sc))
+                if hi_size>MAX_RENDER_FONT_SIZE:
+                    continue
+                try:
+                    scaled_spans=self._scale_line_spans(line_spans,cand_sc)
+                    with TextRenderer(hi_size,self.font_path,self.family,self.weight,self.italic) as hi_r:
+                        hi_tile=hi_r.render_rich(lines,alignment=alignment,base_color=base_color,line_spans=scaled_spans,ssaa=1)
+                    padded_hi,target_1x=pad_rgba_to_scale_multiple(hi_tile,cand_sc,min_margin_1x=0)
+                    down=downsample_rgba_premultiplied(padded_hi,target_1x)
+                    bb=down.getchannel('A').getbbox()
+                    return down.crop(bb) if bb else down
+                except ValueError as exc:
+                    if 'พื้นที่ข้อความใหญ่เกินไป' in str(exc):
+                        continue
+                    raise
         align=str(alignment or 'center').strip().lower()
         if align not in ('left','center','right'):
             align='center'
@@ -955,7 +1101,7 @@ class TextRenderer:
         pad=self.size
         width=max(2,max_w+pad*2)
         height=max(2,max_h+(len(lines)-1)*spacing+pad*2)
-        if width*height>24_000_000:
+        if width*height>MAX_RENDER_DIB_PIXELS:
             raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
         header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
         bits=c.c_void_p();bitmap=self.g.CreateDIBSection(self.dc,c.byref(header),0,c.byref(bits),None,0)

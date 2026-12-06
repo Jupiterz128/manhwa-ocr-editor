@@ -3275,14 +3275,23 @@ def rendered_tile(text,size,font_choice=FONT_NAME):
         return renderer.render(render_text.split('\n'))
 
 
-def _render_raw_rich_text_tile(layer):
-    """Render shaped, color-spanned, rotated text glyph RGBA tile BEFORE layer style fx."""
-    from windows_text import TextRenderer
+def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
+    """Render shaped, color-spanned, rotated text glyph RGBA tile at SSAA scale BEFORE layer style fx.
+
+    Returns `(tile_rgba, used_scale)` where `used_scale` is 3 for small fonts (< 60px) or 2 for >= 60px
+    (stepping down gracefully if DIB dimensions exceed the safety cap).
+    """
+    from windows_text import (
+        MAX_RENDER_FONT_SIZE,
+        TextRenderer,
+        choose_ssaa_scale,
+        rotate_rgba_premultiplied,
+    )
     from text_style_sampler import normalize_color_spans, _parse_color_rgb
 
     raw_text=str(layer.get('text') or '').replace('\r\n','\n').replace('\r','\n')
     if not raw_text.strip():
-        return None
+        return None,1
     size=max(6,min(220,round(float(layer.get('font_size') or 24))))
     font_choice=layer.get('font_choice',FONT_NAME)
     render_text,info,_=_prepare_render_text_and_font(raw_text,font_choice)
@@ -3330,38 +3339,79 @@ def _render_raw_rich_text_tile(layer):
                     if len(entry)>2:
                         line_spans[li].append(entry)
             pos=l_end+1
-    with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
-        tile=renderer.render_rich(lines,alignment=alignment,base_color=tuple(base_rgb),line_spans=line_spans)
+
+    req_scale=choose_ssaa_scale(size) if (ssaa=='auto' or ssaa is None) else max(1,min(4,int(ssaa)))
+    tile=None
+    used_scale=1
+    for cand_sc in range(req_scale,0,-1):
+        hi_size=int(round(size*cand_sc))
+        if hi_size>MAX_RENDER_FONT_SIZE and cand_sc>1:
+            continue
+        scaled_spans=TextRenderer._scale_line_spans(line_spans,cand_sc) if cand_sc>1 else line_spans
+        try:
+            with TextRenderer(hi_size,info.path,info.family,info.weight,info.italic) as renderer:
+                tile=renderer.render_rich(
+                    lines,
+                    alignment=alignment,
+                    base_color=tuple(base_rgb),
+                    line_spans=scaled_spans,
+                    ssaa=1,
+                )
+            used_scale=cand_sc
+            break
+        except ValueError as exc:
+            if cand_sc>1 and 'พื้นที่ข้อความใหญ่เกินไป' in str(exc):
+                continue
+            raise
+    if tile is None:
+        return None,1
     rot=float(layer.get('rotation') or 0.0)
     if abs(rot)>=0.05:
-        tile=tile.rotate(-rot,resample=Image.Resampling.BICUBIC,expand=True)
+        tile=rotate_rgba_premultiplied(tile,rot)
+    return tile,used_scale
+
+
+def _render_raw_rich_text_tile(layer, ssaa='auto'):
+    """Render shaped, color-spanned, rotated text glyph RGBA tile at 1× BEFORE layer style fx."""
+    from windows_text import downsample_rgba_premultiplied, pad_rgba_to_scale_multiple
+    tile_hi,used_scale=_render_raw_rich_text_tile_hi(layer,ssaa=ssaa)
+    if tile_hi is None:
+        return None
+    if used_scale>1:
+        padded_hi,target_1x=pad_rgba_to_scale_multiple(tile_hi,used_scale,min_margin_1x=0)
+        tile=downsample_rgba_premultiplied(padded_hi,target_1x)
         bb=tile.getchannel('A').getbbox()
-        if bb:
-            tile=tile.crop(bb)
-    return tile
+        return tile.crop(bb) if bb else tile
+    return tile_hi
 
 
-def render_rich_text_tile(layer):
-    """Render a full text_layer dict (base color, alignment, Auto Leading 120%, color_spans, rotation, all 4 fx)."""
+def render_rich_text_tile(layer, ssaa='auto'):
+    """Render a full text_layer dict (base color, alignment, Auto Leading 120%, color_spans, rotation, all 4 fx) with SSAA."""
     from text_style_sampler import styled_tile
-    tile=_render_raw_rich_text_tile(layer)
-    if tile is None:
+    from windows_text import downsample_rgba_premultiplied, pad_rgba_to_scale_multiple
+    tile_hi,used_scale=_render_raw_rich_text_tile_hi(layer,ssaa=ssaa)
+    if tile_hi is None:
         return None
     if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
-        tile=styled_tile(tile,layer)
-    return tile
+        return styled_tile(tile_hi,layer,ssaa_scale=used_scale)
+    if used_scale>1:
+        padded_hi,target_1x=pad_rgba_to_scale_multiple(tile_hi,used_scale,min_margin_1x=0)
+        tile=downsample_rgba_premultiplied(padded_hi,target_1x)
+        bb=tile.getchannel('A').getbbox()
+        return tile.crop(bb) if bb else tile
+    return tile_hi
 
 
-def composite_rich_text_on_canvas(canvas_rgba,layer,center_xy=None):
-    """Composite a full text_layer onto `canvas_rgba` preserving true Outer Glow & Stroke blend modes."""
+def composite_rich_text_on_canvas(canvas_rgba,layer,center_xy=None,ssaa='auto'):
+    """Composite a full text_layer onto `canvas_rgba` using SSAA 2×–3× + LANCZOS and true FX blend modes."""
     from text_style_sampler import composite_styled_tile
-    tile=_render_raw_rich_text_tile(layer)
-    if tile is None:
+    tile_hi,used_scale=_render_raw_rich_text_tile_hi(layer,ssaa=ssaa)
+    if tile_hi is None:
         return False
     if center_xy is None:
-        box=layer.get('box') or [0,0,tile.width,tile.height]
+        box=layer.get('box') or [0,0,max(1,round(tile_hi.width/used_scale)),max(1,round(tile_hi.height/used_scale))]
         center_xy=((float(box[0])+float(box[2]))/2.0,(float(box[1])+float(box[3]))/2.0)
-    composite_styled_tile(canvas_rgba,tile,layer,center_xy)
+    composite_styled_tile(canvas_rgba,tile_hi,layer,center_xy,ssaa_scale=used_scale)
     return True
 
 

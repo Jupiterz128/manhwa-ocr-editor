@@ -528,9 +528,10 @@ def _blend_rgb_arrays(base_rgb, top_rgb, mode):
     return top_rgb
 
 
-def _compute_outer_glow_alpha(alpha_u8, og):
+def _compute_outer_glow_alpha(alpha_u8, og, scale=1):
     """Compute Outer Glow alpha field (float32 0..1) matching Photoshop/Photopea OrGl (SfBL, Range=50%)."""
-    g_size = max(0, min(250, int(og['size'])))
+    sc = max(1.0, float(scale or 1))
+    g_size = max(0, min(250, int(og['size']))) * sc
     g_spread = max(0, min(100, int(og['spread']))) / 100.0
     g_opct = max(0.0, min(1.0, float(og['opacity']) / 100.0))
     if g_size <= 0 or g_opct <= 0.0:
@@ -540,11 +541,54 @@ def _compute_outer_glow_alpha(alpha_u8, og):
     if choke_r > 0:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * choke_r + 1, 2 * choke_r + 1))
         alpha_src = cv2.dilate(alpha_src, k)
-    sigma = max(0.5, g_size * (1.0 - g_spread * 0.55) * 0.40)
+    sigma = max(0.5 * sc, g_size * (1.0 - g_spread * 0.55) * 0.40)
     ksize = int(max(3, (int(round(sigma * 3.0)) * 2) + 1))
     blurred = cv2.GaussianBlur(alpha_src.astype(np.float32) / 255.0, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
     gain = min(14.0, 2.0 / max(0.14, 1.0 - g_spread * 0.85))
     return np.clip(blurred * gain, 0.0, 1.0) * g_opct
+
+
+def _apply_gradient_overlay_to_tile(fill_tile, grad):
+    """Apply Photoshop Gradient Overlay strictly inside `fill_tile` using its tight ink bbox."""
+    w, h = fill_tile.size
+    bb = fill_tile.getchannel('A').getbbox()
+    gx0, gy0, gx1, gy1 = bb if bb else (0, 0, w, h)
+    gw = max(1, gx1 - gx0)
+    gh = max(1, gy1 - gy0)
+    angle = np.deg2rad(grad['angle'])
+    y, x = np.ogrid[:h, :w]
+    xf = x.astype(np.float32) - float(gx0)
+    yf = y.astype(np.float32) - float(gy0)
+    gstyle = grad.get('style', 'linear')
+    scale = max(0.1, float(grad.get('scale', 100)) / 100.0)
+    if gstyle == 'radial':
+        cx_g, cy_g = (gw - 1) / 2.0, (gh - 1) / 2.0
+        rad = max(1.0, float(np.hypot(cx_g, cy_g)))
+        t = np.clip(np.hypot(xf - cx_g, yf - cy_g) / (rad * scale), 0.0, 1.0)
+    else:
+        ca, sa = float(np.cos(angle)), float(np.sin(angle))
+        axis = xf * ca - yf * sa
+        c_vals = (0.0, (gw - 1) * ca, -(gh - 1) * sa, (gw - 1) * ca - (gh - 1) * sa)
+        a_min, a_max = min(c_vals), max(c_vals)
+        t = (axis - a_min) / max(1.0, float(a_max - a_min))
+        t = np.clip(np.abs(t - 0.5) * 2.0 / scale if gstyle == 'reflected' else 0.5 + (t - 0.5) / scale, 0.0, 1.0)
+    if grad.get('reverse'):
+        t = 1.0 - t
+    stops = grad.get('stops') or [
+        {'pos': 0, 'color': _rgb_to_hex(grad['start_color'])},
+        {'pos': 100, 'color': _rgb_to_hex(grad['end_color'])},
+    ]
+    s_pos = np.array([float(s['pos']) / 100.0 for s in stops], dtype=np.float32)
+    s_rgb = np.array([_parse_color_rgb(s['color']) or [255, 255, 255] for s in stops], dtype=np.float32)
+    flat = t.ravel().astype(np.float32)
+    grad_rgb = np.stack([np.interp(flat, s_pos, s_rgb[:, ch]) for ch in range(3)], axis=-1).reshape(h, w, 3)
+    base_rgb = np.asarray(fill_tile.convert('RGB'), dtype=np.float32)
+    blended = _blend_rgb_arrays(base_rgb, grad_rgb, grad.get('blend_mode', 'normal'))
+    opct = max(0.0, min(1.0, float(grad.get('opacity', 100)) / 100.0))
+    colors = base_rgb * (1.0 - opct) + blended * opct
+    filled = Image.fromarray(np.clip(colors, 0, 255).round().astype('uint8'))
+    filled.putalpha(fill_tile.getchannel('A'))
+    return filled
 
 
 def _blend_solid_layer_onto_canvas(canvas_rgba, left, top, alpha_f, color_rgb, mode):
@@ -586,44 +630,26 @@ def _blend_solid_layer_onto_canvas(canvas_rgba, left, top, alpha_f, color_rgb, m
     canvas_rgba.paste(Image.fromarray(out, mode='RGBA'), (dx0, dy0))
 
 
-def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
-    """Composite a rendered text glyph tile with all 4 Photoshop FX onto `canvas_rgba` using true blend modes."""
+def composite_styled_tile(canvas_rgba, tile, layer, center_xy, ssaa_scale=1):
+    """Composite a rendered text glyph tile with all 4 Photoshop FX onto `canvas_rgba` using true blend modes.
+
+    When `ssaa_scale > 1`, `tile` is expected at `ssaa_scale`× resolution: Gradient Overlay, Color Overlay,
+    Stroke, and Outer Glow are evaluated at `ssaa_scale`× and downsampled back to 1× via premultiplied-alpha
+    LANCZOS before compositing onto `canvas_rgba`.
+    """
     style = effects(layer)
     stroke, grad, co, og = style['stroke'], style['gradient'], style['color_overlay'], style['outer_glow']
-    fill_tile = tile.convert('RGBA')
+    sc = max(1, int(ssaa_scale or 1))
+    if sc > 1:
+        from windows_text import downsample_alpha_f32, downsample_rgba_premultiplied, pad_rgba_to_scale_multiple
+        fill_tile, (w_1x, h_1x) = pad_rgba_to_scale_multiple(tile, sc, min_margin_1x=0)
+    else:
+        fill_tile = tile.convert('RGBA')
+        w_1x, h_1x = fill_tile.size
 
     # 1. Fill effects (Gradient Overlay + Color Overlay) apply strictly inside glyph body
     if grad['enabled']:
-        w, h = fill_tile.size
-        angle = np.deg2rad(grad['angle'])
-        y, x = np.ogrid[:h, :w]
-        gstyle = grad.get('style', 'linear')
-        scale = max(0.1, float(grad.get('scale', 100)) / 100.0)
-        if gstyle == 'radial':
-            cx_g, cy_g = (w - 1) / 2.0, (h - 1) / 2.0
-            rad = max(1.0, np.hypot(cx_g, cy_g))
-            t = np.clip(np.hypot(x - cx_g, y - cy_g) / (rad * scale), 0.0, 1.0)
-        else:
-            axis = x * np.cos(angle) - y * np.sin(angle)
-            t = (axis - axis.min()) / max(1.0, float(np.ptp(axis)))
-            t = np.clip(np.abs(t - 0.5) * 2.0 / scale if gstyle == 'reflected' else 0.5 + (t - 0.5) / scale, 0.0, 1.0)
-        if grad.get('reverse'):
-            t = 1.0 - t
-        stops = grad.get('stops') or [
-            {'pos': 0, 'color': _rgb_to_hex(grad['start_color'])},
-            {'pos': 100, 'color': _rgb_to_hex(grad['end_color'])},
-        ]
-        s_pos = np.array([float(s['pos']) / 100.0 for s in stops], dtype=np.float32)
-        s_rgb = np.array([_parse_color_rgb(s['color']) or [255, 255, 255] for s in stops], dtype=np.float32)
-        flat = t.ravel().astype(np.float32)
-        grad_rgb = np.stack([np.interp(flat, s_pos, s_rgb[:, ch]) for ch in range(3)], axis=-1).reshape(h, w, 3)
-        base_rgb = np.asarray(fill_tile.convert('RGB'), dtype=np.float32)
-        blended = _blend_rgb_arrays(base_rgb, grad_rgb, grad.get('blend_mode', 'normal'))
-        opct = max(0.0, min(1.0, float(grad.get('opacity', 100)) / 100.0))
-        colors = base_rgb * (1.0 - opct) + blended * opct
-        filled = Image.fromarray(np.clip(colors, 0, 255).round().astype('uint8'))
-        filled.putalpha(fill_tile.getchannel('A'))
-        fill_tile = filled
+        fill_tile = _apply_gradient_overlay_to_tile(fill_tile, grad)
 
     if co['enabled'] and co['opacity'] > 0:
         co_rgb = _parse_color_rgb(co['color']) or [239, 68, 68]
@@ -636,29 +662,36 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
         filled.putalpha(fill_tile.getchannel('A'))
         fill_tile = filled
 
-    # 2. Prepare outer stroke & inner stroke masks
+    # 2. Prepare outer stroke & inner stroke masks (at sc× when supersampled)
     outer_stroke_pad = 0
     outer_stroke_alpha = None
+    outer_stroke_alpha_hi = None
     outer_stroke_color = None
     outer_stroke_mode = 'normal'
     if stroke['enabled']:
         n = max(1, min(20, int(stroke['size'])))
+        n_hi = n * sc
         pos = str(stroke.get('position') or 'outside').strip().lower()
         opct = max(0.0, min(1.0, float(stroke.get('opacity', 100)) / 100.0))
         bmode = str(stroke.get('blend_mode') or 'Normal').strip().lower()
         scol = [int(c) for c in stroke['color']]
         if pos == 'outside':
             outer_stroke_pad = n
-            exp_a = np.array(ImageOps.expand(fill_tile.getchannel('A'), border=n, fill=0), dtype=np.uint8)
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
+            exp_a = np.array(ImageOps.expand(fill_tile.getchannel('A'), border=n_hi, fill=0), dtype=np.uint8)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n_hi + 1, 2 * n_hi + 1))
             dilated = cv2.dilate(exp_a, kernel)
-            outer_stroke_alpha = np.clip((dilated.astype(np.float32) / 255.0) * opct, 0.0, 1.0)
+            outer_stroke_alpha_hi = np.clip((dilated.astype(np.float32) / 255.0) * opct, 0.0, 1.0)
+            outer_stroke_alpha = (
+                downsample_alpha_f32(outer_stroke_alpha_hi, (w_1x + 2 * n, h_1x + 2 * n))
+                if sc > 1
+                else outer_stroke_alpha_hi
+            )
             outer_stroke_color = scol
             outer_stroke_mode = bmode
         elif pos == 'inside':
             alpha = np.array(fill_tile.getchannel('A'))
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
-            eroded = cv2.erode(alpha, kernel)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n_hi + 1, 2 * n_hi + 1))
+            eroded = cv2.erode(alpha, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
             ring = np.clip(alpha.astype(np.int16) - eroded.astype(np.int16), 0, 255).astype(np.float32) / 255.0
             weight = (ring * opct)[:, :, None]
             base_rgb = np.asarray(fill_tile.convert('RGB'), dtype=np.float32)
@@ -671,17 +704,24 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
         else:
             out_r = max(1, (n + 1) // 2)
             in_r = max(0, n // 2)
+            out_r_hi = out_r * sc
+            in_r_hi = in_r * sc
             outer_stroke_pad = out_r
-            exp_a = np.array(ImageOps.expand(fill_tile.getchannel('A'), border=out_r, fill=0), dtype=np.uint8)
-            out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * out_r + 1, 2 * out_r + 1))
+            exp_a = np.array(ImageOps.expand(fill_tile.getchannel('A'), border=out_r_hi, fill=0), dtype=np.uint8)
+            out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * out_r_hi + 1, 2 * out_r_hi + 1))
             dilated = cv2.dilate(exp_a, out_k)
-            outer_stroke_alpha = np.clip((dilated.astype(np.float32) / 255.0) * opct, 0.0, 1.0)
+            outer_stroke_alpha_hi = np.clip((dilated.astype(np.float32) / 255.0) * opct, 0.0, 1.0)
+            outer_stroke_alpha = (
+                downsample_alpha_f32(outer_stroke_alpha_hi, (w_1x + 2 * out_r, h_1x + 2 * out_r))
+                if sc > 1
+                else outer_stroke_alpha_hi
+            )
             outer_stroke_color = scol
             outer_stroke_mode = bmode
-            if in_r > 0:
+            if in_r_hi > 0:
                 alpha = np.array(fill_tile.getchannel('A'))
-                in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * in_r + 1, 2 * in_r + 1))
-                eroded = cv2.erode(alpha, in_k)
+                in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * in_r_hi + 1, 2 * in_r_hi + 1))
+                eroded = cv2.erode(alpha, in_k, borderType=cv2.BORDER_CONSTANT, borderValue=0)
                 ring = np.clip(alpha.astype(np.int16) - eroded.astype(np.int16), 0, 255).astype(np.float32) / 255.0
                 weight = (ring * opct)[:, :, None]
                 base_rgb = np.asarray(fill_tile.convert('RGB'), dtype=np.float32)
@@ -692,9 +732,12 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
                 inner_img.putalpha(fill_tile.getchannel('A'))
                 fill_tile = inner_img
 
+    fill_alpha_hi = fill_tile.getchannel('A') if sc > 1 else None
+    fill_tile_1x = downsample_rgba_premultiplied(fill_tile, (w_1x, h_1x)) if sc > 1 else fill_tile
+
     cx, cy = float(center_xy[0]), float(center_xy[1])
-    fill_left = int(round(cx - fill_tile.width / 2.0))
-    fill_top = int(round(cy - fill_tile.height / 2.0))
+    fill_left = int(round(cx - fill_tile_1x.width / 2.0))
+    fill_top = int(round(cy - fill_tile_1x.height / 2.0))
 
     # 3. Pass 1: Outer Glow (OrGl) blended directly onto canvas with true blend_mode
     if og['enabled'] and og['size'] > 0 and og['opacity'] > 0:
@@ -702,16 +745,32 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
         g_col = _parse_color_rgb(og['color']) or [255, 255, 255]
         glow_pad = min(180, max(4, int(round(g_size * 1.5)) + 4))
         if outer_stroke_alpha is not None:
-            sil_u8 = np.clip(np.round(outer_stroke_alpha * 255.0), 0, 255).astype(np.uint8)
-            sil_img = Image.fromarray(sil_u8, mode='L')
             base_left = fill_left - outer_stroke_pad
             base_top = fill_top - outer_stroke_pad
+            base_w_1x = w_1x + 2 * outer_stroke_pad
+            base_h_1x = h_1x + 2 * outer_stroke_pad
         else:
-            sil_img = fill_tile.getchannel('A')
             base_left = fill_left
             base_top = fill_top
-        exp_sil = np.array(ImageOps.expand(sil_img, border=glow_pad, fill=0), dtype=np.uint8)
-        glow_alpha = _compute_outer_glow_alpha(exp_sil, og)
+            base_w_1x = w_1x
+            base_h_1x = h_1x
+        if sc > 1 and g_size <= 32:
+            if outer_stroke_alpha_hi is not None:
+                sil_u8_hi = np.clip(np.round(outer_stroke_alpha_hi * 255.0), 0, 255).astype(np.uint8)
+                sil_img_hi = Image.fromarray(sil_u8_hi, mode='L')
+            else:
+                sil_img_hi = fill_alpha_hi
+            exp_sil_hi = np.array(ImageOps.expand(sil_img_hi, border=glow_pad * sc, fill=0), dtype=np.uint8)
+            glow_alpha_hi = _compute_outer_glow_alpha(exp_sil_hi, og, scale=sc)
+            glow_alpha = downsample_alpha_f32(glow_alpha_hi, (base_w_1x + 2 * glow_pad, base_h_1x + 2 * glow_pad))
+        else:
+            if outer_stroke_alpha is not None:
+                sil_u8 = np.clip(np.round(outer_stroke_alpha * 255.0), 0, 255).astype(np.uint8)
+                sil_img = Image.fromarray(sil_u8, mode='L')
+            else:
+                sil_img = fill_tile_1x.getchannel('A')
+            exp_sil = np.array(ImageOps.expand(sil_img, border=glow_pad, fill=0), dtype=np.uint8)
+            glow_alpha = _compute_outer_glow_alpha(exp_sil, og, scale=1)
         _blend_solid_layer_onto_canvas(
             canvas_rgba, base_left - glow_pad, base_top - glow_pad,
             glow_alpha, g_col, og.get('blend_mode', 'screen'),
@@ -728,54 +787,27 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy):
     cw, ch = canvas_rgba.size
     dx0 = max(0, fill_left)
     dy0 = max(0, fill_top)
-    dx1 = min(cw, fill_left + fill_tile.width)
-    dy1 = min(ch, fill_top + fill_tile.height)
+    dx1 = min(cw, fill_left + fill_tile_1x.width)
+    dy1 = min(ch, fill_top + fill_tile_1x.height)
     if dx1 > dx0 and dy1 > dy0:
         sx0 = dx0 - fill_left
         sy0 = dy0 - fill_top
-        canvas_rgba.alpha_composite(fill_tile, (dx0, dy0), (sx0, sy0, sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)))
+        canvas_rgba.alpha_composite(fill_tile_1x, (dx0, dy0), (sx0, sy0, sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)))
 
 
-def styled_tile(tile, layer):
+def styled_tile(tile, layer, ssaa_scale=1):
     style = effects(layer)
-    stroke, grad, co = style['stroke'], style['gradient'], style['color_overlay']
-    tile = tile.convert('RGBA')
+    stroke, grad, co, og = style['stroke'], style['gradient'], style['color_overlay'], style['outer_glow']
+    sc = max(1, int(ssaa_scale or 1))
+    if sc > 1:
+        from windows_text import downsample_rgba_premultiplied, pad_rgba_to_scale_multiple
+        tile, (w_1x, h_1x) = pad_rgba_to_scale_multiple(tile, sc, min_margin_1x=0)
+    else:
+        tile = tile.convert('RGBA')
+        w_1x, h_1x = tile.size
+    cur_w_1x, cur_h_1x = w_1x, h_1x
     if grad['enabled']:
-        w, h = tile.size
-        angle = np.deg2rad(grad['angle'])
-        y, x = np.ogrid[:h, :w]
-        gstyle = grad.get('style', 'linear')
-        scale = max(0.1, float(grad.get('scale', 100)) / 100.0)
-        if gstyle == 'radial':
-            cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
-            rad = max(1.0, np.hypot(cx, cy))
-            t = np.hypot(x - cx, y - cy) / (rad * scale)
-            t = np.clip(t, 0.0, 1.0)
-        else:
-            axis = x * np.cos(angle) - y * np.sin(angle)
-            t = (axis - axis.min()) / max(1.0, float(np.ptp(axis)))
-            if gstyle == 'reflected':
-                t = np.abs(t - 0.5) * 2.0 / scale
-            else:
-                t = 0.5 + (t - 0.5) / scale
-            t = np.clip(t, 0.0, 1.0)
-        if grad.get('reverse'):
-            t = 1.0 - t
-        stops = grad.get('stops') or [
-            {'pos': 0, 'color': _rgb_to_hex(grad['start_color'])},
-            {'pos': 100, 'color': _rgb_to_hex(grad['end_color'])},
-        ]
-        s_pos = np.array([float(s['pos']) / 100.0 for s in stops], dtype=np.float32)
-        s_rgb = np.array([_parse_color_rgb(s['color']) or [255, 255, 255] for s in stops], dtype=np.float32)
-        flat = t.ravel().astype(np.float32)
-        grad_rgb = np.stack([np.interp(flat, s_pos, s_rgb[:, ch]) for ch in range(3)], axis=-1).reshape(h, w, 3)
-        base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
-        blended = _blend_rgb_arrays(base_rgb, grad_rgb, grad.get('blend_mode', 'normal'))
-        opct = max(0.0, min(1.0, float(grad.get('opacity', 100)) / 100.0))
-        colors = base_rgb * (1.0 - opct) + blended * opct
-        fill = Image.fromarray(np.clip(colors, 0, 255).round().astype('uint8'))
-        fill.putalpha(tile.getchannel('A'))
-        tile = fill
+        tile = _apply_gradient_overlay_to_tile(tile, grad)
     if co['enabled'] and co['opacity'] > 0:
         co_rgb = _parse_color_rgb(co['color']) or [239, 68, 68]
         base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
@@ -788,14 +820,17 @@ def styled_tile(tile, layer):
         tile = fill
     if stroke['enabled']:
         n = max(1, min(20, int(stroke['size'])))
+        n_hi = n * sc
         pos = str(stroke.get('position') or 'outside').strip().lower()
         opct = max(0.0, min(1.0, float(stroke.get('opacity', 100)) / 100.0))
         bmode = str(stroke.get('blend_mode') or 'Normal').strip().lower()
         scol = tuple(int(c) for c in stroke['color'])
         if pos == 'outside':
             # Outer stroke sits strictly behind the filled/gradient glyph body.
-            tile = ImageOps.expand(tile, border=n, fill=(0, 0, 0, 0))
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
+            tile = ImageOps.expand(tile, border=n_hi, fill=(0, 0, 0, 0))
+            cur_w_1x += 2 * n
+            cur_h_1x += 2 * n
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n_hi + 1, 2 * n_hi + 1))
             dilated = cv2.dilate(np.array(tile.getchannel('A')), kernel)
             outline_alpha = np.clip(np.round(dilated.astype(np.float32) * opct), 0, 255).astype(np.uint8)
             outline = Image.new('RGBA', tile.size, scol + (0,))
@@ -805,8 +840,8 @@ def styled_tile(tile, layer):
         elif pos == 'inside':
             # Inside stroke sits strictly within the glyph alpha silhouette.
             alpha = np.array(tile.getchannel('A'))
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
-            eroded = cv2.erode(alpha, kernel)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n_hi + 1, 2 * n_hi + 1))
+            eroded = cv2.erode(alpha, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
             ring = np.clip(alpha.astype(np.int16) - eroded.astype(np.int16), 0, 255).astype(np.float32) / 255.0
             weight = (ring * opct)[:, :, None]
             base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
@@ -820,16 +855,20 @@ def styled_tile(tile, layer):
             # Center stroke extends half outside (behind text) and half inside (over text).
             out_r = max(1, (n + 1) // 2)
             in_r = max(0, n // 2)
-            tile = ImageOps.expand(tile, border=out_r, fill=(0, 0, 0, 0))
+            out_r_hi = out_r * sc
+            in_r_hi = in_r * sc
+            tile = ImageOps.expand(tile, border=out_r_hi, fill=(0, 0, 0, 0))
+            cur_w_1x += 2 * out_r
+            cur_h_1x += 2 * out_r
             alpha = np.array(tile.getchannel('A'))
-            out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * out_r + 1, 2 * out_r + 1))
+            out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * out_r_hi + 1, 2 * out_r_hi + 1))
             dilated = cv2.dilate(alpha, out_k)
             outline_alpha = np.clip(np.round(dilated.astype(np.float32) * opct), 0, 255).astype(np.uint8)
             outline = Image.new('RGBA', tile.size, scol + (0,))
             outline.putalpha(Image.fromarray(outline_alpha))
-            if in_r > 0:
-                in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * in_r + 1, 2 * in_r + 1))
-                eroded = cv2.erode(alpha, in_k)
+            if in_r_hi > 0:
+                in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * in_r_hi + 1, 2 * in_r_hi + 1))
+                eroded = cv2.erode(alpha, in_k, borderType=cv2.BORDER_CONSTANT, borderValue=0)
                 ring = np.clip(alpha.astype(np.int16) - eroded.astype(np.int16), 0, 255).astype(np.float32) / 255.0
                 weight = (ring * opct)[:, :, None]
                 base_rgb = np.asarray(tile.convert('RGB'), dtype=np.float32)
@@ -841,16 +880,34 @@ def styled_tile(tile, layer):
                 tile = inner_img
             outline.alpha_composite(tile)
             tile = outline
-    og = style['outer_glow']
     if og['enabled'] and og['size'] > 0 and og['opacity'] > 0:
         g_size = max(0, min(250, int(og['size'])))
         g_col = tuple(_parse_color_rgb(og['color']) or [255, 255, 255])
         pad = min(180, max(4, int(round(g_size * 1.5)) + 4))
-        expanded = ImageOps.expand(tile, border=pad, fill=(0, 0, 0, 0))
-        alpha_src = np.array(expanded.getchannel('A'), dtype=np.uint8)
-        glow_alpha = np.clip(np.round(_compute_outer_glow_alpha(alpha_src, og) * 255.0), 0, 255).astype(np.uint8)
-        glow_layer = Image.new('RGBA', expanded.size, g_col + (0,))
-        glow_layer.putalpha(Image.fromarray(glow_alpha))
-        glow_layer.alpha_composite(expanded)
-        tile = glow_layer
+        if sc > 1 and g_size <= 32:
+            expanded = ImageOps.expand(tile, border=pad * sc, fill=(0, 0, 0, 0))
+            cur_w_1x += 2 * pad
+            cur_h_1x += 2 * pad
+            alpha_src = np.array(expanded.getchannel('A'), dtype=np.uint8)
+            glow_alpha = np.clip(np.round(_compute_outer_glow_alpha(alpha_src, og, scale=sc) * 255.0), 0, 255).astype(np.uint8)
+            glow_layer = Image.new('RGBA', expanded.size, g_col + (0,))
+            glow_layer.putalpha(Image.fromarray(glow_alpha))
+            glow_layer.alpha_composite(expanded)
+            tile = glow_layer
+        else:
+            if sc > 1:
+                tile = downsample_rgba_premultiplied(tile, (cur_w_1x, cur_h_1x))
+                sc = 1
+            expanded = ImageOps.expand(tile, border=pad, fill=(0, 0, 0, 0))
+            alpha_src = np.array(expanded.getchannel('A'), dtype=np.uint8)
+            glow_alpha = np.clip(np.round(_compute_outer_glow_alpha(alpha_src, og, scale=1) * 255.0), 0, 255).astype(np.uint8)
+            glow_layer = Image.new('RGBA', expanded.size, g_col + (0,))
+            glow_layer.putalpha(Image.fromarray(glow_alpha))
+            glow_layer.alpha_composite(expanded)
+            tile = glow_layer
+    if sc > 1:
+        tile = downsample_rgba_premultiplied(tile, (cur_w_1x, cur_h_1x))
+        bb = tile.getchannel('A').getbbox()
+        if bb:
+            tile = tile.crop(bb)
     return tile

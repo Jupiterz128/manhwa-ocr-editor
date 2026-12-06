@@ -5104,7 +5104,10 @@ def _alpha_composite_clipped(canvas: Image.Image, tile: Image.Image, left: int, 
 
 
 def render_page_for_jpg(page, include_overlays: bool = True) -> Image.Image:
-    """Directly composite clean/inpaint -> image_overlays -> Thai text (with color_spans & 4 fx) -> RGB."""
+    """Directly composite clean/inpaint -> image_overlays -> SSAA Thai text (with color_spans & 4 fx) -> RGB.
+
+    Shared 1:1 by both Export JPG and Export PNG (lossless 100%).
+    """
     from text_layout import composite_rich_text_on_canvas, is_current
     from photoshop_export import _sync_bubble_text_layer
 
@@ -5181,7 +5184,7 @@ def export(key: str, d: dict):
 
     pages, _ = load(key)
     fmt = str(d.get('format', 'psd') or 'psd').strip().lower()
-    if fmt not in ('psd', 'mtp', 'all', 'jpg'):
+    if fmt not in ('psd', 'mtp', 'all', 'jpg', 'png'):
         raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
     if fmt in ('psd', 'all') and d.get('backend') not in ('photoshop', 'photopea'):
         raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
@@ -5237,18 +5240,24 @@ def export(key: str, d: dict):
 
             files = []
             total_export = len(export_items)
-            if fmt == 'jpg':
+            if fmt in ('jpg', 'png'):
+                is_png = fmt == 'png'
+                ext = '.png' if is_png else '.jpg'
+                label = 'PNG' if is_png else 'JPG'
                 for step_idx, (page_num, p) in enumerate(export_items, 1):
                     src_psd = str(getattr(p, 'source_psd_path', '') or '')
                     out_stem = Path(src_psd).stem if src_psd else f'{page_num:02}'
-                    out = _unique_path(folder, out_stem, '.jpg')
+                    out = _unique_path(folder, out_stem, ext)
                     if scope == 'current':
-                        progress['status'] = f'กำลังส่งออก JPG เฉพาะหน้า {page_num} ({out.name})…'
+                        progress['status'] = f'กำลังส่งออก {label} เฉพาะหน้า {page_num} ({out.name})…'
                     else:
-                        progress['status'] = f'กำลังส่งออก JPG หน้า {step_idx}/{total_export} ({out.name})…'
+                        progress['status'] = f'กำลังส่งออก {label} หน้า {step_idx}/{total_export} ({out.name})…'
                     started = perf_counter()
                     rgb_img = render_page_for_jpg(p, include_overlays=include_overlays)
-                    rgb_img.save(out, format='JPEG', quality=jpg_quality, subsampling=0, optimize=True)
+                    if is_png:
+                        rgb_img.save(out, format='PNG', compress_level=4)
+                    else:
+                        rgb_img.save(out, format='JPEG', quality=jpg_quality, subsampling=0, optimize=True)
                     print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
                     files.append(out)
                     progress['value'] = int(step_idx * 95 / total_export)

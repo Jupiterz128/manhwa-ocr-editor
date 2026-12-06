@@ -8782,6 +8782,7 @@ const commands={
  export:['ส่งออก PSD / MTP',()=>exportModal('all'),''],
  exportCurrentPage:['ส่งออก PSD เฉพาะหน้านี้',()=>exportModal('current'),''],
  exportJpg:['ส่งออก JPG (ภาพสำเร็จรูป)',()=>exportModal('all','jpg'),''],
+ exportPng:['ส่งออก PNG (ภาพสำเร็จรูปไม่บีบอัด)',()=>exportModal('all','png'),''],
  openPsd:['เปิดไฟล์ .psd (เดี่ยว / หลายหน้า)',openPsdFiles,''],
  openPsdFolder:['เปิดโฟลเดอร์ .psd',openPsdFolder,''],
  open:['เปิดโปรเจกต์',projectList,''],
@@ -8927,14 +8928,16 @@ async function exportModal(defaultScope='all',defaultFormat=null){
   '<label>โฟลเดอร์ปลายทาง</label>'
   +'<div class="export-dir-row"><input id="exportDir" readonly placeholder="โฟลเดอร์โปรเจกต์ (กดเลือกโฟลเดอร์เพื่อเปลี่ยน)"><button type="button" id="pickExportDir">📂 เลือกโฟลเดอร์…</button></div>'
   +'<label id="exportBackendRow">Backend<select id="backend"><option value="photopea">Photopea Headless</option><option value="photoshop">Adobe Photoshop</option></select></label>'
-  +'<label>รูปแบบ<select id="format"><option value="psd">PSD</option><option value="jpg">JPG (ภาพสำเร็จรูป)</option><option value="mtp">MTP</option><option value="all">PSD + MTP</option></select></label>'
+  +'<label>รูปแบบ<select id="format"><option value="psd">PSD</option><option value="jpg">JPG (ภาพสำเร็จรูป)</option><option value="png">PNG (ภาพสำเร็จรูปไม่บีบอัด)</option><option value="mtp">MTP</option><option value="all">PSD + MTP</option></select></label>'
   +'<label>ขอบเขต<select id="exportScope">'
   +'<option value="current">เฉพาะหน้านี้ (หน้า '+curNum+')</option>'
   +'<option value="all">ทุกหน้าในโปรเจกต์ ('+totalPages+' หน้า)</option>'
   +'</select></label>'
   +'<div id="exportJpgOpts" class="jpg-export-opts" hidden>'
+  +'<div id="exportJpgQualityWrap">'
   +'<div class="jpg-quality-row"><label for="jpgQuality">คุณภาพ JPG</label><output id="jpgQualityVal">'+savedJpgQ+'%</output></div>'
   +'<input type="range" id="jpgQuality" min="80" max="100" step="1" value="'+savedJpgQ+'" aria-label="คุณภาพ JPG (%)">'
+  +'</div>'
   +'<label><input type="checkbox" id="jpgIncludeOverlays" checked> รวมข้อความไทย + fx + ภาพเครดิต</label>'
   +'</div>'
   +'<label id="exportFxRow"><input type="checkbox" id="fxOn" checked> แนบ Live Layer Style</label>'
@@ -8943,13 +8946,17 @@ async function exportModal(defaultScope='all',defaultFormat=null){
  );
  $('exportDir').value=lastDir;
  $('exportScope').value=initScope;
- if(defaultFormat&&['psd','jpg','mtp','all'].includes(defaultFormat))$('format').value=defaultFormat;
+ if(defaultFormat&&['psd','jpg','png','mtp','all'].includes(defaultFormat))$('format').value=defaultFormat;
  else if(initScope==='current')$('format').value='psd';
  const syncExportFormatUi=()=>{
-  const isJpg=$('format')?.value==='jpg';
-  if($('exportBackendRow'))$('exportBackendRow').hidden=isJpg;
-  if($('exportFxRow'))$('exportFxRow').hidden=isJpg;
-  if($('exportJpgOpts'))$('exportJpgOpts').hidden=!isJpg;
+  const fmt=$('format')?.value;
+  const isJpg=fmt==='jpg';
+  const isPng=fmt==='png';
+  const isImage=isJpg||isPng;
+  if($('exportBackendRow'))$('exportBackendRow').hidden=isImage;
+  if($('exportFxRow'))$('exportFxRow').hidden=isImage;
+  if($('exportJpgOpts'))$('exportJpgOpts').hidden=!isImage;
+  if($('exportJpgQualityWrap'))$('exportJpgQualityWrap').hidden=!isJpg;
  };
  $('format').onchange=syncExportFormatUi;
  $('jpgQuality').oninput=()=>{
@@ -8960,7 +8967,7 @@ async function exportModal(defaultScope='all',defaultFormat=null){
  syncExportFormatUi();
  $('pickExportDir').onclick=()=>run(async()=>{
   submit.disabled=true;submit.classList.add('working');submit.textContent='กำลังเลือกโฟลเดอร์…';try{
-  const res=await api('pick-folder',{title:'เลือกโฟลเดอร์ปลายทางสำหรับ Export PSD / JPG / MTP',initial_dir:$('exportDir').value});
+  const res=await api('pick-folder',{title:'เลือกโฟลเดอร์ปลายทางสำหรับ Export PSD / JPG / PNG / MTP',initial_dir:$('exportDir').value});
   if(res&&!res.cancelled&&res.path){$('exportDir').value=res.path;localStorage.setItem('studio-export-dir',res.path)}else{info('ยกเลิกการเลือกโฟลเดอร์')}
   }finally{submit.disabled=false;submit.classList.remove('working');submit.textContent='ส่งออก'}
  });
