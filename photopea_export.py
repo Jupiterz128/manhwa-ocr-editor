@@ -247,7 +247,24 @@ def _photopea_build_pass1_script(payload):
                         var origVis = inpaintLayer.visible;
                         var origOp = inpaintLayer.opacity;
                         var origBlend = inpaintLayer.blendMode;
-                        try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMoveP) {}
+                        var replPreName = String(repl.name || '');
+                        var origPreLC = String(origName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+                        var needMoveP = true;
+                        for (var mp = 0; mp < mainDoc.layers.length - 1; mp++) {
+                            if (
+                                String(mainDoc.layers[mp].name || '') === replPreName
+                                && String(mainDoc.layers[mp + 1].name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === origPreLC
+                            ) {
+                                needMoveP = false;
+                                break;
+                            }
+                        }
+                        if (needMoveP) {
+                            try {
+                                mainDoc.activeLayer = repl;
+                                repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE);
+                            } catch (eMoveP) {}
+                        }
                         try { repl.opacity = origOp; } catch (eOpP) {}
                         try { repl.blendMode = origBlend; } catch (eBmP) {}
                         repl.visible = origVis;
@@ -271,33 +288,49 @@ def _photopea_build_pass1_script(payload):
                         var origVis = inpaintLayer.visible;
                         var origOp = inpaintLayer.opacity;
                         var origBlend = inpaintLayer.blendMode;
-                        var placedDirectly = false;
-                        try {
-                            patchDoc.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
-                            placedDirectly = true;
-                        } catch (eDup) {
-                            patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
-                        }
+                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
                         patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                        mainDoc = app.documents[0];
                         app.activeDocument = mainDoc;
-                        var repl = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
-                        if (!placedDirectly) {
-                            try { repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE); } catch (eMove) {}
+                        var repl = findImageLayerCI(mainDoc, tmpName) || findImageLayerCI(mainDoc, tmpName + ' copy') || mainDoc.layers[0];
+                        var freshInp = findImageLayerCI(mainDoc, origName);
+                        if (freshInp) {
+                            var replActualName = String(repl.name || '');
+                            var origNameLC = String(origName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+                            var needMoveInp = true;
+                            for (var mi = 0; mi < mainDoc.layers.length - 1; mi++) {
+                                if (
+                                    String(mainDoc.layers[mi].name || '') === replActualName
+                                    && String(mainDoc.layers[mi + 1].name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === origNameLC
+                                ) {
+                                    needMoveInp = false;
+                                    break;
+                                }
+                            }
+                            if (needMoveInp) {
+                                try {
+                                    mainDoc.activeLayer = repl;
+                                    repl.move(freshInp, ElementPlacement.PLACEBEFORE);
+                                } catch (eMove) {}
+                            }
                         }
                         var rb = repl.bounds;
                         repl.translate(-rb[0].value, -rb[1].value);
                         try { repl.opacity = origOp; } catch (eOp) {}
                         try { repl.blendMode = origBlend; } catch (eBm) {}
                         repl.visible = origVis;
-                        try { inpaintLayer.allLocked = false; } catch (eLk) {}
-                        inpaintLayer.remove();
+                        if (freshInp) {
+                            try { freshInp.allLocked = false; } catch (eLk) {}
+                            freshInp.remove();
+                        }
                         repl.name = origName;
                         inpaintAnchor = repl;
                     } else {
                         patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
                         patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                        mainDoc = app.documents[0];
                         app.activeDocument = mainDoc;
-                        var addedInp = findImageLayerCI(mainDoc, tmpName) || mainDoc.layers[0];
+                        var addedInp = findImageLayerCI(mainDoc, tmpName) || findImageLayerCI(mainDoc, tmpName + ' copy') || mainDoc.layers[0];
                         var rb2 = addedInp.bounds;
                         addedInp.translate(-rb2[0].value, -rb2[1].value);
                         addedInp.name = targetName || 'inpaint';
@@ -1461,7 +1494,7 @@ class PhotopeaSession:
                 crop_rect = job.get('psd_crop_rect')
                 if isinstance(crop_rect, (list, tuple)) and len(crop_rect) == 4:
                     cx1, cy1, cx2, cy2 = [int(round(float(v))) for v in crop_rect]
-                    if cx1 >= 0 and cy1 >= 0 and cx2 > cx1 and cy2 > cy1:
+                    if cx2 > cx1 and cy2 > cy1 and (cx2 - cx1) <= 30000 and (cy2 - cy1) <= 30000:
                         crop_js = (
                             '(function(){'
                             'var out={ok:false};'
@@ -1471,12 +1504,15 @@ class PhotopeaSession:
                             'app.activeDocument=d;'
                             'var dw=Number(d.width && d.width.value!==undefined ? d.width.value : d.width);'
                             'var dh=Number(d.height && d.height.value!==undefined ? d.height.value : d.height);'
-                            f'var x1=Math.max(0,Math.min(dw-1,{cx1}));'
-                            f'var y1=Math.max(0,Math.min(dh-1,{cy1}));'
-                            f'var x2=Math.max(x1+1,Math.min(dw,{cx2}));'
-                            f'var y2=Math.max(y1+1,Math.min(dh,{cy2}));'
-                            'if(x1>0||y1>0||x2<dw||y2<dh){'
+                            f'var x1={cx1},y1={cy1},x2={cx2},y2={cy2};'
+                            'var tw=Math.max(1,x2-x1),th=Math.max(1,y2-y1);'
+                            'if(x1!==0||y1!==0||x2!==dw||y2!==dh){'
                             'd.crop([x1,y1,x2,y2]);'
+                            'var aw=Number(d.width && d.width.value!==undefined ? d.width.value : d.width);'
+                            'var ah=Number(d.height && d.height.value!==undefined ? d.height.value : d.height);'
+                            'if(aw!==tw||ah!==th){'
+                            'd.resizeCanvas(tw,th,AnchorPosition.TOPLEFT);'
+                            '}'
                             '}'
                             'out.w=Number(d.width && d.width.value!==undefined ? d.width.value : d.width);'
                             'out.h=Number(d.height && d.height.value!==undefined ? d.height.value : d.height);'

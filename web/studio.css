@@ -651,6 +651,13 @@ html[data-ui-scale="90"] #sfxMenu,html[data-ui-scale="85"] #sfxMenu{zoom:var(--u
  #legend{gap:5px;padding:0 2px;font-size:10.5px}
  .insp-head{padding:4px 6px;margin-bottom:4px}
  .coord-bar{padding:3px 6px;margin-bottom:5px;font-size:10.5px}
+ #cropBar{gap:4px;padding:4px 6px}
+ #cropBar .crop-bar-title{font-size:11.5px}
+ #cropBar .crop-size{font-size:11px;padding:2px 5px}
+ #cropBar button{padding:3px 6px;font-size:11px}
+ #cropBar .crop-fill-group{gap:2px;padding:1.5px 3px}
+ #cropBar .crop-fill-lbl{font-size:10.5px;padding:0 2px}
+ #cropBar .crop-fill-btn{padding:2px 5px;font-size:11px}
 }
 #cropOverlay{position:absolute;inset:0;z-index:8;pointer-events:none;overflow:visible;user-select:none}
 #cropOverlay[hidden]{display:none}
@@ -664,8 +671,14 @@ html[data-ui-scale="90"] #sfxMenu,html[data-ui-scale="85"] #sfxMenu{zoom:var(--u
 .sg-bubble-cross::before,.sg-bubble-cross::after{content:"";position:absolute;background:#ff2ef5;box-shadow:0 0 6px rgba(255,46,245,.85)}
 .sg-bubble-cross::before{left:7px;top:0;width:1px;height:15px}
 .sg-bubble-cross::after{top:7px;left:0;width:15px;height:1px}
+.crop-extend-bg{position:absolute;top:0;left:0;z-index:-4;pointer-events:none;box-shadow:0 0 0 1px rgba(255,255,255,.16);will-change:transform,width,height;overflow:hidden}
+.crop-extend-bg[hidden]{display:none}
+.crop-ext-side{position:absolute;pointer-events:none}
+.crop-orig-frame{position:absolute;top:0;left:0;box-sizing:border-box;border:1.5px dashed rgba(251,191,36,.92);box-shadow:0 0 0 1px rgba(0,0,0,.65);pointer-events:none;z-index:2}
+.crop-orig-frame[hidden]{display:none}
 .crop-shade{position:absolute;background:rgba(0,0,0,.58);pointer-events:none;will-change:transform,width,height}
 .crop-box{position:absolute;top:0;left:0;box-sizing:border-box;border:1.5px solid rgba(255,255,255,.95);box-shadow:0 0 0 1px rgba(0,0,0,.75);pointer-events:auto;cursor:move;will-change:transform,width,height}
+.crop-box.expanded{border-color:rgba(251,191,36,.98);box-shadow:0 0 0 1px rgba(0,0,0,.85)}
 .crop-grid{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .12s ease}
 .crop-box.dragging .crop-grid{opacity:1}
 .crop-grid i{position:absolute;background:rgba(255,255,255,.45);box-shadow:0 0 1px rgba(0,0,0,.65);pointer-events:none}
@@ -691,6 +704,15 @@ html[data-ui-scale="90"] #sfxMenu,html[data-ui-scale="85"] #sfxMenu{zoom:var(--u
 #cropBar.visible{visibility:visible;opacity:1;pointer-events:auto}
 #cropBar .crop-bar-title{font-weight:600;font-size:12.5px;color:var(--amber);white-space:nowrap}
 #cropBar .crop-size{font:600 12px "JetBrains Mono",Consolas,monospace;color:#f1f5f9;background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:5px;padding:2px 7px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#cropBar .crop-fill-group{display:inline-flex;align-items:center;gap:3px;padding:2px 4px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid var(--border);white-space:nowrap}
+#cropBar .crop-fill-lbl{font-size:11px;font-weight:600;color:#94a3b8;padding:0 3px;white-space:nowrap}
+#cropBar .crop-fill-btn{display:inline-flex;align-items:center;gap:4px;padding:2.5px 6.5px;font-size:11.5px;border-radius:4.5px;background:transparent;border:1px solid transparent;color:#cbd5e1;white-space:nowrap}
+#cropBar .crop-fill-btn:hover{background:rgba(255,255,255,.08);color:#f8fafc;border-color:rgba(255,255,255,.14)}
+#cropBar .crop-fill-btn.active{background:rgba(251,191,36,.2);border-color:rgba(251,191,36,.58);color:#FEF08A;font-weight:600}
+#cropBar .cf-sw{display:inline-block;width:10px;height:10px;border-radius:2.5px;border:1px solid rgba(255,255,255,.35);flex:0 0 auto}
+#cropBar .cf-white{background:#ffffff;border-color:rgba(0,0,0,.45)}
+#cropBar .cf-black{background:#000000;border-color:rgba(255,255,255,.45)}
+#cropBar .cf-edge{background:linear-gradient(135deg,#e2e8f0 0%,#64748b 50%,#0f172a 100%)}
 #cropBar button{white-space:nowrap;padding:4px 8px;font-size:12px}
 body.crop-dragging #cropBar,body.crop-dragging .float{backdrop-filter:none;-webkit-backdrop-filter:none}
 #viewport.crop-active #overlay{pointer-events:none!important}

@@ -2804,7 +2804,7 @@ def read_project_pages(data,path):
         if isinstance(raw_crop,list) and len(raw_crop)==4:
             try:
                 cx1,cy1,cx2,cy2=[int(round(float(v))) for v in raw_crop]
-                if cx1>=0 and cy1>=0 and cx2>cx1 and cy2>cy1:
+                if cx2>cx1 and cy2>cy1 and (cx2-cx1)<=30000 and (cy2-cy1)<=30000:
                     p.psd_crop_rect=[cx1,cy1,cx2,cy2]
             except (TypeError,ValueError):
                 pass

@@ -416,7 +416,7 @@ def _load_full_record(key: str):
         if isinstance(raw_crop, list) and len(raw_crop) == 4:
             try:
                 cx1, cy1, cx2, cy2 = [int(round(float(v))) for v in raw_crop]
-                record['psd_crop_rect'] = [cx1, cy1, cx2, cy2] if (cx1 >= 0 and cy1 >= 0 and cx2 > cx1 and cy2 > cy1) else []
+                record['psd_crop_rect'] = [cx1, cy1, cx2, cy2] if (cx2 > cx1 and cy2 > cy1 and (cx2 - cx1) <= 30000 and (cy2 - cy1) <= 30000) else []
             except (TypeError, ValueError):
                 record['psd_crop_rect'] = []
         else:
@@ -3024,9 +3024,45 @@ def _box_intersects(box, x1, y1, x2, y2):
     return min(bx1, x2) > max(bx0, x1) and min(by1, y2) > max(by0, y1)
 
 
-def _clamp_crop_rect(d, width, height, min_size=16):
-    if width < min_size or height < min_size:
-        raise ValueError(f'ภาพมีขนาดเล็กเกินกว่าจะ Crop ({width}×{height} px)')
+MAX_CROP_SIZE = 30000
+
+
+def _normalize_crop_fill_mode(raw) -> str:
+    mode = str(raw or 'white').strip().lower()
+    return mode if mode in ('white', 'black', 'edge') else 'white'
+
+
+def _clamp_crop_span(a: int, b: int, img_dim: int, min_size: int, max_size: int) -> tuple[int, int]:
+    if b - a < min_size:
+        b = a + min_size
+    if b - a > max_size:
+        excess = (b - a) - max_size
+        # Prefer trimming expansion beyond [0, img_dim] first so the image overlap stays preserved
+        left_out = max(0, -a)
+        right_out = max(0, b - img_dim)
+        total_out = left_out + right_out
+        if total_out > 0:
+            trim_l = min(left_out, int(round(excess * (left_out / total_out))))
+            trim_r = min(right_out, excess - trim_l)
+            rem = excess - trim_l - trim_r
+            if rem > 0:
+                extra_l = min(left_out - trim_l, rem)
+                trim_l += extra_l
+                rem -= extra_l
+            if rem > 0:
+                extra_r = min(right_out - trim_r, rem)
+                trim_r += extra_r
+                rem -= extra_r
+            a += trim_l
+            b -= trim_r
+        if b - a > max_size:
+            b = a + max_size
+    return a, b
+
+
+def _clamp_crop_rect(d, width, height, min_size=16, max_size=MAX_CROP_SIZE):
+    if width < 1 or height < 1:
+        raise ValueError(f'ขนาดภาพไม่ถูกต้อง ({width}×{height} px)')
     if 'x1' in d and 'y1' in d and 'x2' in d and 'y2' in d:
         raw = [float(d['x1']), float(d['y1']), float(d['x2']), float(d['y2'])]
         if not all(map(math.isfinite, raw)):
@@ -3049,13 +3085,109 @@ def _clamp_crop_rect(d, width, height, min_size=16):
             rx1, rx2 = rx2, rx1
         if ry1 > ry2:
             ry1, ry2 = ry2, ry1
-    x1 = max(0, min(width - min_size, int(round(rx1))))
-    y1 = max(0, min(height - min_size, int(round(ry1))))
-    x2 = max(x1 + min_size, min(width, int(round(rx2))))
-    y2 = max(y1 + min_size, min(height, int(round(ry2))))
+    x1, x2 = _clamp_crop_span(int(round(rx1)), int(round(rx2)), width, min_size, max_size)
+    y1, y2 = _clamp_crop_span(int(round(ry1)), int(round(ry2)), height, min_size, max_size)
     if x2 - x1 < min_size or y2 - y1 < min_size:
         raise ValueError(f'พื้นที่ Crop ต้องมีขนาดอย่างน้อย {min_size}×{min_size} px')
     return x1, y1, x2, y2
+
+
+def _sample_edge_median_rgb(rgb_im: Image.Image, side: str, lo: int, hi: int, band: int = 4) -> tuple[int, int, int]:
+    w, h = rgb_im.size
+    if w <= 0 or h <= 0:
+        return (255, 255, 255)
+    b = max(1, min(band, w if side in ('left', 'right') else h))
+    if side == 'top':
+        x0 = max(0, min(w - 1, lo))
+        x1 = max(x0 + 1, min(w, hi))
+        strip = rgb_im.crop((x0, 0, x1, b))
+    elif side == 'bottom':
+        x0 = max(0, min(w - 1, lo))
+        x1 = max(x0 + 1, min(w, hi))
+        strip = rgb_im.crop((x0, h - b, x1, h))
+    elif side == 'left':
+        y0 = max(0, min(h - 1, lo))
+        y1 = max(y0 + 1, min(h, hi))
+        strip = rgb_im.crop((0, y0, b, y1))
+    else:
+        y0 = max(0, min(h - 1, lo))
+        y1 = max(y0 + 1, min(h, hi))
+        strip = rgb_im.crop((w - b, y0, w, y1))
+    arr = np.asarray(strip, dtype=np.uint8).reshape(-1, 3)
+    if arr.size == 0:
+        return (255, 255, 255)
+    med = np.median(arr, axis=0)
+    return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+
+
+def _crop_or_expand_image(im: Image.Image, x1: int, y1: int, x2: int, y2: int, fill_mode: str = 'white') -> Image.Image:
+    w, h = im.size
+    nw, nh = x2 - x1, y2 - y1
+    if 0 <= x1 and 0 <= y1 and x2 <= w and y2 <= h:
+        return im.crop((x1, y1, x2, y2))
+    mode = _normalize_crop_fill_mode(fill_mode)
+    rgb = im.convert('RGB')
+    sx0, sy0 = max(0, x1), max(0, y1)
+    sx1, sy1 = min(w, x2), min(h, y2)
+    has_overlap = (sx1 > sx0 and sy1 > sy0)
+    if mode == 'black':
+        out = Image.new('RGB', (nw, nh), (0, 0, 0))
+    elif mode == 'edge':
+        x_lo, x_hi = (sx0, sx1) if sx1 > sx0 else (0, w)
+        y_lo, y_hi = (sy0, sy1) if sy1 > sy0 else (0, h)
+        c_top = _sample_edge_median_rgb(rgb, 'top', x_lo, x_hi)
+        c_bot = _sample_edge_median_rgb(rgb, 'bottom', x_lo, x_hi)
+        c_left = _sample_edge_median_rgb(rgb, 'left', y_lo, y_hi)
+        c_right = _sample_edge_median_rgb(rgb, 'right', y_lo, y_hi)
+        active = []
+        if y1 < 0:
+            active.append(c_top)
+        if y2 > h:
+            active.append(c_bot)
+        if x1 < 0:
+            active.append(c_left)
+        if x2 > w:
+            active.append(c_right)
+        if not active:
+            active = [c_top, c_bot, c_left, c_right]
+        base_rgb = tuple(int(round(sum(c[i] for c in active) / len(active))) for i in range(3))
+        out = Image.new('RGB', (nw, nh), base_rgb)
+        top_h = max(0, min(nh, -y1))
+        bot_y = max(0, min(nh, h - y1))
+        left_w = max(0, min(nw, -x1))
+        right_x = max(0, min(nw, w - x1))
+        if top_h > 0:
+            out.paste(c_top, (0, 0, nw, top_h))
+        if bot_y < nh:
+            out.paste(c_bot, (0, bot_y, nw, nh))
+        if left_w > 0 and bot_y > top_h:
+            out.paste(c_left, (0, top_h, left_w, bot_y))
+        if right_x < nw and bot_y > top_h:
+            out.paste(c_right, (right_x, top_h, nw, bot_y))
+    else:
+        out = Image.new('RGB', (nw, nh), (255, 255, 255))
+    if has_overlap:
+        sub = rgb.crop((sx0, sy0, sx1, sy1))
+        out.paste(sub, (sx0 - x1, sy0 - y1))
+    return out
+
+
+def _overlay_aabb(ov: dict) -> list[float]:
+    ox = float(ov.get('x', 0.0) or 0.0)
+    oy = float(ov.get('y', 0.0) or 0.0)
+    ow = max(1.0, float(ov.get('width', 1.0) or 1.0))
+    oh = max(1.0, float(ov.get('height', 1.0) or 1.0))
+    rot = float(ov.get('rotation', 0.0) or 0.0)
+    if abs(rot) >= 0.05:
+        cx = ox + ow / 2.0
+        cy = oy + oh / 2.0
+        rad = math.radians(rot)
+        ca = abs(math.cos(rad))
+        sa = abs(math.sin(rad))
+        rw = ow * ca + oh * sa
+        rh = ow * sa + oh * ca
+        return [cx - rw / 2.0, cy - rh / 2.0, cx + rw / 2.0, cy + rh / 2.0]
+    return [ox, oy, ox + ow, oy + oh]
 
 
 def _capture_page_crop_snapshot(key, n, p, masks):
@@ -3126,14 +3258,19 @@ def _crop_page_in_place(key, n, pages, masks, d):
     p = pages[n]
     im = core.load_image(p.path)
     W, H = im.size
-    x1, y1, x2, y2 = _clamp_crop_rect(d, W, H, min_size=16)
+    x1, y1, x2, y2 = _clamp_crop_rect(d, W, H, min_size=16, max_size=MAX_CROP_SIZE)
+    fill_mode = _normalize_crop_fill_mode(d.get('fill_mode'))
     nw, nh = x2 - x1, y2 - y1
+    is_expanded = (x1 < 0 or y1 < 0 or x2 > W or y2 > H)
     if x1 == 0 and y1 == 0 and x2 == W and y2 == H:
         return dict(
             page=summary(p),
             cropped=False,
+            expanded=False,
+            fill_mode=fill_mode,
             crop_box=[0, 0, W, H],
             removed_bubbles=0,
+            removed_overlays=0,
             note='กรอบ Crop เท่ากับภาพเดิม',
         )
 
@@ -3152,15 +3289,18 @@ def _crop_page_in_place(key, n, pages, masks, d):
     crop_dir = ROOT / key / '_crops'
     crop_dir.mkdir(parents=True, exist_ok=True)
     crop_path = crop_dir / f'p{n}_{uuid.uuid4().hex[:8]}.png'
-    cropped_im = im.crop((x1, y1, x2, y2))
+    cropped_im = _crop_or_expand_image(im, x1, y1, x2, y2, fill_mode=fill_mode)
     cropped_im.save(crop_path, format='PNG', compress_level=1)
     p.path = str(crop_path)
     if getattr(p, 'clean_path', '') and Path(p.clean_path).is_file():
         clean_im = core.load_image(p.clean_path)
         crop_clean_path = crop_dir / f'p{n}_clean_{uuid.uuid4().hex[:8]}.png'
-        clean_im.crop((x1, y1, x2, y2)).save(crop_clean_path, format='PNG', compress_level=1)
+        _crop_or_expand_image(clean_im, x1, y1, x2, y2, fill_mode=fill_mode).save(
+            crop_clean_path, format='PNG', compress_level=1
+        )
         p.clean_path = str(crop_clean_path)
-        if clean_unmodified_before:
+        # Keep inpaint_base_hash matching ONLY for pure shrink; when expanded, inpaint MUST be updated in PSD export!
+        if clean_unmodified_before and not is_expanded:
             try:
                 from photoshop_export import _clean_file_sha256
                 p.inpaint_base_hash = _clean_file_sha256(crop_clean_path)
@@ -3241,10 +3381,14 @@ def _crop_page_in_place(key, n, pages, masks, d):
         npatch['png'] = base64.b64encode(out_buf.getvalue()).decode('ascii')
         new_patches.append(npatch)
     p.clean_patches = new_patches
+    removed_overlays = 0
     if getattr(p, 'image_overlays', None):
         shifted_ovs = []
         for ov in p.image_overlays:
             if not isinstance(ov, dict):
+                continue
+            if not _box_intersects(_overlay_aabb(ov), x1, y1, x2, y2):
+                removed_overlays += 1
                 continue
             nov = dict(ov)
             nov['x'] = round(float(nov.get('x', 0.0)) - x1, 2)
@@ -3295,15 +3439,24 @@ def _crop_page_in_place(key, n, pages, masks, d):
     del hist['undo'][:-20]
 
     save(key, '', pages, masks)
-    removed_msg = f' · ลบ {len(removed_ids)} กรอบนอกพื้นที่' if removed_ids else ''
+    removed_parts = []
+    if removed_ids:
+        removed_parts.append(f'ลบ {len(removed_ids)} กรอบนอกพื้นที่')
+    if removed_overlays:
+        removed_parts.append(f'ลบ {removed_overlays} ภาพซ้อนนอกพื้นที่')
+    removed_msg = (' · ' + ' · '.join(removed_parts)) if removed_parts else ''
+    verb = 'ขยาย/Crop ภาพเป็น' if is_expanded else 'Crop ภาพเป็น'
     return dict(
         page=summary(p),
         cropped=True,
+        expanded=is_expanded,
+        fill_mode=fill_mode,
         crop_box=[x1, y1, x2, y2],
         before_id=before_id,
         after_id=after_id,
         removed_bubbles=len(removed_ids),
-        note=f'Crop ภาพเป็น {nw}×{nh} px แล้ว{removed_msg}',
+        removed_overlays=removed_overlays,
+        note=f'{verb} {nw}×{nh} px แล้ว{removed_msg}',
     )
 
 

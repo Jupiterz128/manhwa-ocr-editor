@@ -375,6 +375,21 @@ def _prepare_overlay_jobs(folder, page):
     return overlays_out
 
 
+def _read_psd_header_size(psd_path: Path) -> tuple[int, int]:
+    """Read (width, height) from a PSD/PSB 26-byte file header without parsing layers."""
+    try:
+        with Path(psd_path).open('rb') as f:
+            hdr = f.read(26)
+        if len(hdr) >= 22 and hdr[:4] == b'8BPS':
+            h = int.from_bytes(hdr[14:18], 'big')
+            w = int.from_bytes(hdr[18:22], 'big')
+            if w > 0 and h > 0:
+                return w, h
+    except OSError:
+        pass
+    return 0, 0
+
+
 def prepare_job(folder,image,page,include_text=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     src_psd_raw=str(getattr(page,'source_psd_path','') or '').strip()
@@ -384,9 +399,26 @@ def prepare_job(folder,image,page,include_text=True):
     if is_psd_roundtrip:
         staged_psd=folder/'source.psd'
         shutil.copy2(src_psd,staged_psd)
+        raw_crop=getattr(page,'psd_crop_rect',None)
+        psd_crop_rect=None
+        if isinstance(raw_crop,(list,tuple)) and len(raw_crop)==4:
+            try:
+                cx1,cy1,cx2,cy2=[int(round(float(v))) for v in raw_crop]
+                if cx2>cx1 and cy2>cy1 and (cx2-cx1)<=30000 and (cy2-cy1)<=30000:
+                    psd_crop_rect=[cx1,cy1,cx2,cy2]
+            except (TypeError,ValueError):
+                psd_crop_rect=None
+        src_psd_w,src_psd_h=_read_psd_header_size(src_psd)
+        psd_crop_expands=bool(
+            psd_crop_rect and (
+                psd_crop_rect[0]<0 or psd_crop_rect[1]<0
+                or (src_psd_w>0 and psd_crop_rect[2]>src_psd_w)
+                or (src_psd_h>0 and psd_crop_rect[3]>src_psd_h)
+            )
+        )
         inpaint_replace_path=''
         clean_im=None
-        if _inpaint_was_modified(page):
+        if _inpaint_was_modified(page) or psd_crop_expands:
             clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
             if clean_path_raw and Path(clean_path_raw).is_file():
                 with Image.open(clean_path_raw) as cim:
@@ -397,15 +429,6 @@ def prepare_job(folder,image,page,include_text=True):
             upd_path=folder/'inpaint_updated.png'
             clean_im.convert('RGB').save(upd_path,compress_level=1)
             inpaint_replace_path=str(upd_path)
-        raw_crop=getattr(page,'psd_crop_rect',None)
-        psd_crop_rect=None
-        if isinstance(raw_crop,(list,tuple)) and len(raw_crop)==4:
-            try:
-                cx1,cy1,cx2,cy2=[int(round(float(v))) for v in raw_crop]
-                if cx1>=0 and cy1>=0 and cx2>cx1 and cy2>cy1:
-                    psd_crop_rect=[cx1,cy1,cx2,cy2]
-            except (TypeError,ValueError):
-                psd_crop_rect=None
         job={
             'background':'',
             'source_psd':str(staged_psd),

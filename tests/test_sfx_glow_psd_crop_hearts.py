@@ -193,8 +193,53 @@ class PsdRoundTripCropUnitTests(unittest.TestCase):
         ppa_src = (root / 'photopea_export.py').read_text(encoding='utf-8')
         self.assertIn('job.psd_crop_rect', jsx)
         self.assertIn('document.crop(', jsx)
+        self.assertIn('document.resizeCanvas(', jsx)
         self.assertIn("job.get('psd_crop_rect')", ppa_src)
         self.assertIn('d.crop([x1,y1,x2,y2]);', ppa_src)
+        self.assertIn('d.resizeCanvas(', ppa_src)
+
+    def test_psd_crop_rect_expand_negative_persists_and_forces_inpaint_replace(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            src_psd = Path(tmp) / 'expand_ep01.psd'
+            _make_customer_psd(src_psd, include_inpaint=True, inpaint_name='inpaint')
+            page = psd_import.import_psd_file(src_psd, Path(tmp) / 'imported')
+            key = 'psdcrop_exp'
+            studio.save(key, 'expand_ep01.psd', [page], {})
+
+            # Expand top -50px and bottom +200px => [0, -50, 640, 680] (640x730)
+            res1 = studio.action(key, 0, 'crop', {'x1': 0, 'y1': -50, 'x2': 640, 'y2': 680, 'fill_mode': 'white'})
+            self.assertTrue(res1['cropped'])
+            self.assertTrue(res1['expanded'])
+            self.assertEqual(res1['page']['width'], 640)
+            self.assertEqual(res1['page']['height'], 730)
+            self.assertEqual(res1['page']['psd_crop_rect'], [0, -50, 640, 680])
+
+            # Cumulative shrink left +40 and expand right +60 => [40, -50, 700, 680] (660x730)
+            res2 = studio.action(key, 0, 'crop', {'x1': 40, 'y1': 0, 'x2': 700, 'y2': 730, 'fill_mode': 'black'})
+            self.assertEqual(res2['page']['width'], 660)
+            self.assertEqual(res2['page']['height'], 730)
+            self.assertEqual(res2['page']['psd_crop_rect'], [40, -50, 700, 680])
+
+            # Verify JSON project persistence preserves negative psd_crop_rect!
+            jpath = Path(tmp) / 'proj_exp.json'
+            studio.save_json_project(key, {'path': str(jpath)})
+            loaded_j, _, _, _ = studio._load_json_project_file(jpath)
+            self.assertEqual(loaded_j[0].psd_crop_rect, [40, -50, 700, 680])
+
+            # Verify prepare_job includes negative psd_crop_rect AND generates inpaint_replace_path!
+            pages_cur, _ = studio.load(key)
+            job = pe.prepare_job(Path(tmp) / 'job_exp', studio._page_original_image(pages_cur[0]), pages_cur[0])
+            self.assertEqual(job['psd_crop_rect'], [40, -50, 700, 680])
+            self.assertTrue(job['inpaint_replace_path'])
+            with Image.open(job['inpaint_replace_path']) as inp_upd:
+                self.assertEqual(inp_upd.size, (660, 730))
+
+            # Undo back to 640x480
+            studio.action(key, 0, 'crop_restore', {'snapshot_id': res2['before_id']})
+            u1 = studio.action(key, 0, 'crop_restore', {'snapshot_id': res1['before_id']})
+            self.assertEqual(u1['page']['width'], 640)
+            self.assertEqual(u1['page']['height'], 480)
+            self.assertEqual(u1['page']['psd_crop_rect'], [])
 
 
 class HeartSymbolAndFontFallbackUnitTests(unittest.TestCase):
@@ -406,6 +451,110 @@ class LivePhotopeaCropAndHeartsTests(unittest.TestCase):
             tl_arr = np.asarray(tl_rgba)
             red_heart_px = int(np.count_nonzero((tl_arr[:, :, 3] > 100) & (tl_arr[:, :, 0] > 180) & (tl_arr[:, :, 1] < 90)))
             self.assertGreater(red_heart_px, 40, f'Expected rendered red ♥ pixels in PSD type layer, got {red_heart_px}')
+
+    def test_live_photopea_psd_expand_canvas_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            src_psd = Path(tmp) / 'customer_expand.psd'
+            w, h = 640, 480
+            orig_im = Image.new('RGB', (w, h), (180, 70, 70))
+            do = ImageDraw.Draw(orig_im)
+            do.ellipse((60, 50, 340, 220), fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+            do.rectangle((460, 320, 610, 450), fill=(40, 200, 90))
+
+            clean_im = Image.new('RGB', (w, h), (90, 140, 190))
+            dc = ImageDraw.Draw(clean_im)
+            dc.ellipse((60, 50, 340, 220), fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+            dc.rectangle((360, 240, 500, 340), fill=(250, 210, 40))
+
+            from psd_tools.api.layers import PixelLayer
+            src_psd_obj = PSDImage.new('RGB', (w, h), color=(255, 255, 255))
+            bg_l = PixelLayer.frompil(orig_im, src_psd_obj, name='Background')
+            bg_l.visible = False
+            src_psd_obj.append(bg_l)
+            inp_l = PixelLayer.frompil(clean_im, src_psd_obj, name='inpaint')
+            inp_l.visible = True
+            src_psd_obj.append(inp_l)
+            src_psd_obj.save(str(src_psd))
+
+            page = psd_import.import_psd_file(src_psd, Path(tmp) / 'imported')
+            ov_path = Path(tmp) / 'credit_badge.png'
+            Image.new('RGBA', (120, 50), (245, 158, 11, 255)).save(ov_path)
+            page.image_overlays = [{
+                'id': 'ov_live_1',
+                'name': 'Credit',
+                'image_path': str(ov_path),
+                'x': 260.0,
+                'y': 380.0,
+                'width': 120.0,
+                'height': 50.0,
+                'rotation': 0.0,
+                'opacity': 100,
+                'visible': True,
+            }]
+            b0 = Bubble(box=[80, 70, 320, 190], text='EXPAND', translation='ทดสอบขยายขอบ', score=0.99)
+            b0.text_layer = tl.layout_text(clean_im, b0, font_choice='TH Sarabun New Bold')
+            page.bubbles = [b0]
+            key = 'live_expand_psd'
+            studio.save(key, 'customer_expand.psd', [page], {})
+
+            # Expand Crop bottom +200px (and top -50px) with white fill => [0, -50, 640, 680] -> 640x730!
+            r = studio.action(key, 0, 'crop', {'x1': 0, 'y1': -50, 'x2': 640, 'y2': 680, 'fill_mode': 'white'})
+            self.assertTrue(r.get('cropped'))
+            self.assertTrue(r.get('expanded'))
+            pages_exp, _ = studio.load(key)
+            p_exp = pages_exp[0]
+            self.assertEqual(p_exp.psd_crop_rect, [0, -50, 640, 680])
+            expected_box = list(p_exp.bubbles[0].text_layer['box'])
+            expected_cx = (expected_box[0] + expected_box[2]) / 2.0
+            expected_cy = (expected_box[1] + expected_box[3]) / 2.0
+
+            out_psd_path = Path(tmp) / 'exported_expanded.psd'
+            report = ppa.export_psd_photopea(studio._page_original_image(p_exp), p_exp, out_psd_path)
+            self.assertTrue(report.get('ok'))
+            self.assertTrue(out_psd_path.is_file())
+
+            out_psd = PSDImage.open(str(out_psd_path))
+            # 1) Exported PSD dimensions MUST match exact expanded size 640x730!
+            self.assertEqual((out_psd.width, out_psd.height), (640, 730))
+
+            # 2) Hidden original 'Background' layer MUST still exist, stay hidden, and be shifted to top=50!
+            layers_by_name = {l.name.strip().lower(): l for l in out_psd.descendants() if l.kind != 'group'}
+            self.assertIn('background', layers_by_name)
+            self.assertIn('inpaint', layers_by_name)
+            self.assertIn('credit', layers_by_name)
+            bg_lyr = layers_by_name['background']
+            inp_lyr = layers_by_name['inpaint']
+            ov_lyr = layers_by_name['credit']
+            self.assertFalse(bg_lyr.visible)
+            self.assertTrue(inp_lyr.visible)
+            self.assertEqual((bg_lyr.left, bg_lyr.top), (0, 50))
+            self.assertEqual((bg_lyr.width, bg_lyr.height), (640, 480))
+            bg_diff = float(np.mean(np.abs(np.asarray(bg_lyr.topil().convert('RGB'), dtype=np.float32) - np.asarray(orig_im, dtype=np.float32))))
+            self.assertLess(bg_diff, 4.0, f'Hidden Background pixels drifted: mean diff={bg_diff}')
+
+            # 3) Visible 'inpaint' layer MUST cover full 640x730 with white fill on top 50px and bottom 200px!
+            self.assertEqual((inp_lyr.left, inp_lyr.top, inp_lyr.width, inp_lyr.height), (0, 0, 640, 730))
+            inp_pil = inp_lyr.topil().convert('RGB')
+            self.assertEqual(inp_pil.getpixel((320, 20)), (255, 255, 255))
+            self.assertEqual(inp_pil.getpixel((320, 650)), (255, 255, 255))
+            # Yellow marker inside clean_im at (360..500, 240..340) -> shifted to (360..500, 290..390)
+            ym = inp_pil.getpixel((420, 340))
+            self.assertGreater(ym[0], 220)
+            self.assertGreater(ym[1], 190)
+            self.assertLess(ym[2], 70)
+
+            # 4) Image overlay shifted by (0, +50) -> (260, 430)
+            self.assertAlmostEqual(ov_lyr.left, 260, delta=2)
+            self.assertAlmostEqual(ov_lyr.top, 430, delta=2)
+
+            # 5) Text Layer position matches shifted coordinates 1:1!
+            type_layers = [l for l in out_psd.descendants() if l.kind == 'type']
+            self.assertGreaterEqual(len(type_layers), 1)
+            tl_lyr = type_layers[0]
+            tl_cx = (tl_lyr.left + tl_lyr.right) / 2.0
+            tl_cy = (tl_lyr.top + tl_lyr.bottom) / 2.0
+            self.assertAlmostEqual(tl_cx, expected_cx, delta=6.0)
+            self.assertAlmostEqual(tl_cy, expected_cy, delta=6.0)
 
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium')

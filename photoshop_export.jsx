@@ -69,17 +69,66 @@
                 var cr = job.psd_crop_rect;
                 var dw = document.width.as('px');
                 var dh = document.height.as('px');
-                var cx1 = Math.max(0, Math.min(dw - 1, Math.round(Number(cr[0]) || 0)));
-                var cy1 = Math.max(0, Math.min(dh - 1, Math.round(Number(cr[1]) || 0)));
-                var cx2 = Math.max(cx1 + 1, Math.min(dw, Math.round(Number(cr[2]) || dw)));
-                var cy2 = Math.max(cy1 + 1, Math.min(dh, Math.round(Number(cr[3]) || dh)));
-                if (cx1 > 0 || cy1 > 0 || cx2 < dw || cy2 < dh) {
-                    document.crop([
-                        new UnitValue(cx1, 'px'),
-                        new UnitValue(cy1, 'px'),
-                        new UnitValue(cx2, 'px'),
-                        new UnitValue(cy2, 'px')
-                    ]);
+                var cx1 = Math.round(Number(cr[0]) || 0);
+                var cy1 = Math.round(Number(cr[1]) || 0);
+                var cx2 = Math.round(Number(cr[2]) || dw);
+                var cy2 = Math.round(Number(cr[3]) || dh);
+                var tw = Math.max(1, cx2 - cx1);
+                var th = Math.max(1, cy2 - cy1);
+                if (cx1 >= 0 && cy1 >= 0 && cx2 <= dw && cy2 <= dh) {
+                    var x1 = Math.max(0, Math.min(dw - 1, cx1));
+                    var y1 = Math.max(0, Math.min(dh - 1, cy1));
+                    var x2 = Math.max(x1 + 1, Math.min(dw, cx2));
+                    var y2 = Math.max(y1 + 1, Math.min(dh, cy2));
+                    if (x1 > 0 || y1 > 0 || x2 < dw || y2 < dh) {
+                        document.crop([
+                            new UnitValue(x1, 'px'),
+                            new UnitValue(y1, 'px'),
+                            new UnitValue(x2, 'px'),
+                            new UnitValue(y2, 'px')
+                        ]);
+                    }
+                } else if (cx2 <= 0 || cy2 <= 0 || cx1 >= dw || cy1 >= dh) {
+                    document.resizeCanvas(new UnitValue(tw, 'px'), new UnitValue(th, 'px'), AnchorPosition.TOPLEFT);
+                    (function shiftAllLayers(c) {
+                        for (var si = 0; si < c.layers.length; si++) {
+                            var sl = c.layers[si];
+                            if (sl.typename === 'LayerSet') {
+                                shiftAllLayers(sl);
+                            } else {
+                                try { if (sl.isBackgroundLayer) sl.isBackgroundLayer = false; } catch (e0) {}
+                                try { sl.allLocked = false; sl.positionLocked = false; } catch (e1) {}
+                                try { sl.translate(new UnitValue(-cx1, 'px'), new UnitValue(-cy1, 'px')); } catch (e2) {}
+                            }
+                        }
+                    })(document);
+                } else {
+                    (function unlockBackgroundLayers(c) {
+                        for (var ui = 0; ui < c.layers.length; ui++) {
+                            var ul = c.layers[ui];
+                            if (ul.typename === 'LayerSet') {
+                                unlockBackgroundLayers(ul);
+                            } else {
+                                try { if (ul.isBackgroundLayer) ul.isBackgroundLayer = false; } catch (eBg) {}
+                            }
+                        }
+                    })(document);
+                    var curW = dw, curH = dh;
+                    var trimW = (cx2 < curW) ? Math.max(1, cx2) : curW;
+                    var trimH = (cy2 < curH) ? Math.max(1, cy2) : curH;
+                    if (trimW !== curW || trimH !== curH) {
+                        document.resizeCanvas(new UnitValue(trimW, 'px'), new UnitValue(trimH, 'px'), AnchorPosition.TOPLEFT);
+                        curW = trimW; curH = trimH;
+                    }
+                    if (cx1 !== 0 || cy1 !== 0) {
+                        var w2 = Math.max(1, curW - cx1);
+                        var h2 = Math.max(1, curH - cy1);
+                        document.resizeCanvas(new UnitValue(w2, 'px'), new UnitValue(h2, 'px'), AnchorPosition.BOTTOMRIGHT);
+                        curW = w2; curH = h2;
+                    }
+                    if (curW !== tw || curH !== th) {
+                        document.resizeCanvas(new UnitValue(tw, 'px'), new UnitValue(th, 'px'), AnchorPosition.TOPLEFT);
+                    }
                 }
             }
             removeVisibleTextLayers(document, true);
