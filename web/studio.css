@@ -238,6 +238,7 @@ body.mask-editing #imageOverlays{pointer-events:none!important}
 .bubble.inline-select>.txt-fill::selection,.bubble.inline-select>.txt-fill *::selection{background:rgba(56,189,248,.38);color:inherit}
 .bubble.inline-select>.handle,.bubble.inline-select>.rot-zone{display:none!important}
 .bubble>.txt-fill,.bubble>.txt-stroke{grid-area:1/1;position:relative;width:max-content}
+.txt-cspan,.txt-lspan{line-height:1.2;vertical-align:baseline}
 .bubble>.txt-fill{z-index:2}
 .bubble>.txt-stroke{z-index:1;pointer-events:none;user-select:none}
 .bubble>.txt-glow{grid-area:1/1;position:relative;width:max-content;z-index:0;pointer-events:none;user-select:none}

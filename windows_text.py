@@ -349,17 +349,54 @@ def split_text_font_runs(text, primary_path=None, primary_postscript='', primary
     return runs
 
 
-def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', primary_cmap=None, fallback_fonts=None):
+def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', primary_cmap=None, fallback_fonts=None, inline_font_ranges=None):
     """Return UTF-16 indexed fallback font spans for PSD TextStyleRange (`Txtt`)."""
     if not text:
         return []
-    runs=split_text_font_runs(
-        text,
-        primary_path=primary_path,
-        primary_postscript=primary_postscript,
-        primary_cmap=primary_cmap,
-        fallback_fonts=fallback_fonts,
-    )
+    if not inline_font_ranges:
+        runs=split_text_font_runs(
+            text,
+            primary_path=primary_path,
+            primary_postscript=primary_postscript,
+            primary_cmap=primary_cmap,
+            fallback_fonts=fallback_fonts,
+        )
+    else:
+        base_cmap=primary_cmap if primary_cmap is not None else (get_font_cmap(primary_path) if primary_path else frozenset())
+        fonts=discover_symbol_fallback_fonts() if fallback_fonts is None else fallback_fonts
+        range_cmaps=[]
+        for rng in inline_font_ranges:
+            if not isinstance(rng,dict):
+                continue
+            r_cmap=rng.get('cmap')
+            if r_cmap is None and rng.get('path'):
+                r_cmap=get_font_cmap(rng['path'])
+            range_cmaps.append((int(rng.get('start',0)),int(rng.get('end',0)),r_cmap,str(rng.get('postscript') or primary_postscript)))
+        runs=[]
+        for idx,ch in enumerate(text):
+            eff_cmap=base_cmap
+            eff_ps=primary_postscript
+            for rs,re_i,rc,rps in range_cmaps:
+                if rs<=idx<re_i:
+                    eff_cmap=rc
+                    eff_ps=rps
+            fb=None
+            if not ch.isspace() and eff_cmap and ord(ch) not in eff_cmap:
+                fb=find_fallback_font_for_char(ch,primary_cmap=eff_cmap,fallback_fonts=fonts)
+            fb_ps=fb['postscript'] if fb is not None else eff_ps
+            is_fb=fb is not None
+            if runs and runs[-1]['fallback']==is_fb and runs[-1]['postscript']==fb_ps:
+                runs[-1]['end']=idx+1
+                runs[-1]['text']+=ch
+            else:
+                runs.append({
+                    'start':idx,
+                    'end':idx+1,
+                    'text':ch,
+                    'fallback':is_fb,
+                    'font':fb,
+                    'postscript':fb_ps,
+                })
     if not any(r['fallback'] for r in runs):
         return []
     u16=[0]
@@ -416,9 +453,12 @@ class TextRenderer:
     def __init__(self,size,font_path,family='TH Sarabun New',weight=700,italic=0):
         if os.name!='nt':raise RuntimeError('การจัดอักษรไทยรุ่นนี้ใช้ Windows Uniscribe')
         self.size=int(size);self.cache={};self.dc=None;self.font=None;self.oldfont=None
+        self.family=str(family or 'TH Sarabun New')
         self.weight=int(weight);self.italic=1 if italic else 0
         self._fallback_hfonts={}
         self._fallback_added=[]
+        self._styled_hfonts={}
+        self._styled_added=set()
         self.g=c.WinDLL('gdi32');self.u=c.WinDLL('usp10')
         def bind(dll,name,args,result):
             f=getattr(dll,name);f.argtypes=args;f.restype=result;return f
@@ -443,6 +483,8 @@ class TextRenderer:
         self.font_path=str(font_path)
         self.primary_cmap=get_font_cmap(self.font_path)
         self.primary_ascent=self.size
+        self.primary_descent=max(1,self.size//4)
+        self.primary_height=self.size
         self.added=self.g.AddFontResourceExW(self.font_path,0x10,None)
         try:
             self.dc=self.g.CreateCompatibleDC(None)
@@ -453,7 +495,47 @@ class TextRenderer:
             tm=TEXTMETRICW()
             if self.g.GetTextMetricsW(self.dc,c.byref(tm)):
                 self.primary_ascent=int(tm.tmAscent)
+                self.primary_descent=int(tm.tmDescent)
+                self.primary_height=int(tm.tmHeight)
         except Exception:self.close();raise
+
+    def _get_styled_hfont(self,font_meta=None,size_px=None):
+        sz_i=max(6,min(220,int(round(float(size_px if size_px is not None else self.size)))))
+        if font_meta is None and sz_i==self.size:
+            return self.font,self.primary_ascent,self.primary_descent,self.primary_height
+        if font_meta is None:
+            fp=self.font_path
+            fam=self.family
+            wt=self.weight
+            it=self.italic
+        else:
+            fp=str(font_meta.get('path') or '')
+            fam=str(font_meta.get('family') or self.family)
+            wt=int(font_meta.get('weight',400) or 400)
+            it=1 if font_meta.get('italic') else 0
+        key=(fp,fam,wt,it,sz_i)
+        cached=self._styled_hfonts.get(key)
+        if cached is not None:
+            return cached
+        if fp and fp!=self.font_path and fp not in self._styled_added and Path(fp).is_file():
+            if self.g.AddFontResourceExW(fp,0x10,None):
+                self._styled_added.add(fp)
+        hfont=self.g.CreateFontW(-sz_i,0,0,0,wt,it,0,0,1,0,0,4,0,fam)
+        if not hfont:
+            return self.font,self.primary_ascent,self.primary_descent,self.primary_height
+        prev=self.g.SelectObject(self.dc,hfont)
+        tm=TEXTMETRICW()
+        ascent=sz_i
+        descent=max(1,sz_i//4)
+        height=sz_i
+        if self.g.GetTextMetricsW(self.dc,c.byref(tm)):
+            ascent=int(tm.tmAscent)
+            descent=int(tm.tmDescent)
+            height=int(tm.tmHeight)
+        self.g.SelectObject(self.dc,prev)
+        res=(hfont,ascent,descent,height)
+        self._styled_hfonts[key]=res
+        return res
 
     def _get_fallback_hfont(self,fb_meta):
         key=str(fb_meta.get('postscript') or fb_meta.get('family') or fb_meta.get('path') or '')
@@ -642,14 +724,230 @@ class TextRenderer:
         finally:
             self.g.SelectObject(self.dc,previous);self.g.DeleteObject(bitmap)
 
+    def _build_styled_line_runs(self,line,spans_for_line):
+        """Split a single line into shaping runs grouped by effective (font, size_px), with symbol fallback."""
+        if not line:
+            return []
+        fallback_fonts=None
+        n=len(line)
+        runs=[]
+        for idx,ch in enumerate(line):
+            eff_size=self.size
+            eff_meta=None
+            for sp in (spans_for_line or ()):
+                if isinstance(sp,dict):
+                    if int(sp.get('start',0))<=idx<int(sp.get('end',0)):
+                        if sp.get('size') is not None:
+                            eff_size=max(6,min(220,int(round(float(sp['size'])))))
+                        if sp.get('font_meta') is not None:
+                            eff_meta=sp['font_meta']
+            eff_cmap=(eff_meta.get('cmap') if eff_meta is not None else self.primary_cmap)
+            if eff_cmap is None and eff_meta is not None and eff_meta.get('path'):
+                eff_cmap=get_font_cmap(eff_meta['path'])
+            fb_meta=None
+            if not ch.isspace() and eff_cmap and ord(ch) not in eff_cmap:
+                if fallback_fonts is None:
+                    fallback_fonts=discover_symbol_fallback_fonts()
+                fb_meta=find_fallback_font_for_char(ch,primary_cmap=eff_cmap,fallback_fonts=fallback_fonts)
+            use_meta=fb_meta if fb_meta is not None else eff_meta
+            if use_meta is None:
+                fkey=('__primary__',eff_size)
+            else:
+                fkey=(str(use_meta.get('path') or ''),str(use_meta.get('family') or ''),int(use_meta.get('weight',400) or 400),1 if use_meta.get('italic') else 0,eff_size)
+            if runs and runs[-1]['fkey']==fkey:
+                runs[-1]['end']=idx+1
+                runs[-1]['text']+=ch
+            else:
+                runs.append({
+                    'start':idx,
+                    'end':idx+1,
+                    'text':ch,
+                    'fkey':fkey,
+                    'font_meta':use_meta,
+                    'size':eff_size,
+                })
+        return runs
+
+    def _render_rich_styled(self,lines,align,base_color,line_spans):
+        """Render lines with mixed inline font/size/color spans, sharing baseline per line and Auto Leading 120%."""
+        import numpy as np
+        line_runs_list=[]
+        line_metrics=[]
+        max_any_size=self.size
+        try:
+            for li,line in enumerate(lines):
+                spans_l=(line_spans[li] if (line_spans and li<len(line_spans)) else None)
+                sruns=self._build_styled_line_runs(line,spans_l)
+                measured_runs=[]
+                total_w=0
+                max_asc=self.primary_ascent
+                max_desc=self.primary_descent
+                max_sz=self.size
+                for r in sruns:
+                    hf,asc,desc,ht=self._get_styled_hfont(r['font_meta'],r['size'])
+                    self.g.SelectObject(self.dc,hf)
+                    rw,rh=self._measure_single(r['text'])
+                    r['hfont']=hf
+                    r['ascent']=asc
+                    r['descent']=desc
+                    r['height']=ht
+                    r['rw']=int(rw)
+                    r['rh']=int(rh)
+                    measured_runs.append(r)
+                    total_w+=int(rw)
+                    if asc>max_asc:max_asc=asc
+                    if desc>max_desc:max_desc=desc
+                    if r['size']>max_sz:max_sz=r['size']
+                if max_sz>max_any_size:
+                    max_any_size=max_sz
+                line_runs_list.append(measured_runs)
+                line_metrics.append({
+                    'width':total_w,
+                    'ascent':max_asc,
+                    'descent':max_desc,
+                    'max_size':max_sz,
+                    'leading':max(round(self.size*1.2),round(max_sz*1.2)),
+                })
+        finally:
+            self.g.SelectObject(self.dc,self.font)
+
+        max_w=max((m['width'] for m in line_metrics),default=0)
+        pad=max(self.size,max_any_size)
+        baselines=[]
+        for li,m in enumerate(line_metrics):
+            if li==0:
+                baselines.append(pad+m['ascent'])
+            else:
+                baselines.append(baselines[-1]+m['leading'])
+        width=max(2,max_w+pad*2)
+        height=max(2,baselines[-1]+line_metrics[-1]['descent']+pad)
+        if width*height>24_000_000:
+            raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
+        header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
+        bits=c.c_void_p();bitmap=self.g.CreateDIBSection(self.dc,c.byref(header),0,c.byref(bits),None,0)
+        if not bitmap:
+            raise RuntimeError('สร้างภาพข้อความไม่สำเร็จ')
+        previous=self.g.SelectObject(self.dc,bitmap)
+        rgb_arr=np.empty((height,width,3),dtype=np.uint8)
+        rgb_arr[:,:,0]=max(0,min(255,int(base_color[0])))
+        rgb_arr[:,:,1]=max(0,min(255,int(base_color[1])))
+        rgb_arr[:,:,2]=max(0,min(255,int(base_color[2])))
+        try:
+            c.memset(bits,255,width*height*4)
+            for li,line in enumerate(lines):
+                if not line:
+                    continue
+                m=line_metrics[li]
+                lw=m['width']
+                if align=='left':
+                    x0=pad
+                elif align=='right':
+                    x0=pad+(max_w-lw)
+                else:
+                    x0=pad+(max_w-lw)//2
+                base_y=baselines[li]
+                band_y0=max(0,base_y-m['ascent']-max(4,m['max_size']//2))
+                band_y1=min(height,base_y+m['descent']+max(4,m['max_size']//2))
+                if li>0:
+                    mid_prev=(baselines[li-1]+m['descent']+base_y-m['ascent'])//2
+                    band_y0=max(band_y0,min(base_y-m['ascent'],mid_prev))
+                if li+1<len(lines):
+                    next_m=line_metrics[li+1]
+                    mid_next=(base_y+m['descent']+baselines[li+1]-next_m['ascent'])//2
+                    band_y1=min(band_y1,max(base_y+m['descent'],mid_next))
+                spans_l=(line_spans[li] if (line_spans and li<len(line_spans)) else None)
+                color_spans_l=[]
+                if spans_l:
+                    for sp in spans_l:
+                        if isinstance(sp,dict) and sp.get('color') is not None:
+                            color_spans_l.append((int(sp['start']),int(sp['end']),sp['color']))
+                        elif isinstance(sp,(tuple,list)) and len(sp)>=3:
+                            color_spans_l.append((int(sp[0]),int(sp[1]),sp[2]))
+                cur_x=x0
+                try:
+                    for r in line_runs_list[li]:
+                        rtxt=r['text']
+                        if not rtxt:
+                            continue
+                        self.g.SelectObject(self.dc,r['hfont'])
+                        ry=base_y-r['ascent']
+                        analysis=self.analyse(rtxt)
+                        try:
+                            if self.u.ScriptStringOut(analysis,cur_x,ry,0,None,0,0,False)!=0:
+                                raise RuntimeError('วาดตัวอักษรไม่สำเร็จ')
+                            if color_spans_l:
+                                u16_offsets=[0]
+                                acc=0
+                                for ch in rtxt:
+                                    acc+=2 if ord(ch)>0xFFFF else 1
+                                    u16_offsets.append(acc)
+                                r_start=r['start'];r_end=r['end']
+                                for s_idx,e_idx,sp_rgb in color_spans_l:
+                                    ov_s=max(r_start,s_idx)
+                                    ov_e=min(r_end,e_idx)
+                                    if ov_e<=ov_s:
+                                        continue
+                                    cp_s=u16_offsets[ov_s-r_start]
+                                    cp_e=max(cp_s,u16_offsets[ov_e-r_start]-1)
+                                    xs=c.c_int(0);xe=c.c_int(0)
+                                    r1=self.u.ScriptStringCPtoX(analysis,cp_s,False,c.byref(xs))
+                                    r2=self.u.ScriptStringCPtoX(analysis,cp_e,True,c.byref(xe))
+                                    if r1==0 and r2==0:
+                                        px0=max(0,min(width,cur_x+min(xs.value,xe.value)))
+                                        px1=max(0,min(width,cur_x+max(xs.value,xe.value)))
+                                        if px1>px0 and band_y1>band_y0:
+                                            rgb_arr[band_y0:band_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
+                                            rgb_arr[band_y0:band_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
+                                            rgb_arr[band_y0:band_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
+                        finally:
+                            self.u.ScriptStringFree(c.byref(analysis))
+                        cur_x+=r['rw']
+                finally:
+                    self.g.SelectObject(self.dc,self.font)
+            self.g.GdiFlush()
+            raw_rgb=Image.frombytes('RGB',(width,height),c.string_at(bits,width*height*4),'raw','BGRX')
+            alpha=raw_rgb.getchannel('R').point(lambda x:255-x)
+            box=alpha.getbbox()
+            if box is None:
+                raise ValueError('ข้อความไม่มีตัวอักษรที่วาดได้')
+            tile=Image.fromarray(rgb_arr,mode='RGB').convert('RGBA')
+            tile.putalpha(alpha)
+            return tile.crop(box)
+        finally:
+            self.g.SelectObject(self.dc,previous);self.g.DeleteObject(bitmap)
+
     def render_rich(self,lines,alignment='center',base_color=(0,0,0),line_spans=None):
-        """Render shaped Thai lines with alignment, base RGB color, Auto Leading 120%, and per-line color_spans."""
+        """Render shaped Thai lines with alignment, base RGB color, Auto Leading 120%, and per-line style spans."""
         import numpy as np
         if not lines:
             raise ValueError('ไม่มีข้อความสำหรับเรนเดอร์')
         align=str(alignment or 'center').strip().lower()
         if align not in ('left','center','right'):
             align='center'
+        has_styled_runs=False
+        if line_spans:
+            for ls in line_spans:
+                for sp in (ls or ()):
+                    if isinstance(sp,dict) and (sp.get('size') is not None or sp.get('font_meta') is not None):
+                        has_styled_runs=True
+                        break
+                if has_styled_runs:
+                    break
+        if has_styled_runs:
+            return self._render_rich_styled(lines,align,base_color,line_spans)
+        # Zero-overhead fast path for normal or color-only lines
+        norm_color_spans=None
+        if line_spans:
+            norm_color_spans=[]
+            for ls in line_spans:
+                row=[]
+                for sp in (ls or ()):
+                    if isinstance(sp,dict):
+                        if sp.get('color') is not None:
+                            row.append((int(sp['start']),int(sp['end']),sp['color']))
+                    elif isinstance(sp,(tuple,list)) and len(sp)>=3:
+                        row.append((int(sp[0]),int(sp[1]),sp[2]))
+                norm_color_spans.append(row)
         spacing=round(self.size*1.2)
         sizes=[self.measure(line) for line in lines]
         max_w=max((v[0] for v in sizes),default=0)
@@ -681,7 +979,7 @@ class TextRenderer:
                 else:
                     x0=pad+(max_w-lw)//2
                 y0=pad+index*spacing
-                spans_for_line=(line_spans[index] if (line_spans and index<len(line_spans)) else None)
+                spans_for_line=(norm_color_spans[index] if (norm_color_spans and index<len(norm_color_spans)) else None)
                 self._draw_line_runs(line,x0,y0,lh,spacing,width,height,spans_for_line=spans_for_line,rgb_arr=rgb_arr)
             self.g.GdiFlush()
             raw_rgb=Image.frombytes('RGB',(width,height),c.string_at(bits,width*height*4),'raw','BGRX')
@@ -703,6 +1001,12 @@ class TextRenderer:
         for fp in self._fallback_added:
             self.g.RemoveFontResourceExW(fp,0x10,None)
         self._fallback_added.clear()
+        for hf,_,_,_ in self._styled_hfonts.values():
+            if hf and hf!=self.font:self.g.DeleteObject(hf)
+        self._styled_hfonts.clear()
+        for fp in self._styled_added:
+            self.g.RemoveFontResourceExW(fp,0x10,None)
+        self._styled_added.clear()
         if self.font:self.g.DeleteObject(self.font)
         if self.dc:self.g.DeleteDC(self.dc)
         if getattr(self,'added',0):self.g.RemoveFontResourceExW(self.font_path,0x10,None)

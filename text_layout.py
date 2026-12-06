@@ -3293,6 +3293,22 @@ def _render_raw_rich_text_tile(layer):
     raw_spans=normalize_color_spans(layer.get('color_spans'),len(render_text))
     line_spans=None
     if raw_spans:
+        span_font_cache={}
+        for sp in raw_spans:
+            sp_font=sp.get('font')
+            if sp_font and sp_font not in span_font_cache:
+                try:
+                    fi=resolve_font(sp_font)
+                    span_font_cache[sp_font]={
+                        'path':str(fi.path),
+                        'family':fi.family,
+                        'weight':fi.weight,
+                        'italic':fi.italic,
+                        'cmap':fi.cmap,
+                        'postscript':fi.postscript,
+                    }
+                except Exception:
+                    span_font_cache[sp_font]=None
         line_spans=[[] for _ in lines]
         pos=0
         for li,line in enumerate(lines):
@@ -3302,8 +3318,17 @@ def _render_raw_rich_text_tile(layer):
                 ov_s=max(l_start,int(sp['start']))
                 ov_e=min(l_end,int(sp['end']))
                 if ov_e>ov_s:
-                    sp_rgb=_parse_color_rgb(sp.get('color')) or base_rgb
-                    line_spans[li].append((ov_s-l_start,ov_e-l_start,sp_rgb))
+                    entry={'start':ov_s-l_start,'end':ov_e-l_start}
+                    if 'color' in sp:
+                        sp_rgb=_parse_color_rgb(sp.get('color'))
+                        if sp_rgb is not None:
+                            entry['color']=sp_rgb
+                    if 'size' in sp:
+                        entry['size']=float(sp['size'])
+                    if 'font' in sp and span_font_cache.get(sp['font']) is not None:
+                        entry['font_meta']=span_font_cache[sp['font']]
+                    if len(entry)>2:
+                        line_spans[li].append(entry)
             pos=l_end+1
     with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
         tile=renderer.render_rich(lines,alignment=alignment,base_color=tuple(base_rgb),line_spans=line_spans)

@@ -79,8 +79,37 @@ def _parse_color_rgb(val):
     return None
 
 
+def _clean_span_size(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fv = float(val)
+    if not np.isfinite(fv):
+        return None
+    clamped = max(6.0, min(220.0, fv))
+    if abs(clamped - round(clamped)) < 1e-6:
+        return int(round(clamped))
+    return round(clamped, 2)
+
+
+def _clean_span_font(val):
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s if s else None
+
+
 def normalize_color_spans(raw_spans, text_len=None):
-    """Normalize inline color spans to sorted, non-overlapping, merged `{start, end, color}` dicts."""
+    """Normalize inline style spans to sorted, non-overlapping, merged dicts.
+
+    Each span stores `{start, end}` plus any subset of:
+    - `color`: `'#rrggbb'`
+    - `size`: float/int canvas-pixel font size (`6..220`)
+    - `font`: Studio font choice name (`str`)
+
+    100% backward-compatible with legacy color-only `color_spans`.
+    Later spans overlay only the properties they specify onto overlapping ranges,
+    so independent color/size/font edits on overlapping words compose cleanly.
+    """
     if not isinstance(raw_spans, (list, tuple)) or not raw_spans:
         return []
     limit = int(text_len) if (text_len is not None and isinstance(text_len, (int, float)) and not isinstance(text_len, bool)) else None
@@ -88,6 +117,7 @@ def normalize_color_spans(raw_spans, text_len=None):
         return []
 
     parsed = []
+    pts_set = set()
     for item in raw_spans:
         if not isinstance(item, dict):
             continue
@@ -105,42 +135,83 @@ def normalize_color_spans(raw_spans, text_len=None):
             e_i = max(0, e_i)
         if e_i <= s_i:
             continue
-        rgb = _parse_color_rgb(item.get('color'))
-        if rgb is None:
+        props = {}
+        if 'color' in item:
+            if item['color'] is None:
+                props['color'] = None
+            else:
+                rgb = _parse_color_rgb(item.get('color'))
+                if rgb is not None:
+                    props['color'] = '#' + ''.join(f'{c:02x}' for c in rgb)
+        if 'size' in item:
+            if item['size'] is None:
+                props['size'] = None
+            else:
+                sz = _clean_span_size(item.get('size'))
+                if sz is not None:
+                    props['size'] = sz
+        if 'font' in item:
+            if item['font'] is None or item['font'] == '':
+                props['font'] = None
+            else:
+                fn = _clean_span_font(item.get('font'))
+                if fn is not None:
+                    props['font'] = fn
+        if not props:
             continue
-        hx = '#' + ''.join(f'{c:02x}' for c in rgb)
-        parsed.append((s_i, e_i, hx))
+        parsed.append((s_i, e_i, props))
+        pts_set.add(s_i)
+        pts_set.add(e_i)
 
-    if not parsed:
+    if not parsed or len(pts_set) < 2:
         return []
 
-    # Apply spans in order so later spans cleanly override earlier overlapping ranges.
-    segments = []
-    for s_i, e_i, hx in parsed:
-        next_segs = []
-        for cs, ce, chx in segments:
-            if ce <= s_i or cs >= e_i:
-                next_segs.append((cs, ce, chx))
-            else:
-                if cs < s_i:
-                    next_segs.append((cs, s_i, chx))
-                if ce > e_i:
-                    next_segs.append((e_i, ce, chx))
-        next_segs.append((s_i, e_i, hx))
-        segments = next_segs
-
-    segments.sort(key=lambda t: (t[0], t[1]))
+    pts = sorted(pts_set)
     merged = []
-    for s_i, e_i, hx in segments:
-        if merged and merged[-1]['end'] == s_i and merged[-1]['color'] == hx:
-            merged[-1]['end'] = e_i
+    for idx in range(len(pts) - 1):
+        a, b = pts[idx], pts[idx + 1]
+        if b <= a:
+            continue
+        acc = {}
+        for s_i, e_i, props in parsed:
+            if s_i <= a and e_i >= b:
+                for pk, pv in props.items():
+                    if pv is None:
+                        acc.pop(pk, None)
+                    else:
+                        acc[pk] = pv
+        if not acc:
+            continue
+        entry = {'start': a, 'end': b}
+        if 'color' in acc:
+            entry['color'] = acc['color']
+        if 'size' in acc:
+            entry['size'] = acc['size']
+        if 'font' in acc:
+            entry['font'] = acc['font']
+        if (
+            merged
+            and merged[-1]['end'] == a
+            and merged[-1].get('color') == entry.get('color')
+            and merged[-1].get('size') == entry.get('size')
+            and merged[-1].get('font') == entry.get('font')
+        ):
+            merged[-1]['end'] = b
         else:
-            merged.append({'start': s_i, 'end': e_i, 'color': hx})
+            merged.append(entry)
     return merged
 
 
+def _copy_span_entry(ns, ne, sp):
+    entry = {'start': ns, 'end': ne}
+    for k in ('color', 'size', 'font'):
+        if k in sp:
+            entry[k] = sp[k]
+    return entry
+
+
 def remap_color_spans(raw_spans, old_text, new_text):
-    """Safely remap and clamp `color_spans` when text is edited or re-wrapped."""
+    """Safely remap and clamp inline style spans (`color`, `size`, `font`) when text is edited or re-wrapped."""
     old_s = str(old_text or '')
     new_s = str(new_text or '')
     if not raw_spans or not new_s:
@@ -163,7 +234,7 @@ def remap_color_spans(raw_spans, old_text, new_text):
                 continue
             ns = new_nonws[inside[0]]
             ne = new_nonws[inside[-1]] + 1
-            remapped.append({'start': ns, 'end': ne, 'color': sp['color']})
+            remapped.append(_copy_span_entry(ns, ne, sp))
         return normalize_color_spans(remapped, len(new_s))
 
     # General text edit: common prefix / common suffix shift + safe clamp.
@@ -190,8 +261,12 @@ def remap_color_spans(raw_spans, old_text, new_text):
         ns = _map_pos(sp['start'], False)
         ne = _map_pos(sp['end'], True)
         if ne > ns:
-            adjusted.append({'start': ns, 'end': ne, 'color': sp['color']})
+            adjusted.append(_copy_span_entry(ns, ne, sp))
     return normalize_color_spans(adjusted, len(new_s))
+
+
+normalize_style_spans = normalize_color_spans
+remap_style_spans = remap_color_spans
 
 
 def _normalize_stops(raw_stops, fallback_start, fallback_end):

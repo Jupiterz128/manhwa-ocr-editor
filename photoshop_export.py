@@ -500,11 +500,37 @@ def prepare_job(folder,image,page,include_text=True):
                 from windows_text import compute_font_fallback_spans
                 f_choice=export_item.get('font_choice') or FONT_NAME
                 f_info=resolve_font(f_choice)
+                inline_font_ranges=[]
+                raw_cspans=export_item.get('color_spans')
+                if isinstance(raw_cspans,list) and raw_cspans:
+                    enriched_cspans=[]
+                    for csp in raw_cspans:
+                        if not isinstance(csp,dict):
+                            continue
+                        sp_copy=dict(csp)
+                        sp_font=str(sp_copy.get('font') or '').strip()
+                        if sp_font:
+                            try:
+                                sp_info=resolve_font(sp_font)
+                                sp_copy['font_ps']=sp_info.postscript
+                                sp_copy['font_path']=str(sp_info.path)
+                                inline_font_ranges.append({
+                                    'start':int(sp_copy.get('start',0)),
+                                    'end':int(sp_copy.get('end',0)),
+                                    'path':str(sp_info.path),
+                                    'postscript':sp_info.postscript,
+                                    'cmap':sp_info.cmap,
+                                })
+                            except Exception:
+                                pass
+                        enriched_cspans.append(sp_copy)
+                    export_item['color_spans']=enriched_cspans
                 fb_spans=compute_font_fallback_spans(
                     str(export_item.get('text') or ''),
                     primary_path=f_info.path,
                     primary_postscript=f_info.postscript,
                     primary_cmap=f_info.cmap,
+                    inline_font_ranges=inline_font_ranges or None,
                 )
                 if fb_spans:
                     export_item['font_spans']=fb_spans

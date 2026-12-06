@@ -172,74 +172,118 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
         }
         return fallback || [0, 0, 0];
     }
+    function slugFont(s) {
+        return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    }
 
+    var docRes = (doc && doc.resolution && doc.resolution > 0) ? Number(doc.resolution) : 72.0;
+    var ptScale = 72.0 / docRes;
     var baseRgb = parseRgb(data.color, [0, 0, 0]);
     var baseFont = String(fontPs || layer.textItem.font);
+    var baseSizePx = Number(data.font_size) || 24;
+    var baseSize = Number(sizeVal) || (photopea ? baseSizePx : (baseSizePx * ptScale));
+
+    var hasAnyFontOverride = Boolean(fontSpans.length);
+    if (!hasAnyFontOverride) {
+        for (var cf = 0; cf < spans.length; cf++) {
+            if (spans[cf] && (spans[cf].font_ps || spans[cf].font)) {
+                hasAnyFontOverride = true;
+                break;
+            }
+        }
+    }
+
     var hasPsAvail = false;
     var psAvail = {};
-    if (!photopea && fontSpans.length) {
+    var psSlugAvail = {};
+    if (!photopea && hasAnyFontOverride) {
         try {
             for (var af = 0; af < app.fonts.length; af++) {
-                psAvail[app.fonts[af].postScriptName] = true;
+                var afObj = app.fonts[af];
+                psAvail[afObj.postScriptName] = afObj.postScriptName;
+                psSlugAvail[slugFont(afObj.postScriptName)] = afObj.postScriptName;
+                psSlugAvail[slugFont(afObj.name)] = afObj.postScriptName;
             }
             hasPsAvail = true;
         } catch (eAf) {
             hasPsAvail = false;
         }
     }
-    function resolveSpanFont(reqFont) {
-        var f = String(reqFont || "").replace(/^\s+|\s+$/g, "");
+    function resolveSpanFont(reqPs, reqChoice, allowSymbolFallback) {
+        var f = String(reqPs || reqChoice || "").replace(/^\s+|\s+$/g, "");
         if (!f) return baseFont;
         if (!hasPsAvail) return f;
-        if (psAvail[f]) return f;
-        if (psAvail["SegoeUISymbol"]) return "SegoeUISymbol";
-        if (psAvail["ArialMT"]) return "ArialMT";
+        if (psAvail[f]) return psAvail[f];
+        var s1 = slugFont(f);
+        if (s1 && psSlugAvail[s1]) return psSlugAvail[s1];
+        var s2 = slugFont(reqChoice || "");
+        if (s2 && psSlugAvail[s2]) return psSlugAvail[s2];
+        if (s2 === "mnkrasip") {
+            var k = psSlugAvail.mnkrasipregular || psSlugAvail.krasip || psSlugAvail.mnkrasipbold;
+            if (k) return k;
+        }
+        if (s2 === "tfmaniwika" && psSlugAvail.tfmanawika) return psSlugAvail.tfmanawika;
+        if (s2 === "tfphetai" && psSlugAvail.tfphethai) return psSlugAvail.tfphethai;
+        if (allowSymbolFallback) {
+            if (psAvail["SegoeUISymbol"]) return "SegoeUISymbol";
+            if (psAvail["ArialMT"]) return "ArialMT";
+        }
         return baseFont;
     }
 
     var cleanColors = [];
+    var cleanSizes = [];
+    var cleanFonts = [];
     for (var i = 0; i < spans.length; i++) {
         var sp = spans[i];
         if (!sp) continue;
         var st = Math.max(0, Math.min(totalLen, Math.round(Number(sp.start) || 0)));
         var en = Math.max(0, Math.min(totalLen, Math.round(Number(sp.end) || 0)));
-        if (en > st) cleanColors.push({ start: st, end: en, rgb: parseRgb(sp.color, baseRgb) });
+        if (en <= st) continue;
+        if (sp.color !== undefined && sp.color !== null && sp.color !== "") {
+            cleanColors.push({ start: st, end: en, rgb: parseRgb(sp.color, baseRgb) });
+        }
+        if (sp.size !== undefined && sp.size !== null && sp.size !== "") {
+            var spSzPx = Number(sp.size);
+            if (!isNaN(spSzPx) && spSzPx >= 6 && spSzPx <= 220) {
+                var spSzUnit = photopea ? spSzPx : (spSzPx * ptScale);
+                cleanSizes.push({ start: st, end: en, size: spSzUnit });
+            }
+        }
+        if (sp.font_ps || sp.font) {
+            var uFont = resolveSpanFont(sp.font_ps, sp.font, false);
+            if (uFont) {
+                cleanFonts.push({ start: st, end: en, font: uFont });
+            }
+        }
     }
-    var cleanFonts = [];
     for (var fi = 0; fi < fontSpans.length; fi++) {
         var fsp = fontSpans[fi];
         if (!fsp) continue;
         var fst = Math.max(0, Math.min(totalLen, Math.round(Number(fsp.start) || 0)));
         var fen = Math.max(0, Math.min(totalLen, Math.round(Number(fsp.end) || 0)));
-        var targetFont = resolveSpanFont(fsp.font);
-        if (fen > fst && targetFont && targetFont !== baseFont) {
+        var targetFont = resolveSpanFont(fsp.font, "", true);
+        if (fen > fst && targetFont) {
             cleanFonts.push({ start: fst, end: fen, font: targetFont });
         }
     }
-    if (!cleanColors.length && !cleanFonts.length) return;
+    if (!cleanColors.length && !cleanSizes.length && !cleanFonts.length) return;
 
-    var rawPts = [0, totalLen];
-    for (var ci = 0; ci < cleanColors.length; ci++) {
-        rawPts.push(cleanColors[ci].start);
-        rawPts.push(cleanColors[ci].end);
-    }
-    for (var fpi = 0; fpi < cleanFonts.length; fpi++) {
-        rawPts.push(cleanFonts[fpi].start);
-        rawPts.push(cleanFonts[fpi].end);
-    }
-    for (var a = 0; a < rawPts.length; a++) {
-        for (var b = a + 1; b < rawPts.length; b++) {
-            if (rawPts[b] < rawPts[a]) {
-                var tmp = rawPts[a]; rawPts[a] = rawPts[b]; rawPts[b] = tmp;
-            }
+    var pts = [0];
+    for (var idxPt = 1; idxPt < totalLen; idxPt++) {
+        var isEdge = false;
+        for (var ci = 0; ci < cleanColors.length && !isEdge; ci++) {
+            if (cleanColors[ci].start === idxPt || cleanColors[ci].end === idxPt) isEdge = true;
         }
-    }
-    var pts = [];
-    for (var rpi = 0; rpi < rawPts.length; rpi++) {
-        if (!pts.length || rawPts[rpi] !== pts[pts.length - 1]) {
-            pts.push(rawPts[rpi]);
+        for (var si = 0; si < cleanSizes.length && !isEdge; si++) {
+            if (cleanSizes[si].start === idxPt || cleanSizes[si].end === idxPt) isEdge = true;
         }
+        for (var fpi = 0; fpi < cleanFonts.length && !isEdge; fpi++) {
+            if (cleanFonts[fpi].start === idxPt || cleanFonts[fpi].end === idxPt) isEdge = true;
+        }
+        if (isEdge) pts.push(idxPt);
     }
+    pts.push(totalLen);
 
     var runs = [];
     for (var pi = 0; pi < pts.length - 1; pi++) {
@@ -250,6 +294,12 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
         for (var k = 0; k < cleanColors.length; k++) {
             if (cleanColors[k].start <= segStart && cleanColors[k].end >= segEnd) {
                 segRgb = cleanColors[k].rgb;
+            }
+        }
+        var segSize = baseSize;
+        for (var sk = 0; sk < cleanSizes.length; sk++) {
+            if (cleanSizes[sk].start <= segStart && cleanSizes[sk].end >= segEnd) {
+                segSize = cleanSizes[sk].size;
             }
         }
         var segFont = baseFont;
@@ -263,6 +313,7 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
             if (
                 prevRun.to === segStart
                 && prevRun.font === segFont
+                && Math.abs(prevRun.size - segSize) < 0.001
                 && prevRun.rgb[0] === segRgb[0]
                 && prevRun.rgb[1] === segRgb[1]
                 && prevRun.rgb[2] === segRgb[2]
@@ -271,13 +322,14 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
                 continue;
             }
         }
-        runs.push({ from: segStart, to: segEnd, rgb: segRgb, font: segFont });
+        runs.push({ from: segStart, to: segEnd, rgb: segRgb, font: segFont, size: segSize });
     }
     if (!runs.length) return;
     runs[runs.length - 1].to = totalLen + 1;
     if (
         runs.length === 1
         && runs[0].font === baseFont
+        && Math.abs(runs[0].size - baseSize) < 0.001
         && runs[0].rgb[0] === baseRgb[0]
         && runs[0].rgb[1] === baseRgb[1]
         && runs[0].rgb[2] === baseRgb[2]
@@ -295,7 +347,7 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
         rangeDesc.putInteger(c("T   "), run.to);
         var styleDesc = new ActionDescriptor();
         styleDesc.putString(stringIDToTypeID("fontPostScriptName"), String(run.font || baseFont));
-        styleDesc.putUnitDouble(c("Sz  "), c(photopea ? "#Pxl" : "#Pnt"), Number(sizeVal) || 24);
+        styleDesc.putUnitDouble(c("Sz  "), c(photopea ? "#Pxl" : "#Pnt"), Number(run.size) || baseSize);
         styleDesc.putBoolean(stringIDToTypeID("autoLeading"), true);
         if (!photopea) {
             styleDesc.putDouble(c("HrzS"), 100);

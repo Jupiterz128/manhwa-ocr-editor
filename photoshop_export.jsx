@@ -248,6 +248,14 @@
             }
             b=bounds(layer);
             var hasFontSpans = Boolean(data.font_spans && data.font_spans.length);
+            if(!hasFontSpans && data.color_spans && data.color_spans.length) {
+                for(var csIdx = 0; csIdx < data.color_spans.length; csIdx++) {
+                    if(data.color_spans[csIdx] && (data.color_spans[csIdx].font_ps || data.color_spans[csIdx].font)) {
+                        hasFontSpans = true;
+                        break;
+                    }
+                }
+            }
             if((!hasFontSpans && item.font!==job.font) || !item.useAutoLeading) throw new Error('Text style was not preserved: '+data.name);
             if(item.tracking!==0 || item.autoKerning!==AutoKernType.METRICS || item.antiAliasMethod!==AntiAlias.SHARP ||
                 item.horizontalScale!==100 || item.verticalScale!==100 || item.baselineShift.as('pt')!==0 || item.language!==Language.ENGLISHUK)

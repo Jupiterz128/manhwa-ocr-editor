@@ -459,16 +459,43 @@ def _extract_layer_effects(layer) -> tuple[dict, bool]:
     return effects(raw_style), has_any
 
 
+def _font_name_from_set(resource_dict: Any, font_idx: int) -> str:
+    font_set = resource_dict.get('FontSet') if _is_map(resource_dict) else None
+    if _is_seq(font_set) and 0 <= font_idx < len(font_set):
+        entry = font_set[font_idx]
+        if _is_map(entry):
+            return str(_unwrap(entry.get('Name', '')) or '').strip()
+    return ''
+
+
 def _dominant_style_sheet(engine_dict: Any, resource_dict: Any) -> Any:
     style_run = engine_dict.get('StyleRun') if _is_map(engine_dict) else None
     if _is_map(style_run):
         run_array = style_run.get('RunArray') or []
         run_lengths = style_run.get('RunLengthArray') or []
         if _is_seq(run_array) and len(run_array):
-            best_idx = 0
             if _is_seq(run_lengths) and len(run_lengths) == len(run_array):
-                best_idx = max(range(len(run_array)), key=lambda i: int(run_lengths[i] or 0))
-            run_entry = run_array[best_idx]
+                # Aggregate total length by (Font, FontSize, FillColor) so split base runs
+                # (e.g., before + after a long styled word) win over a single styled run.
+                totals: dict[tuple, int] = {}
+                rep_ss: dict[tuple, Any] = {}
+                for run_entry, raw_len in zip(run_array, run_lengths):
+                    rlen = max(0, int(raw_len or 0))
+                    sheet = run_entry.get('StyleSheet') if _is_map(run_entry) else None
+                    ss = sheet.get('StyleSheetData') if _is_map(sheet) else None
+                    if not (_is_map(ss) and len(ss)):
+                        continue
+                    f_idx = int(_unwrap(ss.get('Font', 0)) or 0)
+                    f_sz = round(float(_unwrap(ss.get('FontSize', 24.0)) or 24.0), 2)
+                    f_col = tuple(_extract_fill_color(ss)) if 'FillColor' in ss else (0, 0, 0)
+                    key = (f_idx, f_sz, f_col)
+                    totals[key] = totals.get(key, 0) + rlen
+                    if key not in rep_ss:
+                        rep_ss[key] = ss
+                if totals:
+                    best_key = max(totals, key=lambda k: totals[k])
+                    return rep_ss[best_key]
+            run_entry = run_array[0]
             sheet = run_entry.get('StyleSheet') if _is_map(run_entry) else None
             ss = sheet.get('StyleSheetData') if _is_map(sheet) else None
             if _is_map(ss) and len(ss):
@@ -488,8 +515,11 @@ def _extract_color_spans(
     raw_text: str,
     cleaned_text: str,
     base_color: list[int],
+    base_font_size: float | None = None,
+    base_font_choice: str | None = None,
+    scale_y: float = 1.0,
 ) -> list[dict]:
-    """Extract per-range inline colors from PSD EngineData `StyleRun` when a layer uses multiple fill colors."""
+    """Extract per-range inline styles (`color`, `size`, `font`) from PSD EngineData `StyleRun`."""
     if not cleaned_text or not _is_map(engine_dict):
         return []
     style_run = engine_dict.get('StyleRun')
@@ -505,7 +535,28 @@ def _extract_color_spans(
     if lead_idx < 0:
         lead_idx = len(norm_raw) - len(norm_raw.lstrip('\n').lstrip())
     base_rgb = [int(c) for c in (base_color or [0, 0, 0])[:3]]
+    base_sz = float(base_font_size) if (base_font_size is not None and math.isfinite(float(base_font_size))) else None
+    base_fc = str(base_font_choice or '').strip() or None
+    sy = float(scale_y) if (scale_y and math.isfinite(float(scale_y)) and float(scale_y) > 1e-4) else 1.0
 
+    # Map UTF-16 code-unit offsets (PSD RunLengthArray units) to Python str char indices.
+    u16_to_py = {}
+    u16_acc = 0
+    for py_i, ch in enumerate(norm_raw):
+        u16_to_py[u16_acc] = py_i
+        u16_acc += 2 if ord(ch) > 0xFFFF else 1
+    u16_to_py[u16_acc] = len(norm_raw)
+
+    def _to_py(u16_pos: int) -> int:
+        if u16_pos <= 0:
+            return 0
+        if u16_pos >= u16_acc:
+            return len(norm_raw)
+        if u16_pos in u16_to_py:
+            return u16_to_py[u16_pos]
+        return u16_to_py.get(u16_pos - 1, min(len(norm_raw), u16_pos))
+
+    font_match_cache: dict[str, tuple[str, str, bool]] = {}
     spans = []
     pos = 0
     clen = len(cleaned_text)
@@ -515,16 +566,43 @@ def _extract_color_spans(
             continue
         sheet = run_entry.get('StyleSheet') if _is_map(run_entry) else None
         ss = sheet.get('StyleSheetData') if _is_map(sheet) else None
-        run_rgb = _extract_fill_color(ss) if (_is_map(ss) and 'FillColor' in ss) else base_rgb
-        if run_rgb != base_rgb:
-            s_i = max(0, min(clen, pos - lead_idx))
-            e_i = max(0, min(clen, (pos + rlen) - lead_idx))
+        span_props: dict[str, Any] = {}
+        if _is_map(ss):
+            if 'FillColor' in ss:
+                run_rgb = _extract_fill_color(ss)
+                if run_rgb != base_rgb:
+                    span_props['color'] = '#' + ''.join(f'{c:02x}' for c in run_rgb)
+            if base_sz is not None and 'FontSize' in ss:
+                try:
+                    raw_run_fs = float(_unwrap(ss.get('FontSize')) or 0.0)
+                except (TypeError, ValueError):
+                    raw_run_fs = 0.0
+                if raw_run_fs > 0.0:
+                    run_sz = round(max(6.0, min(220.0, raw_run_fs * sy)), 2)
+                    if abs(run_sz - base_sz) >= 0.45:
+                        span_props['size'] = int(round(run_sz)) if abs(run_sz - round(run_sz)) < 0.05 else run_sz
+            if base_fc is not None and 'Font' in ss:
+                try:
+                    run_f_idx = int(_unwrap(ss.get('Font')) or 0)
+                except (TypeError, ValueError):
+                    run_f_idx = -1
+                if run_f_idx >= 0:
+                    run_raw_font = _font_name_from_set(resource_dict, run_f_idx)
+                    if run_raw_font:
+                        cached = font_match_cache.get(run_raw_font)
+                        if cached is None:
+                            cached = _match_installed_font(run_raw_font)
+                            font_match_cache[run_raw_font] = cached
+                        run_choice, _run_ps, matched_run = cached
+                        if matched_run and run_choice != base_fc:
+                            span_props['font'] = run_choice
+        if span_props:
+            py_s = _to_py(pos)
+            py_e = _to_py(pos + rlen)
+            s_i = max(0, min(clen, py_s - lead_idx))
+            e_i = max(0, min(clen, py_e - lead_idx))
             if e_i > s_i:
-                spans.append({
-                    'start': s_i,
-                    'end': e_i,
-                    'color': '#' + ''.join(f'{c:02x}' for c in run_rgb),
-                })
+                spans.append({'start': s_i, 'end': e_i, **span_props})
         pos += rlen
     return normalize_color_spans(spans, clen)
 
@@ -707,7 +785,16 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
 
         font_choice, font_ps, matched_font = _match_installed_font(raw_font_name)
         color = _extract_fill_color(ss)
-        color_spans = _extract_color_spans(engine_dict, resource_dict, raw_text, text, color)
+        color_spans = _extract_color_spans(
+            engine_dict,
+            resource_dict,
+            raw_text,
+            text,
+            color,
+            base_font_size=font_size,
+            base_font_choice=font_choice,
+            scale_y=scale_y,
+        )
         alignment = _extract_alignment(engine_dict)
         fx_style, has_fx = _extract_layer_effects(layer)
 

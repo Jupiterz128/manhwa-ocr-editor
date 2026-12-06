@@ -1358,6 +1358,10 @@ function applyTypographyFont(b,fontVal){
  if(!b||!fontVal)return;
  const targets=getSelectedBubbles();
  const list=targets.length>1?targets:[b];
+ if(list.length===1&&hasActiveTextSelection()&&textSel.bubbleId===b.id){
+  applyInlineSpanFont(b,fontVal);
+  return;
+ }
  const activeP=$('presetSelect')?.value||selectedPreset;
  if(list.length>1){
   const before=captureGroupProps(list);
@@ -1384,11 +1388,35 @@ function applyTypographyFont(b,fontVal){
  applyLiveBubbleStyle();
 }
 let textSel=null, inlineEditId='', inlineSelBound=false, spanColorBefore=null;
+let restoringInlineSel=false, inlineSelPreserveUntil=0;
+function markPreserveInlineSel(ms=10000){
+ if(hasActiveTextSelection())inlineSelPreserveUntil=performance.now()+ms;
+}
+function isInlineStyleControlActive(){
+ if(performance.now()<inlineSelPreserveUntil||sliderDragging||tbSizeHold)return true;
+ const ae=document.activeElement;
+ if(!ae)return false;
+ if(ae.id==='font'||ae.id==='size'||ae.id==='ink'||ae.id==='tbFont'||ae.id==='tbSize'||ae.id==='tbColor'||ae.id==='tbSizeDec'||ae.id==='tbSizeInc')return true;
+ return !!(textBar&&textBar.contains(ae));
+}
+function cleanSpanSize(val){
+ if(val===null||val===undefined||val===''||typeof val==='boolean')return null;
+ const n=Number(val);
+ if(!Number.isFinite(n))return null;
+ const c=Math.max(6,Math.min(220,n));
+ return Math.abs(c-Math.round(c))<1e-6?Math.round(c):Math.round(c*100)/100;
+}
+function cleanSpanFont(val){
+ if(typeof val!=='string')return null;
+ const s=val.trim();
+ return s||null;
+}
 function normalizeColorSpans(raw,textLen=null){
  if(!Array.isArray(raw)||!raw.length)return [];
  const limit=(typeof textLen==='number'&&Number.isFinite(textLen))?Math.max(0,Math.floor(textLen)):null;
  if(limit!==null&&limit<=0)return [];
  const parsed=[];
+ const ptsSet=new Set();
  for(const item of raw){
   if(!item||typeof item!=='object')continue;
   let st=Math.round(Number(item.start)), en=Math.round(Number(item.end));
@@ -1396,33 +1424,72 @@ function normalizeColorSpans(raw,textLen=null){
   if(limit!==null){st=Math.max(0,Math.min(limit,st));en=Math.max(0,Math.min(limit,en))}
   else{st=Math.max(0,st);en=Math.max(0,en)}
   if(en<=st)continue;
-  const hx=rgbToHexUpper(hexToRgb(item.color)).toLowerCase();
-  parsed.push([st,en,hx]);
- }
- if(!parsed.length)return [];
- let segs=[];
- for(const [s,e,hx] of parsed){
-  const next=[];
-  for(const [cs,ce,chx] of segs){
-   if(ce<=s||cs>=e){next.push([cs,ce,chx])}
-   else{
-    if(cs<s)next.push([cs,s,chx]);
-    if(ce>e)next.push([e,ce,chx]);
+  const props={};
+  let hasAny=false;
+  if('color' in item){
+   if(item.color===null||item.color===''){props.color=null;hasAny=true}
+   else if(Array.isArray(item.color)||typeof item.color==='string'){
+    const sRaw=typeof item.color==='string'?item.color.trim().replace(/^#/,''):'';
+    if(Array.isArray(item.color)&&item.color.length>=3 || /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(sRaw)){
+     props.color=rgbToHexUpper(hexToRgb(item.color)).toLowerCase();
+     hasAny=true;
+    }
    }
   }
-  next.push([s,e,hx]);
-  segs=next;
+  if('size' in item){
+   if(item.size===null||item.size===''){props.size=null;hasAny=true}
+   else{
+    const sz=cleanSpanSize(item.size);
+    if(sz!==null){props.size=sz;hasAny=true}
+   }
+  }
+  if('font' in item){
+   if(item.font===null||item.font===''){props.font=null;hasAny=true}
+   else{
+    const fn=cleanSpanFont(item.font);
+    if(fn!==null){props.font=fn;hasAny=true}
+   }
+  }
+  if(!hasAny)continue;
+  parsed.push([st,en,props]);
+  ptsSet.add(st);ptsSet.add(en);
  }
- segs.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+ if(!parsed.length||ptsSet.size<2)return [];
+ const pts=Array.from(ptsSet).sort((a,b)=>a-b);
  const out=[];
- for(const [s,e,hx] of segs){
-  if(out.length&&out[out.length-1].end===s&&out[out.length-1].color===hx)out[out.length-1].end=e;
-  else out.push({start:s,end:e,color:hx});
+ for(let i=0;i<pts.length-1;i++){
+  const a=pts[i], b=pts[i+1];
+  if(b<=a)continue;
+  const acc={};
+  for(const [s,e,props] of parsed){
+   if(s<=a&&e>=b){
+    if('color' in props){if(props.color===null)delete acc.color;else acc.color=props.color}
+    if('size' in props){if(props.size===null)delete acc.size;else acc.size=props.size}
+    if('font' in props){if(props.font===null)delete acc.font;else acc.font=props.font}
+   }
+  }
+  if(!('color' in acc)&&!('size' in acc)&&!('font' in acc))continue;
+  const entry={start:a,end:b};
+  if('color' in acc)entry.color=acc.color;
+  if('size' in acc)entry.size=acc.size;
+  if('font' in acc)entry.font=acc.font;
+  const prev=out.length?out[out.length-1]:null;
+  if(prev&&prev.end===a&&prev.color===entry.color&&prev.size===entry.size&&prev.font===entry.font){
+   prev.end=b;
+  }else{
+   out.push(entry);
+  }
  }
  return out;
 }
 function cloneColorSpans(raw,textLen=null){
- return normalizeColorSpans(raw,textLen).map(sp=>({start:sp.start,end:sp.end,color:sp.color}));
+ return normalizeColorSpans(raw,textLen).map(sp=>{
+  const o={start:sp.start,end:sp.end};
+  if('color' in sp)o.color=sp.color;
+  if('size' in sp)o.size=sp.size;
+  if('font' in sp)o.font=sp.font;
+  return o;
+ });
 }
 function mapRangeBetweenTexts(srcText,dstText,start,end){
  const sText=String(srcText||''), dText=String(dstText||'');
@@ -1466,16 +1533,65 @@ function remapColorSpans(raw,oldText,newText){
  const adj=[];
  for(const sp of clean){
   const ns=mapP(sp.start,false), ne=mapP(sp.end,true);
-  if(ne>ns)adj.push({start:ns,end:ne,color:sp.color});
+  if(ne>ns){
+   const e={start:ns,end:ne};
+   if('color' in sp)e.color=sp.color;
+   if('size' in sp)e.size=sp.size;
+   if('font' in sp)e.font=sp.font;
+   adj.push(e);
+  }
  }
  return normalizeColorSpans(adj,nw.length);
 }
 function hasActiveTextSelection(){
  return !!(textSel&&textSel.bubbleId&&textSel.bubbleId===id&&textSel.end>textSel.start);
 }
+function getSelectionStyleAt(b,selRange=null){
+ const l=b?.text_layer||{};
+ const baseColor=rgb(l.color);
+ const baseSize=Math.max(6,Math.min(220,Math.round(Number(l.font_size)||24)));
+ const baseFont=b?.font_choice||fonts[0]||'';
+ const sr=selRange||textSel;
+ if(!b||!sr||sr.end<=sr.start)return {color:baseColor,size:baseSize,font:baseFont};
+ const txt=String(l.text||b.translation||'');
+ const spans=normalizeColorSpans(l.color_spans,txt.length);
+ let color=baseColor, size=baseSize, font=baseFont;
+ for(const sp of spans){
+  if(sp.start<=sr.start&&sp.end>sr.start){
+   if(sp.color)color=sp.color;
+   if(sp.size!=null)size=sp.size;
+   if(sp.font)font=sp.font;
+   break;
+  }
+  if(sp.end>sr.start&&sp.start<sr.end){
+   if(sp.color&&color===baseColor)color=sp.color;
+   if(sp.size!=null&&size===baseSize)size=sp.size;
+   if(sp.font&&font===baseFont)font=sp.font;
+  }
+ }
+ return {color,size,font};
+}
+function syncControlsForTextSelection(){
+ const b=bubble();
+ if(!b)return;
+ const st=hasActiveTextSelection()?getSelectionStyleAt(b):getSelectionStyleAt(b,{start:0,end:0});
+ const szStr=String(Math.round(st.size));
+ if($('size')&&document.activeElement!==$('size'))$('size').value=szStr;
+ if($('sizeValue'))$('sizeValue').value=szStr;
+ if(tbSize&&document.activeElement!==tbSize)tbSize.value=szStr;
+ if(st.font){
+  if($('font')&&document.activeElement!==$('font'))setFontSelectValue($('font'),st.font);
+  if(tbFont&&document.activeElement!==tbFont)setFontSelectValue(tbFont,st.font);
+ }
+ const hexLow=String(st.color||'#000000').toLowerCase();
+ if($('ink')&&document.activeElement!==$('ink')&&$('ink').value!==hexLow)$('ink').value=hexLow;
+ if(tbColor&&document.activeElement!==tbColor&&tbColor.value!==hexLow)tbColor.value=hexLow;
+}
 function clearTextSelection(){
  textSel=null;
  spanColorBefore=null;
+ inlineSelPreserveUntil=0;
+ syncControlsForTextSelection();
 }
 function syncClearColorSpansUi(l){
  const btnEl=$('clearColorSpansBtn');
@@ -1483,7 +1599,7 @@ function syncClearColorSpansUi(l){
 }
 function captureThaiSelection(){
  const ta=$('thai'), b=bubble();
- if(!ta||!b){if(textSel?.source==='thai')textSel=null;return}
+ if(!ta||!b){if(textSel?.source==='thai'){textSel=null;syncControlsForTextSelection()}return}
  const s=ta.selectionStart, e=ta.selectionEnd;
  if(typeof s==='number'&&typeof e==='number'&&e>s){
   const l=b.text_layer||{};
@@ -1491,19 +1607,41 @@ function captureThaiSelection(){
   const mapped=mapRangeBetweenTexts(ta.value,dispText,s,e);
   if(mapped&&mapped[1]>mapped[0]){
    textSel={bubbleId:b.id,start:mapped[0],end:mapped[1],source:'thai'};
+   syncControlsForTextSelection();
    return;
   }
  }
- if(textSel&&textSel.source==='thai')textSel=null;
+ if(textSel&&textSel.source==='thai'){textSel=null;syncControlsForTextSelection()}
+}
+function restoreInlineDomSelection(fillLabel,start,end){
+ if(!fillLabel||end<=start)return;
+ const tw=document.createTreeWalker(fillLabel,NodeFilter.SHOW_TEXT);
+ let acc=0, sNode=null, sOff=0, eNode=null, eOff=0, cur;
+ while((cur=tw.nextNode())){
+  const len=cur.nodeValue.length;
+  if(!sNode&&start>=acc&&start<=acc+len){sNode=cur;sOff=start-acc}
+  if(!eNode&&end>=acc&&end<=acc+len){eNode=cur;eOff=end-acc;break}
+  acc+=len;
+ }
+ if(sNode&&eNode){
+  try{
+   const rng=document.createRange();
+   rng.setStart(sNode,sOff);
+   rng.setEnd(eNode,eOff);
+   const sel=window.getSelection();
+   if(sel){sel.removeAllRanges();sel.addRange(rng)}
+  }catch{}
+ }
 }
 function captureInlineDomSelection(){
- if(!inlineEditId)return;
+ if(!inlineEditId||restoringInlineSel)return;
  const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(inlineEditId)+'"]');
  const fill=node?.querySelector('.txt-fill');
  if(!fill)return;
  const sel=window.getSelection();
  if(!sel||sel.rangeCount===0||sel.isCollapsed){
-  if(textSel&&textSel.source==='inline')textSel=null;
+  if(isInlineStyleControlActive())return;
+  if(textSel&&textSel.source==='inline'){textSel=null;syncControlsForTextSelection()}
   return;
  }
  const rng=sel.getRangeAt(0);
@@ -1518,12 +1656,14 @@ function captureInlineDomSelection(){
  }
  if(st>=0&&en>st){
   textSel={bubbleId:inlineEditId,start:st,end:en,source:'inline'};
- }else if(textSel&&textSel.source==='inline'){
+  syncControlsForTextSelection();
+ }else if(textSel&&textSel.source==='inline'&&!isInlineStyleControlActive()){
   textSel=null;
+  syncControlsForTextSelection();
  }
 }
 function onInlineSelectionChange(){
- if(!inlineEditId)return;
+ if(!inlineEditId||restoringInlineSel)return;
  captureInlineDomSelection();
 }
 function enterInlineSelectMode(bid){
@@ -1539,12 +1679,13 @@ function enterInlineSelectMode(bid){
   document.addEventListener('selectionchange',onInlineSelectionChange);
   inlineSelBound=true;
  }
- info('โหมดคลุมดำคำบนภาพ — ลากคลุมคำแล้วเลือกสี หรือกด Alt+คลิก ดูดสี (กด Esc เพื่อออก)');
+ info('โหมดคลุมดำคำบนภาพ — ลากคลุมคำแล้วเปลี่ยนสี ฟอนต์ หรือขนาดได้ทันที · Alt+คลิก ดูดสี (กด Esc เพื่อออก)');
 }
 function exitInlineSelectMode(){
  if(!inlineEditId)return;
  const prev=inlineEditId;
  inlineEditId='';
+ inlineSelPreserveUntil=0;
  if(inlineSelBound){
   document.removeEventListener('selectionchange',onInlineSelectionChange);
   inlineSelBound=false;
@@ -1554,6 +1695,7 @@ function exitInlineSelectMode(){
  if(textSel&&textSel.source==='inline')textSel=null;
  try{const sel=window.getSelection();if(sel&&sel.rangeCount)sel.removeAllRanges()}catch{}
  syncSelectionHandlesOnly();
+ syncControlsForTextSelection();
 }
 function applyInlineSpanColor(b,hexVal,commit=false,flushNow=false){
  if(!b||!hexVal||!hasActiveTextSelection()||textSel.bubbleId!==b.id)return false;
@@ -1577,6 +1719,52 @@ function applyInlineSpanColor(b,hexVal,commit=false,flushNow=false){
  }
  return true;
 }
+function applyInlineSpanFont(b,fontVal,selOverride=null){
+ const sr=selOverride||(hasActiveTextSelection()&&textSel.bubbleId===b?.id?textSel:null);
+ if(!b||!fontVal||!sr||sr.end<=sr.start)return false;
+ const l=b.text_layer||(b.text_layer={});
+ const txt=String(l.text||b.translation||'');
+ if(!txt.length)return false;
+ family(fontVal);
+ const before=captureStyle(b);
+ const baseFont=b.font_choice||fonts[0]||'';
+ const patchFont=(fontVal===baseFont)?null:fontVal;
+ const merged=normalizeColorSpans([...cloneColorSpans(l.color_spans,txt.length),{start:sr.start,end:sr.end,font:patchFont}],txt.length);
+ l.color_spans=merged;
+ setFontSelectValue($('font'),fontVal);
+ setFontSelectValue(tbFont,fontVal);
+ syncClearColorSpansUi(l);
+ pushStyleHistory(before,captureStyle(b),'เปลี่ยนฟอนต์เฉพาะคำ');
+ queueEdit({color_spans:merged});
+ run(flush);
+ applyLiveBubbleStyle();
+ return true;
+}
+function applyInlineSpanSize(b,rawVal,commit=false,beforeSnap=null,flushNow=false,selOverride=null){
+ const sr=selOverride||(hasActiveTextSelection()&&textSel.bubbleId===b?.id?textSel:null);
+ if(!b||!sr||sr.end<=sr.start)return null;
+ const parsed=Number(rawVal);
+ if(!Number.isFinite(parsed))return null;
+ const v=Math.max(6,Math.min(220,Math.round(parsed)));
+ const l=b.text_layer||(b.text_layer={});
+ const txt=String(l.text||b.translation||'');
+ if(!txt.length)return null;
+ const baseSz=Math.max(6,Math.min(220,Math.round(Number(l.font_size)||24)));
+ const patchSz=(v===baseSz)?null:v;
+ const merged=normalizeColorSpans([...cloneColorSpans(l.color_spans,txt.length),{start:sr.start,end:sr.end,size:patchSz}],txt.length);
+ l.color_spans=merged;
+ if($('size'))$('size').value=v;
+ if($('sizeValue'))$('sizeValue').value=v;
+ if(tbSize&&(commit||document.activeElement!==tbSize))tbSize.value=v;
+ syncClearColorSpansUi(l);
+ applyLiveBubbleStyle();
+ if(commit){
+  if(beforeSnap)pushStyleHistory(beforeSnap,captureStyle(b),'ปรับขนาดเฉพาะคำ');
+  queueEdit({color_spans:merged});
+  if(flushNow)run(flush);
+ }
+ return v;
+}
 function clearBubbleColorSpans(){
  const b=bubble();
  if(!b)return;
@@ -1585,11 +1773,12 @@ function clearBubbleColorSpans(){
  const before=captureStyle(b);
  l.color_spans=[];
  syncClearColorSpansUi(l);
- pushStyleHistory(before,captureStyle(b),'ล้างสีเฉพาะคำ');
+ pushStyleHistory(before,captureStyle(b),'ล้างสไตล์เฉพาะคำ');
  queueEdit({color_spans:[]});
  run(flush);
  applyLiveBubbleStyle();
- info('ล้างสีเฉพาะคำแล้ว');
+ syncControlsForTextSelection();
+ info('ล้างสไตล์เฉพาะคำแล้ว');
 }
 function applyTypographyColor(b,hexVal,commit=true,flushNow=false){
  if(!b||!hexVal)return;
@@ -1806,13 +1995,16 @@ function applyTypographyAlign(b,alignVal){
  queueEdit({alignment:alignVal});run(flush);
  applyLiveBubbleStyle();
 }
-function applyTypographySizeLive(b,rawVal){
+function applyTypographySizeLive(b,rawVal,selOverride=null){
  if(!b)return null;
  const parsed=Number(rawVal);
  if(!Number.isFinite(parsed))return null;
  const v=Math.max(6,Math.min(220,Math.round(parsed)));
  const targets=getSelectedBubbles();
  const list=targets.length>1?targets:[b];
+ if(list.length===1&&(selOverride||(hasActiveTextSelection()&&textSel.bubbleId===b.id))){
+  return applyInlineSpanSize(b,v,false,null,false,selOverride);
+ }
  for(const item of list){
   if(!item.text_layer)item.text_layer={};
   item.text_layer.font_size=v;
@@ -1825,13 +2017,17 @@ function applyTypographySizeLive(b,rawVal){
  applyLiveBubblesStyle(list);
  return v;
 }
-function applyTypographySize(b,rawVal,commit=false,beforeSnap=null){
+function applyTypographySize(b,rawVal,commit=false,beforeSnap=null,selOverride=null){
  if(!b)return;
  const parsed=Number(rawVal);
  if(!Number.isFinite(parsed))return;
  const v=Math.max(6,Math.min(220,Math.round(parsed)));
  const targets=getSelectedBubbles();
  const list=targets.length>1?targets:[b];
+ if(list.length===1&&(selOverride||(hasActiveTextSelection()&&textSel.bubbleId===b.id))){
+  applyInlineSpanSize(b,v,commit,beforeSnap,commit,selOverride);
+  return;
+ }
  for(const item of list){
   if(!item.text_layer)item.text_layer={};
   item.text_layer.font_size=v;
@@ -1854,24 +2050,37 @@ function applyTypographySize(b,rawVal,commit=false,beforeSnap=null){
  applyLiveBubbleStyle();
 }
 
+tbFont.onmousedown=()=>{markPreserveInlineSel(10000)};
 tbFont.onchange=()=>{const b=bubble();if(b)applyTypographyFont(b,tbFont.value)};
-tbColor.onpointerdown=tbColor.onfocus=()=>{lastColorTarget='text'};
+tbColor.onmousedown=()=>{markPreserveInlineSel(10000)};
+tbColor.onpointerdown=tbColor.onfocus=()=>{lastColorTarget='text';markPreserveInlineSel(10000)};
 tbColor.oninput=()=>{lastColorTarget='text';const b=bubble();if(b)applyTypographyColor(b,tbColor.value,!hasActiveTextSelection(),false)};
 tbColor.onchange=()=>{const b=bubble();if(b&&hasActiveTextSelection()&&textSel.bubbleId===b.id)applyInlineSpanColor(b,tbColor.value,true,true)};
 for(const btnNode of tbAlignBtns){
  btnNode.onclick=()=>{const b=bubble();if(b)applyTypographyAlign(b,btnNode.dataset.tbAlign)};
 }
-let tbSizeBefore=null, tbSizeHold=null;
-tbSize.onfocus=()=>{const list=getSelectedBubbles();tbSizeBefore=list.length>1?captureGroupProps(list):captureTransform(bubble())};
+let tbSizeBefore=null, tbSizeInlineSel=null, tbSizeHold=null;
+tbSize.onmousedown=()=>{markPreserveInlineSel(10000)};
+tbSize.onfocus=()=>{
+ const b=bubble();
+ const list=getSelectedBubbles();
+ if(b&&list.length<=1&&hasActiveTextSelection()&&textSel.bubbleId===b.id){
+  tbSizeBefore=captureStyle(b);
+  tbSizeInlineSel={start:textSel.start,end:textSel.end};
+ }else{
+  tbSizeBefore=list.length>1?captureGroupProps(list):captureTransform(b);
+  tbSizeInlineSel=null;
+ }
+};
 tbSize.oninput=()=>{
  const b=bubble();if(!b)return;
  const v=Number(tbSize.value);
- if(Number.isFinite(v)&&v>=6&&v<=220)applyTypographySize(b,v,false,null);
+ if(Number.isFinite(v)&&v>=6&&v<=220)applyTypographySize(b,v,false,null,tbSizeInlineSel);
 };
 tbSize.onchange=()=>{
  const b=bubble();if(!b)return;
- applyTypographySize(b,tbSize.value,true,tbSizeBefore);
- tbSizeBefore=null;
+ applyTypographySize(b,tbSize.value,true,tbSizeBefore,tbSizeInlineSel);
+ tbSizeBefore=null;tbSizeInlineSel=null;
 };
 tbSize.onkeydown=e=>{const c=shortcutCode(e);if(c==='Enter'||c==='NumpadEnter'){tbSize.blur()}};
 
@@ -1887,6 +2096,14 @@ function stopTbSizeHold(commit=true){
  if(commit){
   const b=page()?.bubbles.find(x=>x.id===h.bubbleId);
   if(b){
+   if(h.isInline){
+    if(tbSize)tbSize.value=Math.round(h.curVal);
+    pushStyleHistory(h.before,captureStyle(b),'ปรับขนาดเฉพาะคำ');
+    queueEdit({color_spans:cloneColorSpans(b.text_layer?.color_spans,String(b.text_layer?.text||b.translation||'').length)});
+    run(flush);
+    scheduleTextBar();
+    return;
+   }
    const finalVal=Math.max(6,Math.min(220,Math.round((b.text_layer||{}).font_size||24)));
    if(tbSize)tbSize.value=finalVal;
    const targets=getSelectedBubbles();
@@ -1904,18 +2121,22 @@ function stopTbSizeHold(commit=true){
 }
 function bindTbSizeRepeatButton(btnEl,delta){
  if(!btnEl)return;
+ btnEl.addEventListener('mousedown',e=>{e.preventDefault();markPreserveInlineSel(10000)});
  btnEl.addEventListener('pointerdown',e=>{
   if(e.button!==0)return;
   stopTbSizeHold(true);
   const b=bubble();if(!b)return;
   e.preventDefault();
+  markPreserveInlineSel(10000);
   btnEl.dataset.pointerHandled='1';
   const targets=getSelectedBubbles();
-  const before=targets.length>1?captureGroupProps(targets):captureTransform(b);
-  const cur=Math.round((b.text_layer||{}).font_size||24);
+  const isInline=(targets.length<=1&&hasActiveTextSelection()&&textSel.bubbleId===b.id);
+  const selRange=isInline?{start:textSel.start,end:textSel.end}:null;
+  const before=isInline?captureStyle(b):(targets.length>1?captureGroupProps(targets):captureTransform(b));
+  const cur=isInline?Math.round(getSelectionStyleAt(b,selRange).size):Math.round((b.text_layer||{}).font_size||24);
   const step=e.shiftKey?5:1;
   sliderDragging=true;
-  const nextVal=applyTypographySizeLive(b,cur+delta*step);
+  const nextVal=applyTypographySizeLive(b,cur+delta*step,selRange);
   const now=performance.now();
   btnEl.classList.add('holding');
   tbSizeHold={
@@ -1923,6 +2144,8 @@ function bindTbSizeRepeatButton(btnEl,delta){
    pointerId:e.pointerId,
    delta,
    shift:!!e.shiftKey,
+   isInline,
+   selRange,
    before,
    bubbleId:b.id,
    startedAt:now,
@@ -1947,7 +2170,7 @@ function bindTbSizeRepeatButton(btnEl,delta){
      tbSizeHold.accum-=steps;
      const bCur=bubble();
      if(!bCur||bCur.id!==tbSizeHold.bubbleId){stopTbSizeHold(true);return}
-     const updated=applyTypographySizeLive(bCur,tbSizeHold.curVal+tbSizeHold.delta*steps);
+     const updated=applyTypographySizeLive(bCur,tbSizeHold.curVal+tbSizeHold.delta*steps,tbSizeHold.selRange);
      if(updated!==null)tbSizeHold.curVal=updated;
     }
    }
@@ -1965,10 +2188,12 @@ function bindTbSizeRepeatButton(btnEl,delta){
   }
   const b=bubble();if(!b)return;
   const targets=getSelectedBubbles();
-  const before=targets.length>1?captureGroupProps(targets):captureTransform(b);
-  const cur=Math.round((b.text_layer||{}).font_size||24);
-  applyTypographySize(b,cur+delta*(e.shiftKey?5:1),true,before);
-  tbSize.value=Math.round((b.text_layer||{}).font_size||24);
+  const isInline=(targets.length<=1&&hasActiveTextSelection()&&textSel.bubbleId===b.id);
+  const selRange=isInline?{start:textSel.start,end:textSel.end}:null;
+  const before=isInline?captureStyle(b):(targets.length>1?captureGroupProps(targets):captureTransform(b));
+  const cur=isInline?Math.round(getSelectionStyleAt(b,selRange).size):Math.round((b.text_layer||{}).font_size||24);
+  applyTypographySize(b,cur+delta*(e.shiftKey?5:1),true,before,selRange);
+  if(tbSize)tbSize.value=isInline?Math.round(getSelectionStyleAt(b,selRange).size):Math.round((b.text_layer||{}).font_size||24);
  };
 }
 bindTbSizeRepeatButton(tbSizeDec,-1);
@@ -3604,15 +3829,45 @@ function applyLabelEffects(fillLabel,strokeLabel,glowLabel,l,textMode,bid){
   }
  }
 }
-function renderFillLabelContent(fillLabel,txt,l,textMode){
+function renderLayoutMirrorContent(el,txt,spans,hasLayoutSpan){
+ if(!el)return;
+ if(!hasLayoutSpan||!txt||!spans||!spans.length){
+  if(el.dataset.lspanSig)delete el.dataset.lspanSig;
+  if(el.childNodes.length!==1||el.firstChild.nodeType!==3||el.textContent!==txt){
+   el.textContent=txt;
+  }
+  return;
+ }
+ const sig=txt+'|'+zoom.toFixed(4)+'|'+spans.map(s=>s.start+':'+s.end+':'+(s.size??'')+':'+(s.font||'')).join(',');
+ if(el.dataset.lspanSig===sig)return;
+ el.dataset.lspanSig=sig;
+ const frag=document.createDocumentFragment();
+ let pos=0;
+ for(const sp of spans){
+  if(sp.size==null&&!sp.font)continue;
+  if(sp.start>pos)frag.append(document.createTextNode(txt.slice(pos,sp.start)));
+  const spanEl=document.createElement('span');
+  spanEl.className='txt-lspan';
+  if(sp.size!=null)spanEl.style.fontSize=(sp.size*zoom).toFixed(2)+'px';
+  if(sp.font)spanEl.style.fontFamily=family(sp.font);
+  spanEl.textContent=txt.slice(sp.start,sp.end);
+  frag.append(spanEl);
+  pos=sp.end;
+ }
+ if(pos<txt.length)frag.append(document.createTextNode(txt.slice(pos)));
+ el.replaceChildren(frag);
+}
+function renderFillLabelContent(fillLabel,txt,l,textMode,strokeLabel=null,glowLabel=null){
  if(!fillLabel)return;
  const rawSpans=l?.color_spans;
- // Zero-overhead fast path: bubbles without color_spans render a single text node (ZERO child <span>!).
+ // Zero-overhead fast path: bubbles without inline spans render a single text node (ZERO child <span>!).
  if(!textMode||!txt||!Array.isArray(rawSpans)||!rawSpans.length){
   if(fillLabel.dataset.cspanSig)delete fillLabel.dataset.cspanSig;
   if(fillLabel.childNodes.length!==1||fillLabel.firstChild.nodeType!==3||fillLabel.textContent!==txt){
    fillLabel.textContent=txt;
   }
+  renderLayoutMirrorContent(strokeLabel,txt,null,false);
+  renderLayoutMirrorContent(glowLabel,txt,null,false);
   return;
  }
  const spans=normalizeColorSpans(rawSpans,txt.length);
@@ -3621,28 +3876,56 @@ function renderFillLabelContent(fillLabel,txt,l,textMode){
   if(fillLabel.childNodes.length!==1||fillLabel.firstChild.nodeType!==3||fillLabel.textContent!==txt){
    fillLabel.textContent=txt;
   }
+  renderLayoutMirrorContent(strokeLabel,txt,null,false);
+  renderLayoutMirrorContent(glowLabel,txt,null,false);
   return;
  }
+ const hasLayoutSpan=spans.some(s=>s.size!=null||!!s.font);
  const co=normalizeColorOverlay(l?.color_overlay);
  const coOn=!!(co.enabled&&co.opacity>0);
- const sig=txt+'|'+(coOn?(co.color+':'+co.blend_mode+':'+co.opacity):'')+'|'+spans.map(s=>s.start+':'+s.end+':'+s.color).join(',');
- if(fillLabel.dataset.cspanSig===sig)return;
- fillLabel.dataset.cspanSig=sig;
- const coRgb=coOn?hexToRgb(co.color):null;
- const frag=document.createDocumentFragment();
- let pos=0;
- for(const sp of spans){
-  if(sp.start>pos)frag.append(document.createTextNode(txt.slice(pos,sp.start)));
-  const spanEl=document.createElement('span');
-  spanEl.className='txt-cspan';
-  const dispCol=coOn?rgb(blendRgb(hexToRgb(sp.color),coRgb,co.blend_mode,co.opacity)):sp.color;
-  spanEl.style.color=dispCol;
-  spanEl.textContent=txt.slice(sp.start,sp.end);
-  frag.append(spanEl);
-  pos=sp.end;
+ const sig=txt+'|'+(hasLayoutSpan?zoom.toFixed(4):'0')+'|'+(coOn?(co.color+':'+co.blend_mode+':'+co.opacity):'')+'|'+spans.map(s=>s.start+':'+s.end+':'+(s.color||'')+':'+(s.size??'')+':'+(s.font||'')).join(',');
+ if(fillLabel.dataset.cspanSig!==sig){
+  fillLabel.dataset.cspanSig=sig;
+  const coRgb=coOn?hexToRgb(co.color):null;
+  const frag=document.createDocumentFragment();
+  let pos=0;
+  for(const sp of spans){
+   if(sp.start>pos)frag.append(document.createTextNode(txt.slice(pos,sp.start)));
+   const spanEl=document.createElement('span');
+   spanEl.className='txt-cspan';
+   if(sp.color){
+    const dispCol=coOn?rgb(blendRgb(hexToRgb(sp.color),coRgb,co.blend_mode,co.opacity)):sp.color;
+    spanEl.style.color=dispCol;
+   }
+   if(sp.size!=null){
+    spanEl.style.fontSize=(sp.size*zoom).toFixed(2)+'px';
+    spanEl.dataset.spanSize=String(sp.size);
+   }
+   if(sp.font){
+    spanEl.style.fontFamily=family(sp.font);
+    spanEl.dataset.spanFont=sp.font;
+   }
+   spanEl.textContent=txt.slice(sp.start,sp.end);
+   frag.append(spanEl);
+   pos=sp.end;
+  }
+  if(pos<txt.length)frag.append(document.createTextNode(txt.slice(pos)));
+  const parentBubbleId=fillLabel.closest?.('.bubble')?.dataset?.id||'';
+  const needRestore=!!(inlineEditId&&parentBubbleId===inlineEditId&&textSel?.source==='inline'&&textSel.bubbleId===inlineEditId&&textSel.end>textSel.start);
+  if(needRestore){
+   restoringInlineSel=true;
+   try{
+    fillLabel.replaceChildren(frag);
+    restoreInlineDomSelection(fillLabel,textSel.start,textSel.end);
+   }finally{
+    restoringInlineSel=false;
+   }
+  }else{
+   fillLabel.replaceChildren(frag);
+  }
  }
- if(pos<txt.length)frag.append(document.createTextNode(txt.slice(pos)));
- fillLabel.replaceChildren(frag);
+ renderLayoutMirrorContent(strokeLabel,txt,spans,hasLayoutSpan);
+ renderLayoutMirrorContent(glowLabel,txt,spans,hasLayoutSpan);
 }
 function applyLiveBubbleNodeStyle(node,b){
  if(!node||!b)return;
@@ -3658,9 +3941,7 @@ function applyLiveBubbleNodeStyle(node,b){
  const spStroke=node.querySelector('.txt-stroke');
  const spGlow=node.querySelector('.txt-glow');
  const txt=textMode&&!l.hidden?(l.text||b.translation):'';
- renderFillLabelContent(sp,txt,l,textMode);
- if(spStroke)spStroke.textContent=txt;
- if(spGlow)spGlow.textContent=txt;
+ renderFillLabelContent(sp,txt,l,textMode,spStroke,spGlow);
  applyLabelEffects(sp,spStroke,spGlow,l,textMode,b.id);
  applyTextPlacement(sp,spStroke,spGlow,b,rect,textMode);
 }
@@ -3859,13 +4140,13 @@ function createBubbleElement(b,idx,showText,isGhost=false){
  let textMode=isTextTransform(b);
  let rect=textMode?bounds(b):b.box,[x,y,r,bt]=rect;
  let txt=textMode&&!l.hidden?(l.text||b.translation):'';
- let div=el('div'),label=el('span',''),strokeLabel=el('div',txt),glowLabel=el('div',txt);
+ let div=el('div'),label=el('span',''),strokeLabel=el('div',''),glowLabel=el('div','');
  label.className='txt-fill';
- renderFillLabelContent(label,txt,l,textMode);
  strokeLabel.className='txt-stroke';
  strokeLabel.setAttribute('aria-hidden','true');
  glowLabel.className='txt-glow';
  glowLabel.setAttribute('aria-hidden','true');
+ renderFillLabelContent(label,txt,l,textMode,strokeLabel,glowLabel);
  let stInfo=statusOf(b);
  div.className='bubble '+stInfo.cls+(showText?' view-thai':'')+(isGhost?' dup-ghost':'')+(!isGhost&&inlineEditId===b.id?' inline-select':'');
  if(maskEdit&&!isGhost)div.classList.add((!maskFreehand&&b.id===id)?'mask-active':'mask-dim');
@@ -3913,7 +4194,7 @@ function draw(){
  updateCoordInfo()
 }
 function fillSelect(node,values,v){node.replaceChildren(...values.map(x=>Array.isArray(x)?new Option(x[1],x[0]):new Option(x,x)));node.value=v}
-let inspectorMounted=false, inspectorSizeBefore=null;
+let inspectorMounted=false, inspectorSizeBefore=null, inspectorSizeInlineSel=null;
 function mountInspectorOnce(){
  if(inspectorMounted)return;
  inspectorMounted=true;
@@ -3978,6 +4259,7 @@ function mountInspectorOnce(){
   h.redo.length=0;
   pages[n]=result.page;revision++;image();inspect();sidebar();draw();syncTextBarValues();info(result.note)
  });
+ $('font').onmousedown=()=>{markPreserveInlineSel(10000)};
  $('font').onchange=()=>{const b=bubble();if(b)applyTypographyFont(b,$('font').value)};
  $('frame').onchange=()=>run(async()=>{
   const b=bubble();if(!b)return;
@@ -4021,7 +4303,8 @@ function mountInspectorOnce(){
   inspect();draw();syncTextBarValues()
  });
  $('align').onchange=()=>{const b=bubble();if(b)applyTypographyAlign(b,$('align').value)};
- $('ink').onpointerdown=$('ink').onfocus=()=>{lastColorTarget='text'};
+ $('ink').onmousedown=()=>{markPreserveInlineSel(10000)};
+ $('ink').onpointerdown=$('ink').onfocus=()=>{lastColorTarget='text';markPreserveInlineSel(10000)};
  $('ink').oninput=()=>{lastColorTarget='text';const b=bubble();if(b)applyTypographyColor(b,$('ink').value,!hasActiveTextSelection(),false)};
  $('ink').onchange=()=>{const b=bubble();if(b&&hasActiveTextSelection()&&textSel.bubbleId===b.id)applyInlineSpanColor(b,$('ink').value,true,true)};
  $('rotation').onchange=()=>{
@@ -4042,9 +4325,22 @@ function mountInspectorOnce(){
   }
   let before=captureTransform(b);layer().rotation=v;pushTransformHistory(before,captureTransform(b),'การหมุนข้อความ');queueEdit({box:bounds(b),rotation:v});run(flush);applyLiveBubbleStyle();scheduleTextBar()
  };
- $('size').onpointerdown=()=>{sliderDragging=true;const list=getSelectedBubbles();inspectorSizeBefore=list.length>1?captureGroupProps(list):captureTransform(bubble())};
- $('size').oninput=()=>{const b=bubble();if(!b)return;applyTypographySizeLive(b,+$('size').value)};
- $('size').onchange=()=>{sliderDragging=false;const b=bubble();if(!b)return;let v=+$('size').value;applyTypographySize(b,v,true,inspectorSizeBefore);inspectorSizeBefore=null};
+ $('size').onmousedown=()=>{markPreserveInlineSel(10000)};
+ $('size').onpointerdown=()=>{
+  sliderDragging=true;
+  markPreserveInlineSel(10000);
+  const b=bubble();
+  const list=getSelectedBubbles();
+  if(b&&list.length<=1&&hasActiveTextSelection()&&textSel.bubbleId===b.id){
+   inspectorSizeBefore=captureStyle(b);
+   inspectorSizeInlineSel={start:textSel.start,end:textSel.end};
+  }else{
+   inspectorSizeBefore=list.length>1?captureGroupProps(list):captureTransform(b);
+   inspectorSizeInlineSel=null;
+  }
+ };
+ $('size').oninput=()=>{const b=bubble();if(!b)return;applyTypographySizeLive(b,+$('size').value,inspectorSizeInlineSel)};
+ $('size').onchange=()=>{sliderDragging=false;const b=bubble();if(!b)return;let v=+$('size').value;applyTypographySize(b,v,true,inspectorSizeBefore,inspectorSizeInlineSel);inspectorSizeBefore=null;inspectorSizeInlineSel=null};
  $('size').onpointerup=$('size').onpointercancel=()=>{sliderDragging=false};
  let edgeBeforeStyle=null, edgeBaseStroke=null;
  $('edge').onpointerdown=$('edge').onfocus=()=>{
@@ -4451,7 +4747,7 @@ function applyLiveGradientOnly(){
    const spGlow=node.querySelector('.txt-glow');
    const tm=isTextTransform(item);
    if(Array.isArray(l.color_spans)&&l.color_spans.length){
-    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm);
+    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm,spStroke,spGlow);
    }
    applyLabelEffects(sp,spStroke,spGlow,l,tm,item.id);
   }
@@ -4779,7 +5075,7 @@ function applyLiveStrokeOnly(){
    const spGlow=node.querySelector('.txt-glow');
    const tm=isTextTransform(item);
    if(Array.isArray(l.color_spans)&&l.color_spans.length){
-    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm);
+    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm,spStroke,spGlow);
    }
    applyLabelEffects(sp,spStroke,spGlow,l,tm,item.id);
   }
@@ -4961,7 +5257,7 @@ function applyLiveOuterGlowOnly(){
    const spGlow=node.querySelector('.txt-glow');
    const tm=isTextTransform(item);
    if(Array.isArray(l.color_spans)&&l.color_spans.length){
-    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm);
+    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm,spStroke,spGlow);
    }
    applyLabelEffects(sp,spStroke,spGlow,l,tm,item.id);
   }
@@ -5146,7 +5442,7 @@ function applyLiveColorOverlayOnly(){
    const spGlow=node.querySelector('.txt-glow');
    const tm=isTextTransform(item);
    if(Array.isArray(l.color_spans)&&l.color_spans.length){
-    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm);
+    renderFillLabelContent(sp,tm&&!l.hidden?(l.text||item.translation):'',l,tm,spStroke,spGlow);
    }
    applyLabelEffects(sp,spStroke,spGlow,l,tm,item.id);
   }
@@ -6800,6 +7096,8 @@ $('viewport').onpointerdown=e=>{
    return;
   }
   exitInlineSelectMode();
+ }else if(textSel&&textSel.source==='thai'&&e.button===0&&!e.altKey){
+  clearTextSelection();
  }
  if(cropMode&&page()&&cropRect){
   if(e.button!==0)return;
@@ -7517,7 +7815,7 @@ $('viewport').addEventListener('dblclick',e=>{
   resetBubbleRotationToZero();
   return;
  }
- const hitBubble=e.target?.closest?.('.bubble');
+ const hitBubble=e.target?.closest?.('.bubble')||document.elementFromPoint(e.clientX,e.clientY)?.closest?.('.bubble');
  if(hitBubble&&!maskEdit&&!cropMode&&!brushMode&&!drawFrame){
   const bid=hitBubble.dataset.id;
   const bObj=page()?.bubbles.find(x=>x.id===bid);

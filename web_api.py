@@ -2754,6 +2754,7 @@ def text_update(im, page, b, d, font_preset=None):
             'wrapped',
             'color',
             'color_spans',
+            'style_spans',
             'hidden',
             'style',
         )
@@ -2815,7 +2816,7 @@ def text_update(im, page, b, d, font_preset=None):
             for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
                 if field in previous:
                     layer[field] = previous[field]
-        if previous and previous.get('color_spans') and 'color_spans' not in d:
+        if previous and previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
             layer['color_spans'] = remap_color_spans(
                 previous.get('color_spans'),
                 prev_layer_text or prev_translation,
@@ -2891,7 +2892,7 @@ def text_update(im, page, b, d, font_preset=None):
             raise ValueError('ข้อความพรีวิวไม่ตรงกับคำแปล')
         old_wrapped = str(layer.get('text') or '')
         layer['text'] = wrapped
-        if layer.get('color_spans') and 'color_spans' not in d:
+        if layer.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
             layer['color_spans'] = remap_color_spans(layer['color_spans'], old_wrapped, wrapped)
     b.custom_size = round(size)
     b.custom_rotation = angle
@@ -2900,10 +2901,13 @@ def text_update(im, page, b, d, font_preset=None):
             layer[k] = d[k]
     if 'style' in d:
         layer.update(effects(d['style']), manual_effects=True)
-        if isinstance(d['style'], dict) and 'color_spans' in d['style'] and 'color_spans' not in d:
-            layer['color_spans'] = normalize_color_spans(d['style']['color_spans'], len(str(layer.get('text') or '')))
-    if 'color_spans' in d:
-        layer['color_spans'] = normalize_color_spans(d['color_spans'], len(str(layer.get('text') or '')))
+        if isinstance(d['style'], dict) and 'color_spans' not in d and 'style_spans' not in d:
+            raw_style_spans = d['style'].get('color_spans') if 'color_spans' in d['style'] else d['style'].get('style_spans')
+            if raw_style_spans is not None:
+                layer['color_spans'] = normalize_color_spans(raw_style_spans, len(str(layer.get('text') or '')))
+    if 'color_spans' in d or 'style_spans' in d:
+        raw_in_spans = d['color_spans'] if 'color_spans' in d else d['style_spans']
+        layer['color_spans'] = normalize_color_spans(raw_in_spans, len(str(layer.get('text') or '')))
     elif layer.get('color_spans'):
         layer['color_spans'] = normalize_color_spans(layer['color_spans'], len(str(layer.get('text') or '')))
     validate_layer(layer)

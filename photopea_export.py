@@ -1259,10 +1259,10 @@ class PhotopeaSession:
                                       if p.suffix.lower() in {'.ttf','.otf'}] if self.fonts_dir.is_dir() else []
             entry = _match_entry(choice or FONT_NAME, self._custom_fonts) if self._custom_fonts else None
             if entry:
-                path, ps = str(entry['path']), entry['ps']
+                path, ps = str(Path(entry['path']).resolve()), entry['ps']
             else:
                 info = resolve_font(choice or FONT_NAME)
-                path, ps = str(info.path), info.postscript
+                path, ps = str(Path(info.path).resolve()), info.postscript
         except Exception as exc:
             if choice and choice!=FONT_NAME:
                 fallback=resolve_font(FONT_NAME)
@@ -1463,6 +1463,49 @@ class PhotopeaSession:
                     warnings.append(warn)
                 entry=dict(item)
                 entry['font']=ps_name
+                raw_cspans = list(entry.get('color_spans') or [])
+                inline_font_ranges = []
+                if raw_cspans:
+                    enriched_cspans = []
+                    for csp in raw_cspans:
+                        if not isinstance(csp, dict):
+                            continue
+                        sp_copy = dict(csp)
+                        sp_font = str(sp_copy.get('font') or '').strip()
+                        if sp_font:
+                            sp_path = str(sp_copy.get('font_path') or '').strip()
+                            sp_ps = str(sp_copy.get('font_ps') or '').strip()
+                            sp_cmap = None
+                            try:
+                                custom_ent = _match_entry(sp_font, self._custom_fonts) if self._custom_fonts else None
+                                if custom_ent:
+                                    sp_path = str(Path(custom_ent['path']).resolve())
+                                    sp_ps = custom_ent['ps']
+                                else:
+                                    sp_info = resolve_font(sp_font)
+                                    sp_path = str(Path(sp_info.path).resolve())
+                                    sp_ps = sp_info.postscript
+                                    sp_cmap = sp_info.cmap
+                            except Exception as sp_exc:
+                                if not sp_path:
+                                    w_msg = f'ไม่พบฟอนต์เฉพาะคำ {sp_font} ในเครื่อง (ใช้ฟอนต์หลักแทน): {sp_exc}'
+                                    if w_msg not in warnings:
+                                        warnings.append(w_msg)
+                                    sp_ps = ps_name
+                            if sp_path and Path(sp_path).is_file():
+                                self.ensure_font_file(sp_path, sp_ps)
+                                inline_font_ranges.append({
+                                    'start': int(sp_copy.get('start', 0)),
+                                    'end': int(sp_copy.get('end', 0)),
+                                    'path': sp_path,
+                                    'postscript': sp_ps or ps_name,
+                                    'cmap': sp_cmap,
+                                })
+                            if sp_ps:
+                                sp_copy['font_ps'] = sp_ps
+                        sp_copy.pop('font_path', None)
+                        enriched_cspans.append(sp_copy)
+                    entry['color_spans'] = enriched_cspans
                 fb_spans = list(entry.get('font_spans') or [])
                 if not fb_spans:
                     try:
@@ -1472,6 +1515,7 @@ class PhotopeaSession:
                             primary_path=f_info.path,
                             primary_postscript=ps_name,
                             primary_cmap=f_info.cmap,
+                            inline_font_ranges=inline_font_ranges or None,
                         )
                     except Exception:
                         fb_spans = []

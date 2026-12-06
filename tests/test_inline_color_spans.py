@@ -127,23 +127,220 @@ class InlineColorSpansUnitTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         html = (root / 'web' / 'index.html').read_text(encoding='utf-8')
         self.assertIn('id="clearColorSpansBtn"', html)
-        self.assertIn('ล้างสีเฉพาะคำ', html)
+        self.assertIn('ล้างสไตล์เฉพาะคำ', html)
 
         jsx = (root / 'text_layer_fx.jsx').read_text(encoding='utf-8')
-        for token in ('function applyTextColorSpans(', 'Txtt', 'TxtS', 'TxLr', 'data.color_spans'):
+        for token in ('function applyTextColorSpans(', 'Txtt', 'TxtS', 'TxLr', 'data.color_spans', 'sp.size', 'sp.font_ps', '72.0 / docRes'):
             self.assertIn(token, jsx, f'Missing token in text_layer_fx.jsx: {token}')
 
         js = (root / 'web' / 'studio.js').read_text(encoding='utf-8')
         for token in (
             'function normalizeColorSpans(',
             'function renderFillLabelContent(',
+            'function renderLayoutMirrorContent(',
             'function enterInlineSelectMode(',
             'function exitInlineSelectMode(',
             'function applyInlineSpanColor(',
+            'function applyInlineSpanFont(',
+            'function applyInlineSpanSize(',
             'function clearBubbleColorSpans(',
+            'function restoreInlineDomSelection(',
             "document.removeEventListener('selectionchange',onInlineSelectionChange)",
         ):
             self.assertIn(token, js, f'Missing token in web/studio.js: {token}')
+
+    def test_normalize_and_remap_mixed_color_size_font_spans(self):
+        # Overlapping color, size, and font compose cleanly without clobbering unrelated properties
+        composed = normalize_color_spans([
+            {'start': 0, 'end': 10, 'color': '#ff0000'},
+            {'start': 3, 'end': 12, 'size': 64},
+            {'start': 5, 'end': 9, 'font': 'TF PHETAI'},
+        ], text_len=15)
+        self.assertEqual(composed, [
+            {'start': 0, 'end': 3, 'color': '#ff0000'},
+            {'start': 3, 'end': 5, 'color': '#ff0000', 'size': 64},
+            {'start': 5, 'end': 9, 'color': '#ff0000', 'size': 64, 'font': 'TF PHETAI'},
+            {'start': 9, 'end': 10, 'color': '#ff0000', 'size': 64},
+            {'start': 10, 'end': 12, 'size': 64},
+        ])
+
+        # Explicitly clearing one property (None) preserves the other properties on the same range
+        after_clear_size = normalize_color_spans([
+            *composed,
+            {'start': 5, 'end': 9, 'size': None},
+        ], text_len=15)
+        seg_mid = next(s for s in after_clear_size if s['start'] == 5 and s['end'] == 9)
+        self.assertEqual(seg_mid, {'start': 5, 'end': 9, 'color': '#ff0000', 'font': 'TF PHETAI'})
+
+        # Remapping preserves color, size, and font on prefix edit and auto-wrap
+        old_t = 'สวัสดี คำใหญ่ ฟอนต์สวย'
+        new_t = 'โอ้ สวัสดี คำใหญ่ ฟอนต์สวย'
+        s_big = old_t.index('คำใหญ่')
+        s_fnt = old_t.index('ฟอนต์สวย')
+        orig = [
+            {'start': s_big, 'end': s_big + len('คำใหญ่'), 'size': 64, 'color': '#ee2222'},
+            {'start': s_fnt, 'end': s_fnt + len('ฟอนต์สวย'), 'font': 'TF PHETAI'},
+        ]
+        remapped = remap_color_spans(orig, old_t, new_t)
+        self.assertEqual(new_t[remapped[0]['start']:remapped[0]['end']], 'คำใหญ่')
+        self.assertEqual(remapped[0]['size'], 64)
+        self.assertEqual(remapped[0]['color'], '#ee2222')
+        self.assertEqual(new_t[remapped[1]['start']:remapped[1]['end']], 'ฟอนต์สวย')
+        self.assertEqual(remapped[1]['font'], 'TF PHETAI')
+
+    def test_psd_import_extract_font_and_size_spans_from_style_run(self):
+        # Text: "ปกติ ใหญ่ ฟอนต์ ♥ จบ\r"
+        # Runs: "ปกติ " (5), "ใหญ่" (4, size 64, red), " " (1), "ฟอนต์" (5, TF PHETAI, blue), " " (1), "♥" (1, SegoeUISymbol), " จบ\r" (4)
+        raw_txt = 'ปกติ ใหญ่ ฟอนต์ ♥ จบ\r'
+        clean_txt = 'ปกติ ใหญ่ ฟอนต์ ♥ จบ'
+        resource_dict = {
+            'FontSet': [
+                {'Name': 'THSarabunNew-Bold'},
+                {'Name': 'TFPhethai'},
+                {'Name': 'SegoeUISymbol'},
+            ]
+        }
+        engine_dict = {
+            'StyleRun': {
+                'RunLengthArray': [5, 4, 1, 5, 1, 1, 4],
+                'RunArray': [
+                    {'StyleSheet': {'StyleSheetData': {'Font': 0, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 0.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 0, 'FontSize': 64.0, 'FillColor': {'Type': 1, 'Values': [1.0, 1.0, 0.0, 0.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 0, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 0.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 1, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 1.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 0, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 0.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 2, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 0.0]}}}},
+                    {'StyleSheet': {'StyleSheetData': {'Font': 0, 'FontSize': 42.0, 'FillColor': {'Type': 1, 'Values': [1.0, 0.0, 0.0, 0.0]}}}},
+                ],
+            }
+        }
+        dom = psd_import._dominant_style_sheet(engine_dict, resource_dict)
+        self.assertEqual(dom['Font'], 0)
+        self.assertEqual(float(dom['FontSize']), 42.0)
+
+        spans = psd_import._extract_color_spans(
+            engine_dict,
+            resource_dict,
+            raw_txt,
+            clean_txt,
+            [0, 0, 0],
+            base_font_size=42.0,
+            base_font_choice='TH Sarabun New Bold',
+            scale_y=1.0,
+        )
+        # Note: SegoeUISymbol on '♥' must NOT pollute inline spans!
+        self.assertEqual(spans, [
+            {'start': 5, 'end': 9, 'color': '#ff0000', 'size': 64},
+            {'start': 10, 'end': 15, 'color': '#0000ff', 'font': 'TF PHETAI'},
+        ])
+
+    def test_sqlite_json_mtp_persistence_with_mixed_style_spans(self):
+        im = Image.new('RGB', (560, 320), 'white')
+        txt = 'ปกติ ใหญ่ ฟอนต์ สีแดง'
+        b = Bubble(box=[30, 30, 520, 220], text='MIX', translation=txt, score=0.99)
+        b.text_layer = layout_text(im, b)
+        b.text_layer['text'] = txt
+        b.text_layer['font_size'] = 42
+        i_big = txt.index('ใหญ่')
+        i_fnt = txt.index('ฟอนต์')
+        i_red = txt.index('สีแดง')
+        spans = [
+            {'start': i_big, 'end': i_big + len('ใหญ่'), 'size': 64},
+            {'start': i_fnt, 'end': i_fnt + len('ฟอนต์'), 'font': 'TF PHETAI'},
+            {'start': i_red, 'end': i_red + len('สีแดง'), 'color': '#ef4444'},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'store'):
+            src = Path(tmp) / '01.png'
+            im.save(src)
+            studio.save('mspan_u', '01.png', [Page(str(src), [b])], {})
+            studio.action('mspan_u', 0, 'edit', {'id': b.id, 'color_spans': spans})
+
+            loaded, _ = studio.load('mspan_u')
+            self.assertEqual(loaded[0].bubbles[0].text_layer['color_spans'], spans)
+
+            json_dest = Path(tmp) / 'mspan.json'
+            studio.save_json_project('mspan_u', {'path': str(json_dest)})
+            j_pages, _, _, _ = studio._load_json_project_file(json_dest)
+            self.assertEqual(j_pages[0].bubbles[0].text_layer['color_spans'], spans)
+
+            mtp_dest = Path(tmp) / 'mspan.mtp'
+            write_mtp(mtp_dest, loaded, {}, threading.Event(), lambda _: None)
+            m_pages, _, _ = read_mtp(mtp_dest, threading.Event(), lambda _: None)
+            self.assertEqual(m_pages[0].bubbles[0].text_layer['color_spans'], spans)
+
+    def test_jpg_export_mixed_size_font_color_and_all_4_fx(self):
+        import numpy as np
+        from text_layout import render_rich_text_tile
+
+        txt = 'ปกติ ใหญ่ ฟอนต์ ♥'
+        i_big = txt.index('ใหญ่')
+        i_fnt = txt.index('ฟอนต์')
+        base_layer = {
+            'text': txt,
+            'font_size': 36,
+            'font_choice': 'TH Sarabun New Bold',
+            'alignment': 'center',
+            'color': [15, 15, 15],
+            'box': [40.0, 60.0, 680.0, 260.0],
+        }
+        plain_tile = render_rich_text_tile(dict(base_layer))
+        self.assertIsNotNone(plain_tile)
+
+        mixed_layer = dict(base_layer, color_spans=[
+            {'start': i_big, 'end': i_big + len('ใหญ่'), 'size': 68, 'color': '#ee2222'},
+            {'start': i_fnt, 'end': i_fnt + len('ฟอนต์'), 'font': 'TF PHETAI', 'color': '#1166ff'},
+        ])
+        mixed_tile = render_rich_text_tile(mixed_layer)
+        self.assertIsNotNone(mixed_tile)
+        # Mixed 68px run must produce a visibly taller glyph tile than 36px plain text
+        self.assertGreater(mixed_tile.height, plain_tile.height + 12)
+        arr = np.asarray(mixed_tile)
+        opaque = arr[:, :, 3] > 128
+        has_red = bool(((arr[:, :, 0] > 200) & (arr[:, :, 1] < 60) & (arr[:, :, 2] < 60) & opaque).any())
+        has_blue = bool(((arr[:, :, 2] > 200) & (arr[:, :, 0] < 60) & opaque).any())
+        self.assertTrue(has_red, 'Expected red inline color pixels in JPG tile')
+        self.assertTrue(has_blue, 'Expected blue inline color pixels in JPG tile')
+
+        # Also test full render_page_for_jpg with ALL 4 FX enabled (Stroke, Color Overlay, Gradient, Outer Glow)
+        im = Image.new('RGB', (720, 320), '#202632')
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'pg.png'
+            im.save(src)
+            b = Bubble(box=[40, 40, 680, 260], text='MIXFX', translation=txt, score=0.99)
+            b.text_layer = layout_text(im, b)
+            b.text_layer.update(
+                text=txt,
+                font_size=36,
+                font_choice='TH Sarabun New Bold',
+                color=[20, 20, 20],
+                color_spans=mixed_layer['color_spans'],
+                stroke={'enabled': True, 'color': [255, 255, 255], 'size': 3, 'position': 'outside', 'opacity': 100, 'blend_mode': 'Normal'},
+                color_overlay={'enabled': True, 'color': '#ffaa00', 'blend_mode': 'normal', 'opacity': 25},
+                gradient={'enabled': False},
+                outer_glow={'enabled': True, 'color': '#ffee44', 'blend_mode': 'screen', 'opacity': 75, 'spread': 10, 'size': 12},
+                manual_effects=True,
+            )
+            pg = Page(path=str(src), bubbles=[b])
+            jpg_im = studio.render_page_for_jpg(pg, include_overlays=True)
+            self.assertEqual(jpg_im.size, (720, 320))
+            self.assertEqual(jpg_im.mode, 'RGB')
+            # Gradient Overlay enabled variant must also render cleanly without error
+            b.text_layer['gradient'] = {
+                'enabled': True,
+                'start_color': [255, 230, 80],
+                'end_color': [240, 60, 40],
+                'stops': [{'pos': 0, 'color': '#FFE650'}, {'pos': 100, 'color': '#F03C28'}],
+                'angle': 90,
+                'scale': 100,
+                'opacity': 100,
+                'reverse': False,
+                'style': 'linear',
+                'blend_mode': 'normal',
+                'align_with_layer': True,
+            }
+            jpg_grad = studio.render_page_for_jpg(pg, include_overlays=True)
+            self.assertEqual(jpg_grad.size, (720, 320))
 
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium')
@@ -201,6 +398,9 @@ class InlineColorSpansBrowserTests(unittest.TestCase):
 
                         # 1) Zero-overhead check: normal bubble B01 has ZERO child <span> elements & clear button hidden
                         page.locator(f'.layer[data-id="{b1.id}"] .layer-main').click()
+                        page.wait_for_timeout(80)
+                        page.keyboard.press('v')
+                        page.locator('#textBar').wait_for(state='visible')
                         page.wait_for_timeout(80)
                         zero_chk = page.evaluate(f"""() => {{
                             const fill = document.querySelector('.bubble[data-id="{b1.id}"] .txt-fill');
@@ -330,6 +530,223 @@ class InlineColorSpansBrowserTests(unittest.TestCase):
                     server.should_exit = True
                     thread.join(timeout=5)
 
+    def test_inline_size_and_font_controls_clear_undo_redo_and_zero_overhead(self):
+        import uvicorn
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            im = Image.new('RGB', (820, 560), '#ffffff')
+            img_path = Path(tmp) / 'page.png'
+            im.save(img_path)
+
+            txt1 = 'ปกติ คำใหญ่ คำฟอนต์ สีแดง'
+            txt2 = 'ข้อความธรรมดา ดับเบิลคลิก ได้เลย'
+            b1 = Bubble(box=[40, 40, 760, 220], text='MIX', translation=txt1, score=0.99, font_choice='TH Sarabun New Bold')
+            b2 = Bubble(box=[40, 280, 760, 440], text='PLAIN', translation=txt2, score=0.99, font_choice='TH Sarabun New Bold')
+            for b in (b1, b2):
+                b.text_layer = layout_text(im, b)
+                b.text_layer['text'] = b.translation
+                b.text_layer['font_size'] = 42
+                b.text_layer['color'] = [0, 0, 0]
+
+            key = 'mspanbr2'
+            studio.save(key, 'page.png', [Page(str(img_path), [b1, b2])], {})
+
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+                server = uvicorn.Server(uvicorn.Config(studio.app, log_level='warning'))
+                thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]})
+                thread.start()
+                try:
+                    while not server.started:
+                        time.sleep(0.02)
+
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch(headless=True)
+                        ctx = browser.new_context(viewport={'width': 1366, 'height': 768})
+                        page = ctx.new_page()
+                        errors = []
+                        page.on('pageerror', lambda err: errors.append(str(err)))
+
+                        page.goto(f'http://127.0.0.1:{port}/', wait_until='networkidle')
+                        page.evaluate(f"localStorage.clear(); localStorage.setItem('studio-project', {json.dumps(key)})")
+                        page.reload(wait_until='networkidle')
+                        page.wait_for_selector('.layer-main')
+                        page.locator('#views button', has_text='Text').click()
+                        page.wait_for_timeout(120)
+
+                        page.locator(f'.layer[data-id="{b1.id}"] .layer-main').click()
+                        page.wait_for_timeout(80)
+                        page.keyboard.press('v')
+                        page.locator('#textBar').wait_for(state='visible')
+                        page.wait_for_timeout(80)
+
+                        # 0) Zero-overhead check on both bubbles initially
+                        zero_chk = page.evaluate(f"""() => ({{
+                            b1Children: document.querySelector('.bubble[data-id="{b1.id}"] .txt-fill').childElementCount,
+                            b2Children: document.querySelector('.bubble[data-id="{b2.id}"] .txt-fill').childElementCount,
+                            clearHidden: document.getElementById('clearColorSpansBtn').hidden,
+                            clearText: document.getElementById('clearColorSpansBtn').textContent.trim(),
+                        }})""")
+                        self.assertEqual(zero_chk['b1Children'], 0)
+                        self.assertEqual(zero_chk['b2Children'], 0)
+                        self.assertTrue(zero_chk['clearHidden'])
+                        self.assertEqual(zero_chk['clearText'], 'ล้างสไตล์เฉพาะคำ')
+
+                        # 1) Highlight "คำใหญ่" in #thai -> change size 42px -> 64px via #tbSize, then + to 65, - to 64
+                        s_big = txt1.index('คำใหญ่')
+                        e_big = s_big + len('คำใหญ่')
+                        page.evaluate(f"""() => {{
+                            const ta = document.getElementById('thai');
+                            ta.focus();
+                            ta.setSelectionRange({s_big}, {e_big});
+                            ta.dispatchEvent(new Event('select', {{ bubbles: true }}));
+                        }}""")
+                        page.wait_for_timeout(60)
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#tbSize').focus()
+                            page.locator('#tbSize').fill('64')
+                            page.locator('#tbSize').dispatch_event('change')
+                        page.wait_for_timeout(80)
+
+                        # Test + button increments inline span from 64 -> 65, then - back to 64
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#tbSizeInc').click()
+                        page.wait_for_timeout(60)
+                        sz_65 = page.evaluate(f"""() => document.querySelector('.bubble[data-id="{b1.id}"] .txt-cspan')?.dataset.spanSize""")
+                        self.assertEqual(sz_65, '65')
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#tbSizeDec').click()
+                        page.wait_for_timeout(60)
+
+                        # 2) Highlight "คำฟอนต์" in #thai -> pick "TF PHETAI" in #tbFont dropdown
+                        s_fnt = txt1.index('คำฟอนต์')
+                        e_fnt = s_fnt + len('คำฟอนต์')
+                        page.evaluate(f"""() => {{
+                            const ta = document.getElementById('thai');
+                            ta.focus();
+                            ta.setSelectionRange({s_fnt}, {e_fnt});
+                            ta.dispatchEvent(new Event('select', {{ bubbles: true }}));
+                        }}""")
+                        page.wait_for_timeout(60)
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#tbFont').select_option('TF PHETAI')
+                        page.wait_for_timeout(80)
+
+                        # 3) Highlight "สีแดง" in #thai -> pick red #ee2222
+                        s_red = txt1.index('สีแดง')
+                        e_red = s_red + len('สีแดง')
+                        page.evaluate(f"""() => {{
+                            const ta = document.getElementById('thai');
+                            ta.focus();
+                            ta.setSelectionRange({s_red}, {e_red});
+                            ta.dispatchEvent(new Event('select', {{ bubbles: true }}));
+                        }}""")
+                        page.wait_for_timeout(60)
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#ink').fill('#ee2222')
+                            page.locator('#ink').dispatch_event('input')
+                            page.locator('#ink').dispatch_event('change')
+                        page.wait_for_timeout(80)
+
+                        # Verify DOM preview on B01 + stroke/glow mirror + zero overhead on B02!
+                        dom_chk = page.evaluate(f"""() => {{
+                            const b1Fill = document.querySelector('.bubble[data-id="{b1.id}"] .txt-fill');
+                            const b1Stroke = document.querySelector('.bubble[data-id="{b1.id}"] .txt-stroke');
+                            const b2Fill = document.querySelector('.bubble[data-id="{b2.id}"] .txt-fill');
+                            const spans = Array.from(b1Fill.querySelectorAll('.txt-cspan')).map(s => ({{
+                                text: s.textContent,
+                                size: s.dataset.spanSize || '',
+                                font: s.dataset.spanFont || '',
+                                color: s.style.color || '',
+                            }}));
+                            return {{
+                                spans,
+                                strokeMirrorCount: b1Stroke.querySelectorAll('.txt-lspan').length,
+                                b2Children: b2Fill.childElementCount,
+                                clearHidden: document.getElementById('clearColorSpansBtn').hidden,
+                            }};
+                        }}""")
+                        self.assertEqual(dom_chk['spans'], [
+                            {'text': 'คำใหญ่', 'size': '64', 'font': '', 'color': ''},
+                            {'text': 'คำฟอนต์', 'size': '', 'font': 'TF PHETAI', 'color': ''},
+                            {'text': 'สีแดง', 'size': '', 'font': '', 'color': 'rgb(238, 34, 34)'},
+                        ])
+                        self.assertEqual(dom_chk['strokeMirrorCount'], 2)
+                        self.assertEqual(dom_chk['b2Children'], 0)
+                        self.assertFalse(dom_chk['clearHidden'])
+
+                        # 4) Test "ล้างสไตล์เฉพาะคำ" -> Ctrl+Z (Undo) -> Ctrl+Y (Redo) -> Ctrl+Z (Undo)
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#clearColorSpansBtn').click()
+                        page.wait_for_timeout(80)
+                        after_clear = page.evaluate(f"""() => ({{
+                            children: document.querySelector('.bubble[data-id="{b1.id}"] .txt-fill').childElementCount,
+                            clearHidden: document.getElementById('clearColorSpansBtn').hidden,
+                        }})""")
+                        self.assertEqual(after_clear['children'], 0)
+                        self.assertTrue(after_clear['clearHidden'])
+
+                        page.locator('#viewport').click(position={'x': 10, 'y': 10})
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.keyboard.press('Control+z')
+                        page.wait_for_timeout(120)
+                        restored = page.evaluate(f"""() => Array.from(document.querySelectorAll('.bubble[data-id="{b1.id}"] .txt-cspan')).map(s => s.textContent)""")
+                        self.assertEqual(restored, ['คำใหญ่', 'คำฟอนต์', 'สีแดง'])
+
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.keyboard.press('Control+y')
+                        page.wait_for_timeout(120)
+                        redone = page.evaluate(f"""() => document.querySelector('.bubble[data-id="{b1.id}"] .txt-fill').childElementCount""")
+                        self.assertEqual(redone, 0)
+
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.keyboard.press('Control+z')
+                        page.wait_for_timeout(120)
+
+                        # 5) Double-click B02 on canvas -> select "ดับเบิลคลิก" -> change font via #font AND size via #tbSizeInc without losing selection!
+                        page.locator(f'.bubble[data-id="{b2.id}"]').dblclick()
+                        page.wait_for_selector(f'.bubble[data-id="{b2.id}"].inline-select')
+                        s_dbl = txt2.index('ดับเบิลคลิก')
+                        e_dbl = s_dbl + len('ดับเบิลคลิก')
+                        page.evaluate(f"""() => {{
+                            const fill = document.querySelector('.bubble[data-id="{b2.id}"] .txt-fill');
+                            const tn = fill.firstChild;
+                            const rng = document.createRange();
+                            rng.setStart(tn, {s_dbl});
+                            rng.setEnd(tn, {e_dbl});
+                            const sel = window.getSelection();
+                            sel.removeAllRanges();
+                            sel.addRange(rng);
+                            document.dispatchEvent(new Event('selectionchange'));
+                        }}""")
+                        page.wait_for_timeout(60)
+                        # mousedown on #font preserves inline selection, then change font to TF PHETAI
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#font').dispatch_event('mousedown')
+                            page.locator('#font').select_option('TF PHETAI')
+                        page.wait_for_timeout(80)
+                        # Immediately click + on #tbSizeInc: selection must STILL be active on "ดับเบิลคลิก"!
+                        with page.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            page.locator('#tbSizeInc').click()
+                        page.wait_for_timeout(80)
+                        page.keyboard.press('Escape')
+                        page.wait_for_timeout(60)
+
+                        b2_spans = page.evaluate(f"""() => Array.from(document.querySelectorAll('.bubble[data-id="{b2.id}"] .txt-cspan')).map(s => ({{
+                            text: s.textContent,
+                            font: s.dataset.spanFont || '',
+                            size: s.dataset.spanSize || '',
+                        }}))""")
+                        self.assertEqual(b2_spans, [{'text': 'ดับเบิลคลิก', 'font': 'TF PHETAI', 'size': '43'}])
+
+                        self.assertEqual(errors, [], f'Browser JS errors: {errors}')
+                        browser.close()
+                finally:
+                    server.should_exit = True
+                    thread.join(timeout=5)
+
 
 @unittest.skipUnless(os.getenv('TEST_PHOTOPEA_LIVE') == '1', 'requires live Photopea access')
 class InlineColorSpansLivePsdTests(unittest.TestCase):
@@ -395,6 +812,98 @@ class InlineColorSpansLivePsdTests(unittest.TestCase):
                 {'start': b_start, 'end': b_start + len('สีฟ้า'), 'color': '#1166ff'},
             ])
             self.assertEqual(rb2.text_layer['color_spans'], [])
+
+    def test_live_photopea_single_text_layer_mixed_font_size_color_heart_and_reimport(self):
+        import struct
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        from psd_tools.constants import Resource
+        from psd_tools.psd.image_resources import ImageResource
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            im = Image.new('RGB', (760, 480), '#ffffff')
+            img_path = root / 'mixed_txtt.png'
+            im.save(img_path, compress_level=1)
+
+            txt1 = 'ปกติ คำใหญ่ คำฟอนต์ ♥ จบ'
+            i_big = txt1.index('คำใหญ่')
+            i_fnt = txt1.index('คำฟอนต์')
+
+            b1 = Bubble(box=[30, 30, 730, 240], text='MIXED', translation=txt1, score=0.99, font_choice='TH Sarabun New Bold')
+            b1.text_layer = layout_text(im, b1)
+            b1.text_layer['text'] = txt1
+            b1.text_layer['font_size'] = 42
+            b1.text_layer['font_choice'] = 'TH Sarabun New Bold'
+            b1.text_layer['color'] = [0, 0, 0]
+            b1.text_layer['color_spans'] = [
+                {'start': i_big, 'end': i_big + len('คำใหญ่'), 'size': 64, 'color': '#ee2222'},
+                {'start': i_fnt, 'end': i_fnt + len('คำฟอนต์'), 'font': 'TF PHETAI', 'color': '#1166ff'},
+            ]
+            b1.text_layer['stroke'] = {'enabled': True, 'color': [255, 255, 255], 'size': 3, 'position': 'outside', 'opacity': 100, 'blend_mode': 'Normal'}
+            b1.text_layer['outer_glow'] = {'enabled': True, 'color': '#ffdd00', 'blend_mode': 'screen', 'opacity': 75, 'spread': 10, 'size': 12}
+            b1.text_layer['manual_effects'] = True
+
+            # Test BOTH 72 DPI standard export AND 300 DPI source-PSD round-trip!
+            page_72 = Page(path=str(img_path), bubbles=[b1])
+            out_psd_72 = root / 'mixed_72dpi.psd'
+            rep72 = ppa.export_psd_photopea(im, page_72, out_psd_72, include_text=True, timeout_ms=120_000)
+            self.assertTrue(rep72.get('ok'))
+            self.assertTrue(out_psd_72.is_file())
+            loaded_lower = [f.lower() for f in rep72.get('loaded_fonts', [])]
+            self.assertTrue(any('phethai' in f for f in loaded_lower), f'Inline font not auto-loaded into Photopea: {loaded_lower}')
+            self.assertTrue(any('seguisym' in f for f in loaded_lower), f'Heart fallback font not loaded: {loaded_lower}')
+
+            psd72 = PSDImage.open(str(out_psd_72))
+            type_layers = [l for l in psd72.descendants() if l.kind == 'type']
+            self.assertEqual(len(type_layers), 1, 'Mixed style bubble MUST remain ONE single editable TypeLayer')
+            l1 = type_layers[0]
+            sr = l1.engine_dict['StyleRun']
+            font_names = [str(f.get('Name', '')).strip("'") for f in l1.resource_dict.get('FontSet', [])]
+            run_sizes = [round(float(r['StyleSheet']['StyleSheetData'].get('FontSize', 0)), 1) for r in sr['RunArray']]
+            run_fonts = [font_names[int(r['StyleSheet']['StyleSheetData'].get('Font', 0))] for r in sr['RunArray']]
+            self.assertIn(42.0, run_sizes, f'Expected 42px base run in StyleRun: {run_sizes}')
+            self.assertIn(64.0, run_sizes, f'Expected 64px inline run in StyleRun: {run_sizes}')
+            self.assertTrue(any('THSarabun' in fn for fn in run_fonts), f'Missing base font in runs: {run_fonts}')
+            self.assertTrue(any('TFPhethai' in fn for fn in run_fonts), f'Missing TF PHETAI in runs: {run_fonts}')
+            self.assertTrue(any('SegoeUISymbol' in fn for fn in run_fonts), f'Missing SegoeUISymbol fallback on heart: {run_fonts}')
+            eff_names = {e.name for e in l1.effects if e.enabled}
+            self.assertTrue({'Stroke', 'OuterGlow'}.issubset(eff_names), f'Missing FX: {eff_names}')
+
+            # Re-import 72 DPI PSD and verify 100% round-trip accuracy!
+            reimp72 = psd_import.import_psd_file(out_psd_72, root / 'reimp72')
+            rb1 = reimp72.bubbles[0]
+            self.assertAlmostEqual(float(rb1.text_layer['font_size']), 42.0, delta=0.5)
+            self.assertEqual(rb1.font_choice, 'TH Sarabun New Bold')
+            self.assertEqual(rb1.text_layer['color_spans'], [
+                {'start': i_big, 'end': i_big + len('คำใหญ่'), 'color': '#ee2222', 'size': 64},
+                {'start': i_fnt, 'end': i_fnt + len('คำฟอนต์'), 'color': '#1166ff', 'font': 'TF PHETAI'},
+            ])
+
+            # Now verify 300 DPI source PSD round-trip keeps exact 42px & 64px sizes 1:1!
+            src_300 = root / 'src_300dpi.psd'
+            psd_src = PSDImage.new('RGB', im.size)
+            h_fixed = int(300 * 65536)
+            res_bytes = struct.pack('>IHHIHH', h_fixed, 1, 2, h_fixed, 1, 2)
+            psd_src.image_resources[Resource.RESOLUTION_INFO] = ImageResource(
+                key=Resource.RESOLUTION_INFO, name='', data=res_bytes
+            )
+            lyr_in = PixelLayer.frompil(im, psd_src, name='inpaint', top=0, left=0)
+            lyr_in.visible = True
+            psd_src.append(lyr_in)
+            psd_src.save(str(src_300))
+
+            page_300 = Page(path=str(img_path), bubbles=[b1], source_psd_path=str(src_300), inpaint_layer_name='inpaint')
+            out_psd_300 = root / 'mixed_300dpi.psd'
+            rep300 = ppa.export_psd_photopea(im, page_300, out_psd_300, include_text=True, timeout_ms=120_000)
+            self.assertTrue(rep300.get('ok'))
+            reimp300 = psd_import.import_psd_file(out_psd_300, root / 'reimp300')
+            rb300 = reimp300.bubbles[0]
+            self.assertAlmostEqual(float(rb300.text_layer['font_size']), 42.0, delta=0.5)
+            self.assertEqual(rb300.text_layer['color_spans'], [
+                {'start': i_big, 'end': i_big + len('คำใหญ่'), 'color': '#ee2222', 'size': 64},
+                {'start': i_fnt, 'end': i_fnt + len('คำฟอนต์'), 'color': '#1166ff', 'font': 'TF PHETAI'},
+            ])
 
 
 if __name__ == '__main__':
