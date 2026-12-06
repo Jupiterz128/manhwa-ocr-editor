@@ -547,6 +547,7 @@ class Page:
     inpaint_layer_name: str = ''
     inpaint_base_hash: str = ''
     image_overlays: list = field(default_factory=list)
+    psd_crop_rect: list = field(default_factory=list)
 
 
 def format_output(pages):
@@ -2799,6 +2800,14 @@ def read_project_pages(data,path):
             p.source_psd_path=str(sp.resolve())
         p.inpaint_layer_name=str(record.get('inpaint_layer_name','') or '')
         p.inpaint_base_hash=str(record.get('inpaint_base_hash','') or '')
+        raw_crop=record.get('psd_crop_rect')
+        if isinstance(raw_crop,list) and len(raw_crop)==4:
+            try:
+                cx1,cy1,cx2,cy2=[int(round(float(v))) for v in raw_crop]
+                if cx1>=0 and cy1>=0 and cx2>cx1 and cy2>cy1:
+                    p.psd_crop_rect=[cx1,cy1,cx2,cy2]
+            except (TypeError,ValueError):
+                pass
         p.image_overlays=[]
         for raw_ov in (record.get('image_overlays') or []):
             norm_ov=normalize_image_overlay(raw_ov,Path(path).parent)

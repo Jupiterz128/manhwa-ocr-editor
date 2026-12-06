@@ -436,7 +436,7 @@ def _photopea_build_pass1_script(payload):
                 item.useAutoLeading = true; item.autoLeadingAmount = 120;
                 item.justification = data.alignment === 'left' ? Justification.LEFT : data.alignment === 'right' ? Justification.RIGHT : Justification.CENTER;
                 item.position = [targetCx, rect[1] + sizePx];
-                if (data.color_spans && data.color_spans.length) {
+                if ((data.color_spans && data.color_spans.length) || (data.font_spans && data.font_spans.length)) {
                     applyTextColorSpans(mainDoc, lyr, data, true, sizePx, data.font || job.font);
                 }
                 out.text_count++;
@@ -1194,6 +1194,28 @@ class PhotopeaSession:
             raise RuntimeError('Photopea error: '+'; '.join(self._page_errors))
         return res
 
+    def ensure_font_file(self, path, postscript=''):
+        """Load a specific local TTF/OTF font file (e.g. symbol fallback font) into Photopea once per session."""
+        if self._worker is not None and not self._worker.is_current() and self._worker.is_alive():
+            return self._worker.call(self.ensure_font_file, path, postscript)
+        p = Path(path)
+        if not p.is_file():
+            return postscript
+        norm_path = str(p.resolve())
+        if norm_path in self.loaded_fonts:
+            return postscript
+        before_alerts = self._font_alerts
+        ext = p.suffix.lower()
+        if ext not in ('.ttf', '.otf'):
+            ext = '.ttf'
+        self._send_asset(f'font_{len(self.loaded_fonts)}{ext}', norm_path, 'application/octet-stream')
+        for _ in range(75):
+            if self._font_alerts > before_alerts:
+                break
+            self._page.wait_for_timeout(40)
+        self.loaded_fonts.add(norm_path)
+        return postscript
+
     def ensure_font(self,choice):
         """Load a local TTF/OTF font into Photopea once per session. Returns (postscript, warning)."""
         if self._worker is not None and not self._worker.is_current() and self._worker.is_alive():
@@ -1376,6 +1398,7 @@ class PhotopeaSession:
         payload={
             'font':FONT_POSTSCRIPT,
             'source_psd':bool(job.get('source_psd')),
+            'psd_crop_rect':job.get('psd_crop_rect') or None,
             'inpaint_layer_name':str(job.get('inpaint_layer_name') or ''),
             'has_inpaint_replace':bool(job.get('inpaint_replace_path')),
             'inpaint_premerged_name':'',
@@ -1395,6 +1418,7 @@ class PhotopeaSession:
             'texts':[],
         }
         if job.get('texts'):
+            from windows_text import compute_font_fallback_spans
             for item in job['texts']:
                 if cancel is not None and cancel.is_set():
                     raise InterruptedError('หยุดส่งออกแล้ว')
@@ -1406,6 +1430,27 @@ class PhotopeaSession:
                     warnings.append(warn)
                 entry=dict(item)
                 entry['font']=ps_name
+                fb_spans = list(entry.get('font_spans') or [])
+                if not fb_spans:
+                    try:
+                        f_info = resolve_font(choice)
+                        fb_spans = compute_font_fallback_spans(
+                            str(entry.get('text') or ''),
+                            primary_path=f_info.path,
+                            primary_postscript=ps_name,
+                            primary_cmap=f_info.cmap,
+                        )
+                    except Exception:
+                        fb_spans = []
+                if fb_spans:
+                    cleaned_fb = []
+                    for sp in fb_spans:
+                        fb_path = str(sp.get('font_path') or '').strip()
+                        fb_ps = str(sp.get('font') or '').strip()
+                        if fb_path and Path(fb_path).is_file():
+                            self.ensure_font_file(fb_path, fb_ps)
+                        cleaned_fb.append({'start': int(sp['start']), 'end': int(sp['end']), 'font': fb_ps})
+                    entry['font_spans'] = cleaned_fb
                 payload['texts'].append(entry)
 
         self._server.output=Path(job['output'])
@@ -1413,6 +1458,40 @@ class PhotopeaSession:
         try:
             if job.get('source_psd'):
                 self._send_asset('source.psd',job['source_psd'],'application/octet-stream')
+                crop_rect = job.get('psd_crop_rect')
+                if isinstance(crop_rect, (list, tuple)) and len(crop_rect) == 4:
+                    cx1, cy1, cx2, cy2 = [int(round(float(v))) for v in crop_rect]
+                    if cx1 >= 0 and cy1 >= 0 and cx2 > cx1 and cy2 > cy1:
+                        crop_js = (
+                            '(function(){'
+                            'var out={ok:false};'
+                            'try{'
+                            'if(app.documents.length<1)throw new Error("Source PSD document missing in Photopea");'
+                            'var d=app.documents[0];'
+                            'app.activeDocument=d;'
+                            'var dw=Number(d.width && d.width.value!==undefined ? d.width.value : d.width);'
+                            'var dh=Number(d.height && d.height.value!==undefined ? d.height.value : d.height);'
+                            f'var x1=Math.max(0,Math.min(dw-1,{cx1}));'
+                            f'var y1=Math.max(0,Math.min(dh-1,{cy1}));'
+                            f'var x2=Math.max(x1+1,Math.min(dw,{cx2}));'
+                            f'var y2=Math.max(y1+1,Math.min(dh,{cy2}));'
+                            'if(x1>0||y1>0||x2<dw||y2<dh){'
+                            'd.crop([x1,y1,x2,y2]);'
+                            '}'
+                            'out.w=Number(d.width && d.width.value!==undefined ? d.width.value : d.width);'
+                            'out.h=Number(d.height && d.height.value!==undefined ? d.height.value : d.height);'
+                            'out.ok=true;'
+                            '}catch(e){out.error=String(e);}'
+                            'app.echoToOE("CROP:"+JSON.stringify(out));'
+                            '})();'
+                        )
+                        cres = self._run_script(crop_js)
+                        cecho = next((e[5:] for e in cres.get('echoes', []) if e.startswith('CROP:')), None)
+                        if not cecho:
+                            raise RuntimeError('Photopea ไม่ตอบกลับขณะ Crop เอกสาร PSD')
+                        cparsed = json.loads(cecho)
+                        if not cparsed.get('ok'):
+                            raise RuntimeError('Photopea Crop เอกสาร PSD ไม่สำเร็จ: ' + str(cparsed.get('error', '')))
                 if job.get('inpaint_replace_path'):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError('หยุดส่งออกแล้ว')

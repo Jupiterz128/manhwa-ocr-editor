@@ -1287,6 +1287,7 @@ def _source_layout_guide(bubble,bw,bh):
 
 def _adapt_punctuation(text,cmap):
     """Sanitize punctuation/symbols for legacy Thai fonts (`TF LANNA`, `Layiji`, etc.) without failing."""
+    from windows_text import find_fallback_font_for_char
     out=[]
     for ch in text:
         if ch=='\n':
@@ -1306,6 +1307,9 @@ def _adapt_punctuation(text,cmap):
         sec=_SECONDARY_PUNCT.get(ch)
         if sec is not None and all(ord(c) in cmap or c.isspace() for c in sec):
             out.append(sec);continue
+        # Preserve symbols (e.g. ♥ ♡ ♪ ★) that have a verified Windows fallback font glyph!
+        if find_fallback_font_for_char(ch) is not None:
+            out.append(ch);continue
         if not ch.isalnum() and not ('\u0e00'<=ch<='\u0e7f'):
             if ord('.') in cmap and ch in ('-','—','–','…','~'):
                 out.append('.')
@@ -1319,16 +1323,26 @@ def _adapt_punctuation(text,cmap):
 
 def _prepare_render_text_and_font(raw_text,chosen):
     """Adapt text to `chosen` font; if legacy font lacks core letters/digits, fall back to `FONT_NAME`."""
+    from windows_text import find_fallback_font_for_char
     info=resolve_font(chosen)
     adapted=_adapt_punctuation(raw_text,info.cmap)
-    missing=[ch for ch in adapted if not ch.isspace() and ord(ch) not in info.cmap]
+    missing=[
+        ch for ch in adapted
+        if not ch.isspace() and ord(ch) not in info.cmap and find_fallback_font_for_char(ch) is None
+    ]
     if missing and chosen!=FONT_NAME:
         fb_info=resolve_font(FONT_NAME)
         fb_adapted=_adapt_punctuation(raw_text,fb_info.cmap)
-        if not any(ord(ch) not in fb_info.cmap for ch in fb_adapted if not ch.isspace()):
+        if not any(
+            ord(ch) not in fb_info.cmap and find_fallback_font_for_char(ch) is None
+            for ch in fb_adapted if not ch.isspace()
+        ):
             return fb_adapted,fb_info,FONT_NAME
     if missing:
-        stripped=''.join((ch if (ch.isspace() or ord(ch) in info.cmap) else ' ') for ch in adapted)
+        stripped=''.join(
+            (ch if (ch.isspace() or ord(ch) in info.cmap or find_fallback_font_for_char(ch) is not None) else ' ')
+            for ch in adapted
+        )
         stripped='\n'.join(re.sub(r' {2,}',' ',ln).strip() for ln in stripped.split('\n')).strip()
         if stripped:
             return stripped,info,chosen

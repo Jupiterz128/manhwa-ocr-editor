@@ -65,6 +65,23 @@
         if (isRoundTrip) {
             document = app.open(new File(job.source_psd));
             app.activeDocument = document;
+            if (job.psd_crop_rect && job.psd_crop_rect.length === 4) {
+                var cr = job.psd_crop_rect;
+                var dw = document.width.as('px');
+                var dh = document.height.as('px');
+                var cx1 = Math.max(0, Math.min(dw - 1, Math.round(Number(cr[0]) || 0)));
+                var cy1 = Math.max(0, Math.min(dh - 1, Math.round(Number(cr[1]) || 0)));
+                var cx2 = Math.max(cx1 + 1, Math.min(dw, Math.round(Number(cr[2]) || dw)));
+                var cy2 = Math.max(cy1 + 1, Math.min(dh, Math.round(Number(cr[3]) || dh)));
+                if (cx1 > 0 || cy1 > 0 || cx2 < dw || cy2 < dh) {
+                    document.crop([
+                        new UnitValue(cx1, 'px'),
+                        new UnitValue(cy1, 'px'),
+                        new UnitValue(cx2, 'px'),
+                        new UnitValue(cy2, 'px')
+                    ]);
+                }
+            }
             removeVisibleTextLayers(document, true);
             var targetName = job.inpaint_layer_name || 'inpaint';
             var inpaintLayer = findImageLayerCI(document, targetName);
@@ -166,7 +183,7 @@
             item.position=[targetCx,rect[1]+sizePx];
             // Strictly preserve the exact font size (px -> pt using document.resolution) without auto-shrinking.
             item.size=new UnitValue(sizePt,'pt');
-            if(data.color_spans && data.color_spans.length) {
+            if((data.color_spans && data.color_spans.length) || (data.font_spans && data.font_spans.length)) {
                 applyTextColorSpans(document,layer,data,false,sizePt,job.font);
             }
             var b=bounds(layer);
@@ -181,7 +198,8 @@
                 }
             }
             b=bounds(layer);
-            if(item.font!==job.font || !item.useAutoLeading) throw new Error('Text style was not preserved: '+data.name);
+            var hasFontSpans = Boolean(data.font_spans && data.font_spans.length);
+            if((!hasFontSpans && item.font!==job.font) || !item.useAutoLeading) throw new Error('Text style was not preserved: '+data.name);
             if(item.tracking!==0 || item.autoKerning!==AutoKernType.METRICS || item.antiAliasMethod!==AntiAlias.SHARP ||
                 item.horizontalScale!==100 || item.verticalScale!==100 || item.baselineShift.as('pt')!==0 || item.language!==Language.ENGLISHUK)
                 throw new Error('Character settings were not preserved: '+data.name);

@@ -32,7 +32,7 @@ import manhwa_ocr as core
 import psd_import
 from sound_effects import SoundEffects
 sounds=SoundEffects()
-from bubble_cleaner import auto_region, build_sfx_mask, Cleaner, CleanRegion, compose_page, prepare_region, encode_region, decode_region, encode_patch, decode_patch, split_mask_cluster_boxes
+from bubble_cleaner import auto_region, build_sfx_mask, Cleaner, CleanRegion, compose_page, expand_glow_halo_mask, prepare_region, encode_region, decode_region, encode_patch, decode_patch, split_mask_cluster_boxes
 from clean_quality import clean_checked, quality_note
 from text_layout import (
     DEFAULT_FONT_PRESETS,
@@ -412,6 +412,15 @@ def _load_full_record(key: str):
             if nv:
                 norm_ovs.append(nv)
         record['image_overlays'] = norm_ovs
+        raw_crop = record.get('psd_crop_rect')
+        if isinstance(raw_crop, list) and len(raw_crop) == 4:
+            try:
+                cx1, cy1, cx2, cy2 = [int(round(float(v))) for v in raw_crop]
+                record['psd_crop_rect'] = [cx1, cy1, cx2, cy2] if (cx1 >= 0 and cy1 >= 0 and cx2 > cx1 and cy2 > cy1) else []
+            except (TypeError, ValueError):
+                record['psd_crop_rect'] = []
+        else:
+            record['psd_crop_rect'] = []
         pages.append(core.Page(**record))
     masks = data.get('masks') or {}
     jpath = str(data.get('json_path') or '')
@@ -858,6 +867,7 @@ def summary(page):
         height=height,
         clean=_has_clean_image(page),
         source_psd=bool(src_psd),
+        psd_crop_rect=list(getattr(page, 'psd_crop_rect', None) or []),
         inpaint_layer_name=str(getattr(page, 'inpaint_layer_name', '') or ''),
         cleaned_ids=[pt.get('bubble_id') for pt in page.clean_patches if pt.get('bubble_id')],
         image_overlays=[
@@ -2491,7 +2501,7 @@ def _paint_on_freehand_region(sess, points, radius, erase=False):
     if not sess.get('has_strokes'):
         if erase:
             return
-        pad = max(48, r * 3)
+        pad = max(128, r * 3)
         lo = pts.min(axis=0) - pad
         hi = pts.max(axis=0) + pad + 1
         x0 = max(0, int(lo[0]))
@@ -2506,11 +2516,13 @@ def _paint_on_freehand_region(sess, points, radius, erase=False):
             safe=np.full((bh, bw), 255, dtype=np.uint8),
             boundary_found=False,
             manual_edited=True,
+            context_pad=128,
+            feather_px=5,
         )
         sess['region'] = reg
         sess['has_strokes'] = True
     elif not erase:
-        pad = max(32, r * 2)
+        pad = max(128, r * 2)
         x, y, right, bottom = reg.box
         lo = pts.min(axis=0) - pad
         hi = pts.max(axis=0) + pad + 1
@@ -3057,6 +3069,8 @@ def _capture_page_crop_snapshot(key, n, p, masks):
         'n': n,
         'path': p.path,
         'clean_path': getattr(p, 'clean_path', ''),
+        'inpaint_base_hash': str(getattr(p, 'inpaint_base_hash', '') or ''),
+        'psd_crop_rect': list(getattr(p, 'psd_crop_rect', None) or []),
         'bubbles': copy.deepcopy(p.bubbles),
         'clean_patches': copy.deepcopy(p.clean_patches),
         'image_overlays': copy.deepcopy(getattr(p, 'image_overlays', []) or []),
@@ -3096,6 +3110,9 @@ def _apply_page_crop_snapshot(key, n, p, masks, snap):
         masks.pop('undo:' + b.id, None)
     p.path = snap['path']
     p.clean_path = snap.get('clean_path', '')
+    if 'inpaint_base_hash' in snap:
+        p.inpaint_base_hash = str(snap.get('inpaint_base_hash') or '')
+    p.psd_crop_rect = list(snap.get('psd_crop_rect') or [])
     p.bubbles = copy.deepcopy(snap['bubbles'])
     p.clean_patches = copy.deepcopy(snap['clean_patches'])
     p.image_overlays = copy.deepcopy(snap.get('image_overlays', []))
@@ -3123,6 +3140,15 @@ def _crop_page_in_place(key, n, pages, masks, d):
     before_snap = _capture_page_crop_snapshot(key, n, p, masks)
     before_id = _store_crop_snapshot(before_snap)
 
+    clean_unmodified_before = False
+    base_hash_before = str(getattr(p, 'inpaint_base_hash', '') or '').strip()
+    if base_hash_before and getattr(p, 'clean_path', '') and Path(p.clean_path).is_file():
+        try:
+            from photoshop_export import _clean_file_sha256
+            clean_unmodified_before = (_clean_file_sha256(p.clean_path) == base_hash_before)
+        except Exception:
+            clean_unmodified_before = False
+
     crop_dir = ROOT / key / '_crops'
     crop_dir.mkdir(parents=True, exist_ok=True)
     crop_path = crop_dir / f'p{n}_{uuid.uuid4().hex[:8]}.png'
@@ -3134,6 +3160,19 @@ def _crop_page_in_place(key, n, pages, masks, d):
         crop_clean_path = crop_dir / f'p{n}_clean_{uuid.uuid4().hex[:8]}.png'
         clean_im.crop((x1, y1, x2, y2)).save(crop_clean_path, format='PNG', compress_level=1)
         p.clean_path = str(crop_clean_path)
+        if clean_unmodified_before:
+            try:
+                from photoshop_export import _clean_file_sha256
+                p.inpaint_base_hash = _clean_file_sha256(crop_clean_path)
+            except Exception:
+                pass
+    if getattr(p, 'source_psd_path', ''):
+        prev_crop = getattr(p, 'psd_crop_rect', None) or []
+        if isinstance(prev_crop, (list, tuple)) and len(prev_crop) == 4:
+            ox, oy = int(prev_crop[0]), int(prev_crop[1])
+        else:
+            ox, oy = 0, 0
+        p.psd_crop_rect = [ox + x1, oy + y1, ox + x2, oy + y2]
 
     # Shift bubbles inside crop; drop bubbles completely outside crop
     kept_bubbles = []
@@ -3481,7 +3520,7 @@ MASK_ACTIONS = {
 }
 
 
-def _parse_glow_expand_px(raw, default=10):
+def _parse_glow_expand_px(raw, default=14):
     try:
         val = int(round(float(raw)))
     except (TypeError, ValueError):
@@ -3489,7 +3528,7 @@ def _parse_glow_expand_px(raw, default=10):
     return max(0, min(24, val))
 
 
-def _make_region_from_full_mask(source, full_mask, pad=48):
+def _make_region_from_full_mask(source, full_mask, pad=128, protected_boxes=None):
     ys, xs = np.nonzero(full_mask)
     if not len(xs):
         return None
@@ -3499,24 +3538,92 @@ def _make_region_from_full_mask(source, full_mask, pad=48):
     y1 = min(source.height, int(ys.max()) + 1 + pad)
     bw, bh = max(1, x1 - x0), max(1, y1 - y0)
     sub_mask = (full_mask[y0:y0 + bh, x0:x0 + bw] > 0).astype(np.uint8) * 255
+    safe = np.full((bh, bw), 255, dtype=np.uint8)
+    for pbox in (protected_boxes or ()):
+        if not pbox or len(pbox) != 4:
+            continue
+        px0, px1 = sorted((int(round(pbox[0])), int(round(pbox[2]))))
+        py0, py1 = sorted((int(round(pbox[1])), int(round(pbox[3]))))
+        lx0 = max(0, min(bw, px0 - x0))
+        ly0 = max(0, min(bh, py0 - y0))
+        lx1 = max(0, min(bw, px1 - x0))
+        ly1 = max(0, min(bh, py1 - y0))
+        if lx1 > lx0 and ly1 > ly0:
+            safe[ly0:ly1, lx0:lx1] = 0
+            sub_mask[ly0:ly1, lx0:lx1] = 0
+    if not np.any(sub_mask):
+        return None
     return CleanRegion(
         box=[x0, y0, x0 + bw, y0 + bh],
         image=source.crop((x0, y0, x0 + bw, y0 + bh)),
         mask=sub_mask,
-        safe=np.full((bh, bw), 255, dtype=np.uint8),
+        safe=safe,
         boundary_found=False,
         manual_edited=True,
+        context_pad=max(96, int(pad)),
+        feather_px=5,
     )
 
 
-def _clean_freehand_clusters(cleaner, source_im, reg, *, method='lama', color=None, cancel=None):
+def _clean_freehand_clusters(
+    cleaner,
+    source_im,
+    reg,
+    *,
+    method='lama',
+    color=None,
+    cancel=None,
+    auto_expand_glow=True,
+    context_pad=128,
+    feather_px=5,
+):
     rx0, ry0, rx1, ry1 = reg.box
+    ctx = max(96, int(context_pad))
+    fpx = max(0, min(8, int(feather_px)))
+    do_halo = bool(auto_expand_glow and method in ('lama', 'legacy_big_lama', 'auto'))
     clusters = split_mask_cluster_boxes(reg.mask) if max(rx1 - rx0, ry1 - ry0) > 480 else []
     if len(clusters) <= 1:
-        repaired, mask, chosen, quality = clean_checked(
-            cleaner, reg, method=method, color=color, cancel=cancel, reader=None
+        mys, mxs = np.nonzero(reg.mask)
+        if not len(mxs):
+            repaired, mask, chosen, quality = clean_checked(
+                cleaner, reg, method=method, color=color, cancel=cancel, reader=None
+            )
+            patch = encode_patch(reg.box, repaired, mask, chosen, '')
+            patch['quality'] = quality
+            return [patch], chosen, quality
+        px0 = rx0 + int(mxs.min())
+        py0 = ry0 + int(mys.min())
+        px1 = rx0 + int(mxs.max()) + 1
+        py1 = ry0 + int(mys.max()) + 1
+        bx0 = max(0, px0 - ctx)
+        by0 = max(0, py0 - ctx)
+        bx1 = min(source_im.width, px1 + ctx)
+        by1 = min(source_im.height, py1 + ctx)
+        bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+        sub_mask = np.zeros((bh, bw), dtype=np.uint8)
+        sub_safe = np.full((bh, bw), 255, dtype=np.uint8)
+        ix0, iy0 = max(bx0, rx0), max(by0, ry0)
+        ix1, iy1 = min(bx1, rx1), min(by1, ry1)
+        if ix1 > ix0 and iy1 > iy0:
+            sub_mask[iy0 - by0:iy1 - by0, ix0 - bx0:ix1 - bx0] = reg.mask[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0]
+            sub_safe[iy0 - by0:iy1 - by0, ix0 - bx0:ix1 - bx0] = reg.safe[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0]
+        sub_im = source_im.crop((bx0, by0, bx0 + bw, by0 + bh))
+        if do_halo:
+            sub_mask = expand_glow_halo_mask(sub_im, sub_mask, safe=sub_safe, min_expand_px=6, max_expand_px=14)
+        work_reg = CleanRegion(
+            box=[bx0, by0, bx0 + bw, by0 + bh],
+            image=sub_im,
+            mask=sub_mask,
+            safe=sub_safe,
+            boundary_found=False,
+            manual_edited=True,
+            context_pad=ctx,
+            feather_px=fpx,
         )
-        patch = encode_patch(reg.box, repaired, mask, chosen, '')
+        repaired, mask, chosen, quality = clean_checked(
+            cleaner, work_reg, method=method, color=color, cancel=cancel, reader=None
+        )
+        patch = encode_patch(work_reg.box, repaired, mask, chosen, '')
         patch['quality'] = quality
         return [patch], chosen, quality
     working = source_im.convert('RGB').copy()
@@ -3525,23 +3632,34 @@ def _clean_freehand_clusters(cleaner, source_im, reg, *, method='lama', color=No
     last_quality = {}
     for cx0, cy0, cx1, cy1 in clusters:
         px0, py0, px1, py1 = rx0 + cx0, ry0 + cy0, rx0 + cx1, ry0 + cy1
-        bx0 = max(0, px0 - 96)
-        by0 = max(0, py0 - 96)
-        bx1 = min(working.width, px1 + 96)
-        by1 = min(working.height, py1 + 96)
+        bx0 = max(0, px0 - ctx)
+        by0 = max(0, py0 - ctx)
+        bx1 = min(working.width, px1 + ctx)
+        by1 = min(working.height, py1 + ctx)
         bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
         sub_mask = np.zeros((bh, bw), dtype=np.uint8)
+        sub_safe = np.full((bh, bw), 255, dtype=np.uint8)
+        ix0, iy0 = max(bx0, rx0), max(by0, ry0)
+        ix1, iy1 = min(bx1, rx1), min(by1, ry1)
+        if ix1 > ix0 and iy1 > iy0:
+            sub_safe[iy0 - by0:iy1 - by0, ix0 - bx0:ix1 - bx0] = reg.safe[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0]
         lx0, ly0 = px0 - bx0, py0 - by0
         sub_mask[ly0:ly0 + (cy1 - cy0), lx0:lx0 + (cx1 - cx0)] = reg.mask[cy0:cy1, cx0:cx1]
+        sub_mask &= sub_safe
         if not np.any(sub_mask):
             continue
+        sub_im = working.crop((bx0, by0, bx0 + bw, by0 + bh))
+        if do_halo:
+            sub_mask = expand_glow_halo_mask(sub_im, sub_mask, safe=sub_safe, min_expand_px=6, max_expand_px=14)
         sub_reg = CleanRegion(
             box=[bx0, by0, bx0 + bw, by0 + bh],
-            image=working.crop((bx0, by0, bx0 + bw, by0 + bh)),
+            image=sub_im,
             mask=sub_mask,
-            safe=np.full((bh, bw), 255, dtype=np.uint8),
+            safe=sub_safe,
             boundary_found=False,
             manual_edited=True,
+            context_pad=ctx,
+            feather_px=fpx,
         )
         repaired, mask, chosen, quality = clean_checked(
             cleaner, sub_reg, method=method, color=color, cancel=cancel, reader=None
@@ -3631,8 +3749,9 @@ def brush_redo_page(key: str, n: int, d: dict = None):
 @app.post('/api/{key}/page/{n}/sfx-mask')
 def sfx_mask_page(key: str, n: int, d: dict = None):
     d = d or {}
-    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 10))
+    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 14))
     include_floating = bool(d.get('include_floating', False))
+    auto_expand_glow = bool(d.get('auto_expand_glow', True))
     with lock:
         pages, _ = load(key)
         p, _ = find(pages, n, None)
@@ -3649,13 +3768,15 @@ def sfx_mask_page(key: str, n: int, d: dict = None):
                 include_floating=include_floating,
                 note='ไม่พบเอฟเฟกต์ (SFX) บนหน้านี้',
             )
+        pboxes = protected_bubble_boxes(p.bubbles)
         full_mask = build_sfx_mask(
             clean_im,
             [h['box'] for h in hits],
             glow_expand_px=glow_px,
-            protected_boxes=protected_bubble_boxes(p.bubbles),
+            protected_boxes=pboxes,
+            auto_expand_glow=auto_expand_glow,
         )
-        reg = _make_region_from_full_mask(clean_im, full_mask, pad=48)
+        reg = _make_region_from_full_mask(clean_im, full_mask, pad=128, protected_boxes=pboxes)
         if reg is None or not np.any(reg.mask):
             return dict(
                 count=0,
@@ -3693,8 +3814,9 @@ def sfx_mask_page(key: str, n: int, d: dict = None):
 @app.post('/api/{key}/sfx-clean-all')
 def sfx_clean_all(key: str, d: dict = None):
     d = d or {}
-    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 10))
+    glow_px = _parse_glow_expand_px(d.get('glow_expand_px', 14))
     include_floating = bool(d.get('include_floating', False))
+    auto_expand_glow = bool(d.get('auto_expand_glow', True))
     with lock:
         pages, masks = load(key)
         cleaner = get_cleaner()
@@ -3707,17 +3829,28 @@ def sfx_clean_all(key: str, d: dict = None):
             if not hits:
                 page_counts.append(0)
                 continue
+            pboxes = protected_bubble_boxes(p.bubbles)
             full_mask = build_sfx_mask(
                 clean_im,
                 [h['box'] for h in hits],
                 glow_expand_px=glow_px,
-                protected_boxes=protected_bubble_boxes(p.bubbles),
+                protected_boxes=pboxes,
+                auto_expand_glow=auto_expand_glow,
             )
-            reg = _make_region_from_full_mask(clean_im, full_mask, pad=48)
+            reg = _make_region_from_full_mask(clean_im, full_mask, pad=128, protected_boxes=pboxes)
             if reg is None or not np.any(reg.mask):
                 page_counts.append(0)
                 continue
-            patches, _, _ = _clean_freehand_clusters(cleaner, clean_im, reg, method='lama', cancel=None)
+            patches, _, _ = _clean_freehand_clusters(
+                cleaner,
+                clean_im,
+                reg,
+                method='lama',
+                cancel=None,
+                auto_expand_glow=auto_expand_glow,
+                context_pad=128,
+                feather_px=5,
+            )
             for pt in patches:
                 pt['bubble_id'] = ''
                 p.clean_patches.append(pt)
@@ -4509,7 +4642,15 @@ def action(key: str, n: int, action: str, d: dict):
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
             patches, method, quality = _clean_freehand_clusters(
-                cleaner, sess['source'], reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel
+                cleaner,
+                sess['source'],
+                reg,
+                method=d.get('method', 'lama'),
+                color=d.get('color'),
+                cancel=cancel,
+                auto_expand_glow=bool(d.get('auto_expand_glow', True)),
+                context_pad=128,
+                feather_px=5,
             )
             sess['preview_patches'] = patches
             sess['preview_patch'] = patches[0] if len(patches) == 1 else None
@@ -4536,7 +4677,15 @@ def action(key: str, n: int, action: str, d: dict):
             else:
                 cleaner = get_cleaner()
                 patches, _, _ = _clean_freehand_clusters(
-                    cleaner, sess['source'], reg, method=d.get('method', 'lama'), color=d.get('color'), cancel=cancel
+                    cleaner,
+                    sess['source'],
+                    reg,
+                    method=d.get('method', 'lama'),
+                    color=d.get('color'),
+                    cancel=cancel,
+                    auto_expand_glow=bool(d.get('auto_expand_glow', True)),
+                    context_pad=128,
+                    feather_px=5,
                 )
             before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, '')
             for pt in patches:

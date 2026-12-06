@@ -262,7 +262,7 @@ class SfxCleanBrowserTests(unittest.TestCase):
                             # 2) Open dropdown, adjust glow slider -> persists in localStorage across reload
                             tab.locator('#sfxMenuBtn').click()
                             tab.locator('#sfxMenu').wait_for(state='visible')
-                            self.assertEqual(tab.locator('#sfxGlowVal').text_content(), '+10 px')
+                            self.assertEqual(tab.locator('#sfxGlowVal').text_content(), '+14 px')
                             self.assertFalse(tab.locator('#sfxIncludeFloating').is_checked())
 
                             tab.evaluate(

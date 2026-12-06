@@ -2822,7 +2822,8 @@ function measureRotatedInkShift(lines,ms,maxW,fontFamily,sz,lh,alignment,rotDeg)
 function measureTextInkOffset(text,fontFamily,fontSize,alignment='center',rotDeg=0){
  if(!text||!text.trim()||!fontSize)return {dx:0,dy:0};
  const rot=Number.isFinite(Number(rotDeg))?Number(rotDeg):0;
- const isReady=!fontFamily||!fontFamily.startsWith('studio')||readyFonts.has(fontFamily);
+ const primaryFamily=String(fontFamily||'').split(',')[0].trim().replace(/^["']|["']$/g,'');
+ const isReady=!primaryFamily||!primaryFamily.startsWith('studio')||readyFonts.has(primaryFamily);
  const cacheKey=fontFamily+'|'+fontSize+'|'+alignment+'|'+rot.toFixed(2)+'|'+text;
  if(isReady&&textMetricsCache.has(cacheKey))return textMetricsCache.get(cacheKey);
  const ctx=getMetricsCtx();
@@ -2964,14 +2965,15 @@ function applyTextPlacement(fillLabel,strokeLabel,glowLabel,b,rect,textMode){
  if(strokeLabel)strokeLabel.style.transform=tr;
  if(glowLabel)glowLabel.style.transform=tr;
 }
+const SYMBOL_FONT_FALLBACK="'Segoe UI Symbol', 'Arial Unicode MS', 'Noto Sans Symbols 2', sans-serif";
 function family(font){
- if(!font)return 'sans-serif';
+ if(!font)return SYMBOL_FONT_FALLBACK;
  if(!loadedFonts.has(font)){
   let name='studio'+loadedFonts.size;loadedFonts.set(font,name);
   let f=new FontFace(name,'url("/api/font/'+encodeURIComponent(font)+'")');
   f.load().then(face=>{document.fonts.add(face);readyFonts.add(name);textMetricsCache.clear();if(page())draw()}).catch(()=>{})
  }
- return loadedFonts.get(font)
+ return '"'+loadedFonts.get(font)+'", '+SYMBOL_FONT_FALLBACK;
 }
 function rgbToHexUpper(c){
  return '#'+(c||[0,0,0]).map(x=>Math.max(0,Math.min(255,Math.round(Number(x)||0))).toString(16).padStart(2,'0')).join('').toUpperCase();
@@ -3817,6 +3819,22 @@ function mountInspectorOnce(){
  $('thai').addEventListener('select',captureThaiSelection);
  $('thai').addEventListener('mouseup',captureThaiSelection);
  $('thai').addEventListener('keyup',captureThaiSelection);
+ form.querySelectorAll('.sym-btn').forEach(btnEl=>{
+  btnEl.addEventListener('mousedown',e=>e.preventDefault());
+  btnEl.addEventListener('click',()=>{
+   const sym=btnEl.dataset.sym||'';
+   const ta=$('thai');
+   if(!sym||!ta||!bubble())return;
+   const val=ta.value||'';
+   const start=typeof ta.selectionStart==='number'?ta.selectionStart:val.length;
+   const end=typeof ta.selectionEnd==='number'?ta.selectionEnd:start;
+   ta.value=val.slice(0,start)+sym+val.slice(end);
+   const nextPos=start+sym.length;
+   ta.focus();
+   try{ta.setSelectionRange(nextPos,nextPos)}catch{}
+   ta.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+ });
  $('clearColorSpansBtn').onclick=()=>clearBubbleColorSpans();
  $('source').oninput=()=>{const b=bubble();if(!b)return;b.text=$('source').value;queueEdit({text:b.text});sidebar()};
  $('pageFont').onclick=()=>run(async()=>{
@@ -5553,14 +5571,14 @@ function startFreehandClean(){
  return enterMaskModeInstant(true);
 }
 const SFX_GLOW_STORAGE_KEY='manhwa_sfx_glow_px';
-let sfxGlowPx=10, sfxIncludeFloating=false, sfxMenuOpen=false;
-function parseSfxGlowPx(raw,fallback=10){
+let sfxGlowPx=14, sfxIncludeFloating=false, sfxMenuOpen=false;
+function parseSfxGlowPx(raw,fallback=14){
  const num=Number(raw);
  if(!Number.isFinite(num))return fallback;
  return Math.max(0,Math.min(24,Math.round(num)));
 }
 function setSfxGlowPx(val,persist=true){
- sfxGlowPx=parseSfxGlowPx(val,10);
+ sfxGlowPx=parseSfxGlowPx(val,14);
  const rng=$('sfxGlowRange'), out=$('sfxGlowVal');
  if(rng)rng.value=String(sfxGlowPx);
  if(out)out.textContent='+'+sfxGlowPx+' px';
@@ -5610,7 +5628,7 @@ function toggleSfxMenu(){
 function initSfxControls(){
  let saved=null;
  try{saved=localStorage.getItem(SFX_GLOW_STORAGE_KEY)}catch{}
- setSfxGlowPx(saved!==null&&saved!==''?saved:10,false);
+ setSfxGlowPx(saved!==null&&saved!==''?saved:14,false);
  const rng=$('sfxGlowRange'), chk=$('sfxIncludeFloating');
  if(rng){
   rng.oninput=()=>setSfxGlowPx(rng.value,true);
@@ -5797,8 +5815,9 @@ async function applyMaskEdit(){
   if(!maskEdit||tok!==maskSessionToken)return;
   const methodVal=$('maskMethod').value;
   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
+  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:true;
   const payload=isFreehand
-   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal}
+   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal,auto_expand_glow:autoHalo}
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_apply',payload,{timeoutMs:90000});
   pages[pageIdx]=res.page;
@@ -5853,8 +5872,9 @@ async function previewMaskEdit(engine="lama"){
   if(!maskEdit||tok!==maskSessionToken)return;
   const methodVal=$('maskMethod').value;
   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
+  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:true;
   const payload=isFreehand
-   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal}
+   ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal,auto_expand_glow:autoHalo}
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_preview',payload,{timeoutMs:120000});
   hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;

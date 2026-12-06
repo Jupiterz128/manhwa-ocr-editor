@@ -152,6 +152,7 @@ def _apply_custom_fonts(folder,job,cancel=None):
             'color':list(t.get('color') or [0,0,0]),
             'alignment':str(t.get('alignment') or 'center'),
             'color_spans':list(t.get('color_spans') or []),
+            'font_spans':list(t.get('font_spans') or []),
             'cx':float(t['center'][0]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][0])+float(t['box'][2]))*0.5,
             'cy':float(t['center'][1]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][1])+float(t['box'][3]))*0.5,
         } for t in custom],
@@ -195,7 +196,7 @@ try {
     if (hasRot) lyr.rotate(-it.rot, AnchorPosition.MIDDLECENTER);
     lyr.textItem.font = target;
     lyr.textItem.size = new UnitValue(it.size * _ptScale, 'pt');
-    if (it.color_spans && it.color_spans.length) {
+    if ((it.color_spans && it.color_spans.length) || (it.font_spans && it.font_spans.length)) {
       applyTextColorSpans(_doc, lyr, it, false, it.size * _ptScale, target);
     }
     if (hasRot) lyr.rotate(it.rot, AnchorPosition.MIDDLECENTER);
@@ -396,9 +397,19 @@ def prepare_job(folder,image,page,include_text=True):
             upd_path=folder/'inpaint_updated.png'
             clean_im.convert('RGB').save(upd_path,compress_level=1)
             inpaint_replace_path=str(upd_path)
+        raw_crop=getattr(page,'psd_crop_rect',None)
+        psd_crop_rect=None
+        if isinstance(raw_crop,(list,tuple)) and len(raw_crop)==4:
+            try:
+                cx1,cy1,cx2,cy2=[int(round(float(v))) for v in raw_crop]
+                if cx1>=0 and cy1>=0 and cx2>cx1 and cy2>cy1:
+                    psd_crop_rect=[cx1,cy1,cx2,cy2]
+            except (TypeError,ValueError):
+                psd_crop_rect=None
         job={
             'background':'',
             'source_psd':str(staged_psd),
+            'psd_crop_rect':psd_crop_rect,
             'inpaint_layer_name':str(getattr(page,'inpaint_layer_name','') or ''),
             'inpaint_replace_path':inpaint_replace_path,
             'doc_width':int(image.width),
@@ -417,6 +428,7 @@ def prepare_job(folder,image,page,include_text=True):
         job={
             'background':str(folder/'background.png'),
             'source_psd':'',
+            'psd_crop_rect':None,
             'inpaint_layer_name':'',
             'inpaint_replace_path':'',
             'doc_width':int(image.width),
@@ -461,6 +473,20 @@ def prepare_job(folder,image,page,include_text=True):
             export_item=dict(layer,id=b.id,name=f'TEXT {index+1:03d} - {b.id}')
             box=export_item['box']
             export_item['center']=[(float(box[0])+float(box[2]))*0.5,(float(box[1])+float(box[3]))*0.5]
+            try:
+                from windows_text import compute_font_fallback_spans
+                f_choice=export_item.get('font_choice') or FONT_NAME
+                f_info=resolve_font(f_choice)
+                fb_spans=compute_font_fallback_spans(
+                    str(export_item.get('text') or ''),
+                    primary_path=f_info.path,
+                    primary_postscript=f_info.postscript,
+                    primary_cmap=f_info.cmap,
+                )
+                if fb_spans:
+                    export_item['font_spans']=fb_spans
+            except Exception:
+                pass
             job['texts'].append(export_item)
     return job
 

@@ -1,0 +1,503 @@
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw, ImageFilter
+from psd_tools import PSDImage
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bubble_cleaner as bc
+import photopea_export as ppa
+import photoshop_export as pe
+import psd_import
+import text_layout as tl
+import web_api as studio
+import windows_text as wt
+from manhwa_ocr import Bubble, Page
+from test_psd_roundtrip import _make_customer_psd
+
+
+def _make_cyan_glow_on_red_sfx_image(w=480, h=420):
+    """Create a realistic SFX scene: strong cyan Outer Glow halo on a vivid red background."""
+    bg_rgb = (210, 32, 42)
+    base = np.zeros((h, w, 3), dtype=np.float32)
+    base[:, :, 0] = bg_rgb[0]
+    base[:, :, 1] = bg_rgb[1]
+    base[:, :, 2] = bg_rgb[2]
+
+    # Sharp SFX strokes centered at (160..320, 160..240)
+    glyph_mask = Image.new('L', (w, h), 0)
+    dr = ImageDraw.Draw(glyph_mask)
+    dr.rectangle((185, 178, 295, 222), fill=255)
+    dr.line((172, 165, 308, 235), fill=255, width=16)
+
+    # Strong Outer Glow (radius ~14px cyan neon halo)
+    glow_blur = np.asarray(glyph_mask.filter(ImageFilter.GaussianBlur(radius=12)), dtype=np.float32) / 255.0
+    glow_alpha = np.clip(glow_blur * 1.45, 0.0, 0.95)
+    cyan = np.array([30.0, 240.0, 255.0], dtype=np.float32)
+    comp = base * (1.0 - glow_alpha[:, :, None]) + cyan[None, None, :] * glow_alpha[:, :, None]
+
+    # Crisp white-cyan core strokes on top
+    g_arr = (np.asarray(glyph_mask) > 128)
+    comp[g_arr] = np.array([245.0, 255.0, 255.0], dtype=np.float32)
+
+    img = Image.fromarray(np.clip(np.rint(comp), 0, 255).astype(np.uint8), mode='RGB')
+    return img, [160, 155, 320, 245], bg_rgb
+
+
+class SfxOuterGlowCleaningTests(unittest.TestCase):
+    def test_glow_halo_auto_expand_covers_neon_cyan_on_red_halo_and_ignores_clean_edges(self):
+        img, sfx_box, bg_rgb = _make_cyan_glow_on_red_sfx_image()
+        arr = np.asarray(img)
+
+        # 1) Tight mask around only the core glyph (leaving strong cyan halo outside!)
+        tight_mask = np.zeros((img.height, img.width), dtype=np.uint8)
+        tight_mask[174:226, 180:300] = 255
+        expanded = bc.expand_glow_halo_mask(img, tight_mask, min_expand_px=6, max_expand_px=14)
+        self.assertGreater(int(np.count_nonzero(expanded)), int(np.count_nonzero(tight_mask)) * 1.35)
+
+        # Every pixel outside `expanded` near the SFX should have much lower cyan contamination than outside `tight_mask`
+        ring_before = (cv2.dilate(tight_mask, np.ones((7, 7), np.uint8)) > 0) & (tight_mask == 0)
+        ring_after = (cv2.dilate(expanded, np.ones((7, 7), np.uint8)) > 0) & (expanded == 0)
+        cyan_before = float(np.mean(arr[ring_before, 2].astype(np.float32) - arr[ring_before, 0].astype(np.float32)))
+        cyan_after = float(np.mean(arr[ring_after, 2].astype(np.float32) - arr[ring_after, 0].astype(np.float32)))
+        self.assertLess(cyan_after, cyan_before - 40.0)
+
+        # 2) Clean sharp rectangle with ZERO glow halo -> expand_glow_halo_mask must NOT expand unnecessarily
+        clean_scene = Image.new('RGB', (300, 240), bg_rgb)
+        ImageDraw.Draw(clean_scene).rectangle((100, 80, 200, 140), fill=(255, 255, 255))
+        exact_mask = np.zeros((240, 300), dtype=np.uint8)
+        exact_mask[80:141, 100:201] = 255
+        unchanged = bc.expand_glow_halo_mask(clean_scene, exact_mask, min_expand_px=6, max_expand_px=14)
+        self.assertEqual(int(np.count_nonzero(unchanged)), int(np.count_nonzero(exact_mask)))
+
+    def test_build_sfx_mask_default_14px_and_lama_outer_glow_clean_leaves_no_halo(self):
+        img, sfx_box, bg_rgb = _make_cyan_glow_on_red_sfx_image()
+        # Default glow_expand_px=14 + auto_expand_glow=True
+        full_mask = bc.build_sfx_mask(img, [sfx_box])
+        arr = np.asarray(img)
+        outside = (full_mask == 0)
+        # All pixels outside the generated mask must be clean red (no cyan glow residual!)
+        max_blue_outside = int(arr[outside, 2].max())
+        self.assertLess(max_blue_outside, bg_rgb[2] + 22, f'Cyan glow leaked outside SFX mask: max_blue={max_blue_outside}')
+
+        # Verify _make_region_from_full_mask carries >= 128px context & 5px feather
+        reg = studio._make_region_from_full_mask(img, full_mask)
+        self.assertIsNotNone(reg)
+        self.assertGreaterEqual(reg.context_pad, 128)
+        self.assertGreaterEqual(reg.feather_px, 4)
+        self.assertLessEqual(reg.feather_px, 6)
+
+        # If real LaMa model weights exist on this machine, verify real LaMa cleans cyan-on-red with ZERO halo!
+        cleaner = bc.Cleaner()
+        status = cleaner.check_lama()
+        if status.get('ready'):
+            patches, chosen, _ = studio._clean_freehand_clusters(cleaner, img, reg, method='lama')
+            self.assertEqual(chosen, 'lama')
+            cleaned = bc.compose_page(img, patches)
+            c_arr = np.asarray(cleaned)
+            # Check entire SFX + halo zone [130..350, 125..275] is pure red with no cyan stain
+            roi = c_arr[125:275, 130:350].astype(np.float32)
+            diff_from_red = np.max(np.abs(roi - np.array(bg_rgb, dtype=np.float32)), axis=2)
+            self.assertLess(float(np.percentile(diff_from_red, 98)), 22.0,
+                            f'Glow stain remained after LaMa clean: p98 diff={float(np.percentile(diff_from_red, 98)):.1f}')
+        else:
+            # Verify feathering + 128px context_pad using deterministic stub predictor
+            seen_ctx = []
+
+            class _StubLama(bc.LamaModel):
+                def __init__(self):
+                    self.large = True
+                    self.device = 'cpu'
+                    self.fallback_reason = ''
+
+                def __call__(self, image, mask, context_pad=None):
+                    seen_ctx.append(context_pad)
+                    out = np.asarray(image.convert('RGB')).copy()
+                    out[np.asarray(mask) > 0] = np.array(bg_rgb, dtype=np.uint8)
+                    return Image.fromarray(out)
+
+            cleaner.lama = _StubLama()
+            patches, chosen, _ = studio._clean_freehand_clusters(cleaner, img, reg, method='lama')
+            self.assertEqual(chosen, 'lama')
+            self.assertEqual(seen_ctx, [128])
+            cleaned = bc.compose_page(img, patches)
+            c_arr = np.asarray(cleaned)
+            roi = c_arr[125:275, 130:350].astype(np.float32)
+            diff_from_red = np.max(np.abs(roi - np.array(bg_rgb, dtype=np.float32)), axis=2)
+            self.assertLess(float(np.percentile(diff_from_red, 98)), 20.0)
+
+
+class PsdRoundTripCropUnitTests(unittest.TestCase):
+    def test_psd_crop_rect_accumulates_persists_and_undoes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            src_psd = Path(tmp) / 'ep01.psd'
+            _make_customer_psd(src_psd, include_inpaint=True, inpaint_name='inpaint')
+            page = psd_import.import_psd_file(src_psd, Path(tmp) / 'imported')
+            self.assertEqual(page.psd_crop_rect, [])
+            key = 'psdcrop_u'
+            studio.save(key, 'ep01.psd', [page], {})
+
+            # Crop #1: [40, 30, 560, 450] (520x420)
+            res1 = studio.action(key, 0, 'crop', {'x1': 40, 'y1': 30, 'x2': 560, 'y2': 450})
+            self.assertEqual(res1['page']['width'], 520)
+            self.assertEqual(res1['page']['height'], 420)
+            self.assertEqual(res1['page']['psd_crop_rect'], [40, 30, 560, 450])
+
+            # Crop #2 (cumulative!): [20, 15, 420, 335] on 520x420 -> [60, 45, 460, 365] in original PSD coords!
+            res2 = studio.action(key, 0, 'crop', {'x1': 20, 'y1': 15, 'x2': 420, 'y2': 335})
+            self.assertEqual(res2['page']['width'], 400)
+            self.assertEqual(res2['page']['height'], 320)
+            self.assertEqual(res2['page']['psd_crop_rect'], [60, 45, 460, 365])
+
+            # Verify JSON project persistence preserves psd_crop_rect
+            jpath = Path(tmp) / 'proj.json'
+            studio.save_json_project(key, {'path': str(jpath)})
+            loaded_j, _, _, _ = studio._load_json_project_file(jpath)
+            self.assertEqual(loaded_j[0].psd_crop_rect, [60, 45, 460, 365])
+
+            # Verify prepare_job includes psd_crop_rect
+            pages_cur, _ = studio.load(key)
+            job = pe.prepare_job(Path(tmp) / 'job1', studio._page_original_image(pages_cur[0]), pages_cur[0])
+            self.assertEqual(job['psd_crop_rect'], [60, 45, 460, 365])
+            self.assertEqual(job['doc_width'], 400)
+            self.assertEqual(job['doc_height'], 320)
+
+            # Undo Crop #2 -> back to [40, 30, 560, 450]
+            u2 = studio.action(key, 0, 'crop_restore', {'snapshot_id': res2['before_id']})
+            self.assertEqual(u2['page']['width'], 520)
+            self.assertEqual(u2['page']['height'], 420)
+            self.assertEqual(u2['page']['psd_crop_rect'], [40, 30, 560, 450])
+
+            # Undo Crop #1 -> back to full 640x480 and empty psd_crop_rect
+            u1 = studio.action(key, 0, 'crop_restore', {'snapshot_id': res1['before_id']})
+            self.assertEqual(u1['page']['width'], 640)
+            self.assertEqual(u1['page']['height'], 480)
+            self.assertEqual(u1['page']['psd_crop_rect'], [])
+
+    def test_photoshop_jsx_and_photopea_export_contain_crop_command(self):
+        root = Path(__file__).resolve().parent.parent
+        jsx = (root / 'photoshop_export.jsx').read_text(encoding='utf-8')
+        ppa_src = (root / 'photopea_export.py').read_text(encoding='utf-8')
+        self.assertIn('job.psd_crop_rect', jsx)
+        self.assertIn('document.crop(', jsx)
+        self.assertIn("job.get('psd_crop_rect')", ppa_src)
+        self.assertIn('d.crop([x1,y1,x2,y2]);', ppa_src)
+
+
+class HeartSymbolAndFontFallbackUnitTests(unittest.TestCase):
+    def test_ui_symbol_buttons_and_font_fallback_contracts(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / 'web' / 'index.html').read_text(encoding='utf-8')
+        css = (root / 'web' / 'studio.css').read_text(encoding='utf-8')
+        js = (root / 'web' / 'studio.js').read_text(encoding='utf-8')
+        fx_jsx = (root / 'text_layer_fx.jsx').read_text(encoding='utf-8')
+
+        for sym in ('data-sym="♥"', 'data-sym="♡"', 'data-sym="♪"', 'data-sym="★"'):
+            self.assertIn(sym, html)
+        self.assertIn('Segoe UI Symbol', css)
+        self.assertIn('.sym-btn{', css)
+        self.assertIn("'Segoe UI Symbol', 'Arial Unicode MS', 'Noto Sans Symbols 2', sans-serif", js)
+        self.assertIn('data.font_spans', fx_jsx)
+
+    def test_export_jpg_renders_real_hearts_not_tofu_with_thai_font_and_fx(self):
+        # TH Sarabun New Bold has NO ♥ / ♡ glyphs — verify fallback renders real filled & outline hearts!
+        info = tl.resolve_font('TH Sarabun New Bold')
+        self.assertNotIn(ord('♥'), info.cmap)
+        self.assertNotIn(ord('♡'), info.cmap)
+
+        # Verify glyph fallback span calculation
+        text = 'รักนะ ♥ ♡'
+        fb_spans = wt.compute_font_fallback_spans(
+            text, primary_path=info.path, primary_postscript=info.postscript, primary_cmap=info.cmap
+        )
+        self.assertEqual(len(fb_spans), 2)
+        self.assertEqual((fb_spans[0]['start'], fb_spans[0]['end']), (6, 7))
+        self.assertEqual((fb_spans[1]['start'], fb_spans[1]['end']), (8, 9))
+        self.assertIn(fb_spans[0]['font'], ('SegoeUISymbol', 'ArialMT'))
+        self.assertEqual(fb_spans[1]['font'], 'SegoeUISymbol')
+
+        # Render individual ♥ and ♡ via TextRenderer with TH Sarabun New Bold
+        with wt.TextRenderer(48, info.path, info.family, info.weight, info.italic) as r:
+            solid_tile = r.render_rich(['♥'], base_color=(220, 20, 60))
+            outline_tile = r.render_rich(['♡'], base_color=(220, 20, 60))
+            # Compare against raw tofu box (U+FFFD / private use) to prove real glyphs were drawn
+            a_solid = np.asarray(solid_tile.getchannel('A'))
+            a_outline = np.asarray(outline_tile.getchannel('A'))
+            sh, sw = a_solid.shape
+            oh, ow = a_outline.shape
+            # Filled heart ♥ has solid center ink (255), outline heart ♡ has hollow center (0) and distinct stroke pixels
+            self.assertGreater(int(a_solid[sh // 2, sw // 2]), 200)
+            self.assertLess(int(a_outline[oh // 2, ow // 2]), 20)
+            self.assertGreater(int(np.count_nonzero(a_solid > 128)), int(np.count_nonzero(a_outline > 128)) * 1.8)
+
+        # Full Export JPG pipeline via render_page_for_jpg with Stroke + Outer Glow + inline color on ♥
+        with tempfile.TemporaryDirectory() as tmp:
+            bg_path = Path(tmp) / 'bg.png'
+            bg = Image.new('RGB', (500, 300), (255, 255, 255))
+            bg.save(bg_path)
+            b = Bubble(box=[40, 60, 460, 220], text='LOVE', translation='รักนะ ♥ ♡', score=0.99)
+            b.text_layer = tl.layout_text(bg, b, font_choice='TH Sarabun New Bold')
+            self.assertIn('♥', b.text_layer['text'])
+            self.assertIn('♡', b.text_layer['text'])
+            b.text_layer['text'] = 'รักนะ ♥ ♡'
+            b.text_layer['font_size'] = 44
+            b.text_layer['color'] = [15, 15, 15]
+            b.text_layer['color_spans'] = [{'start': 6, 'end': 7, 'color': '#ef4444'}]
+            b.text_layer['stroke'] = {'enabled': True, 'color': [255, 230, 0], 'size': 3, 'position': 'outside', 'opacity': 100, 'blend_mode': 'normal'}
+            page = Page(str(bg_path), [b])
+
+            jpg_im = studio.render_page_for_jpg(page, include_overlays=True)
+            jpg_arr = np.asarray(jpg_im)
+            # Red pixels from colored ♥ must appear on the rendered JPG!
+            red_px = int(np.count_nonzero((jpg_arr[:, :, 0] > 190) & (jpg_arr[:, :, 1] < 90) & (jpg_arr[:, :, 2] < 90)))
+            self.assertGreater(red_px, 150, f'Expected red ♥ pixels in Export JPG, got {red_px}')
+            # Yellow stroke pixels must also appear
+            yellow_px = int(np.count_nonzero((jpg_arr[:, :, 0] > 210) & (jpg_arr[:, :, 1] > 190) & (jpg_arr[:, :, 2] < 60)))
+            self.assertGreater(yellow_px, 200)
+
+            # Verify prepare_job attaches font_spans for PSD export
+            job = pe.prepare_job(Path(tmp) / 'psd_job', bg, page)
+            self.assertEqual(len(job['texts']), 1)
+            self.assertEqual(len(job['texts'][0].get('font_spans') or []), 2)
+            self.assertEqual(job['texts'][0]['font_spans'][0]['font'], 'SegoeUISymbol')
+
+
+@unittest.skipUnless(os.getenv('TEST_PHOTOPEA_LIVE') == '1', 'requires live Photopea')
+class LivePhotopeaCropAndHeartsTests(unittest.TestCase):
+    def test_live_photopea_psd_crop_roundtrip_and_hearts_txtt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            src_psd = Path(tmp) / 'customer.psd'
+            # Build a genuine Photopea-compatible customer PSD: hidden Background + visible inpaint + visible TypeLayer
+            w, h = 640, 480
+            orig_im = Image.new('RGB', (w, h), (180, 70, 70))
+            do = ImageDraw.Draw(orig_im)
+            do.ellipse((40, 30, 310, 210), fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+            do.rectangle((110, 95, 240, 145), fill=(20, 20, 20))
+            do.rectangle((480, 340, 620, 460), fill=(40, 200, 90))  # distinctive corner marker outside crop
+
+            clean_im = Image.new('RGB', (w, h), (90, 140, 190))
+            dc = ImageDraw.Draw(clean_im)
+            dc.ellipse((40, 30, 310, 210), fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+            dc.rectangle((340, 220, 470, 320), fill=(250, 210, 40))  # distinctive marker inside crop
+
+            from psd_tools.api.layers import PixelLayer
+            src_psd_obj = PSDImage.new('RGB', (w, h), color=(255, 255, 255))
+            bg_l = PixelLayer.frompil(orig_im, src_psd_obj, name='Background')
+            bg_l.visible = False
+            src_psd_obj.append(bg_l)
+            inp_l = PixelLayer.frompil(clean_im, src_psd_obj, name='inpaint')
+            inp_l.visible = True
+            src_psd_obj.append(inp_l)
+            src_psd_obj.save(str(src_psd))
+
+            page = psd_import.import_psd_file(src_psd, Path(tmp) / 'imported')
+            # Add a bubble with heart text inside the bubble at (80..270, 70..170)
+            b0 = Bubble(box=[80, 70, 270, 170], text='LOVE', translation='รักนะ ♥ ♡', score=0.99)
+            b0.text_layer = tl.layout_text(clean_im, b0, font_choice='TH Sarabun New Bold')
+            page.bubbles = [b0]
+            key = 'live_crop_hearts'
+            studio.save(key, 'customer.psd', [page], {})
+
+            # Put heart text + red inline color on ♥ in Bubble 1 before cropping
+            b0_id = page.bubbles[0].id
+            studio.action(key, 0, 'edit', {
+                'id': b0_id,
+                'translation': 'รักนะ ♥ ♡',
+                'font_choice': 'TH Sarabun New Bold',
+                'font_size': 32,
+                'color': [20, 20, 20],
+                'color_spans': [{'start': 6, 'end': 7, 'color': '#ee2244'}],
+            })
+
+            # Crop the PSD from 640x480 to [40, 30, 520, 390] -> 480x360!
+            r = studio.action(key, 0, 'crop', {'x1': 40, 'y1': 30, 'x2': 520, 'y2': 390})
+            self.assertTrue(r.get('cropped'))
+            pages_cropped, _ = studio.load(key)
+            p_crop = pages_cropped[0]
+            self.assertEqual(p_crop.psd_crop_rect, [40, 30, 520, 390])
+            expected_box = list(p_crop.bubbles[0].text_layer['box'])
+            expected_cx = (expected_box[0] + expected_box[2]) / 2.0
+            expected_cy = (expected_box[1] + expected_box[3]) / 2.0
+
+            out_psd_path = Path(tmp) / 'exported_cropped_hearts.psd'
+            report = ppa.export_psd_photopea(studio._page_original_image(p_crop), p_crop, out_psd_path)
+            self.assertTrue(report.get('ok'))
+            self.assertTrue(out_psd_path.is_file())
+            self.assertIn('seguisym.ttf', [fn.lower() for fn in report.get('loaded_fonts', [])])
+
+            # Inspect exported PSD via psd-tools
+            out_psd = PSDImage.open(str(out_psd_path))
+            # 1) Document dimensions MUST match exact cropped size 480x360!
+            self.assertEqual((out_psd.width, out_psd.height), (480, 360))
+
+            # 2) Hidden original 'Background' layer + visible 'inpaint' layer MUST both be cropped to 480x360!
+            layers_by_name = {l.name.strip().lower(): l for l in out_psd.descendants() if l.kind != 'group'}
+            self.assertIn('background', layers_by_name)
+            self.assertIn('inpaint', layers_by_name)
+            bg_lyr = layers_by_name['background']
+            inp_lyr = layers_by_name['inpaint']
+            self.assertFalse(bg_lyr.visible)
+            self.assertTrue(inp_lyr.visible)
+            self.assertEqual((bg_lyr.width, bg_lyr.height), (480, 360))
+            self.assertEqual((inp_lyr.width, inp_lyr.height), (480, 360))
+            self.assertEqual((bg_lyr.left, bg_lyr.top), (0, 0))
+            self.assertEqual((inp_lyr.left, inp_lyr.top), (0, 0))
+
+            # Verify cropped pixels of hidden Background layer match orig_im.crop((40,30,520,390))!
+            bg_pil = bg_lyr.topil().convert('RGB')
+            exp_bg_pil = orig_im.crop((40, 30, 520, 390)).convert('RGB')
+            bg_diff = float(np.mean(np.abs(np.asarray(bg_pil, dtype=np.float32) - np.asarray(exp_bg_pil, dtype=np.float32))))
+            self.assertLess(bg_diff, 4.0, f'Hidden Background pixels do not match cropped original: mean diff={bg_diff}')
+
+            # Verify cropped pixels of inpaint layer match clean_im.crop((40,30,520,390))!
+            inp_pil = inp_lyr.topil().convert('RGB')
+            exp_inp_pil = clean_im.crop((40, 30, 520, 390)).convert('RGB')
+            inp_diff = float(np.mean(np.abs(np.asarray(inp_pil, dtype=np.float32) - np.asarray(exp_inp_pil, dtype=np.float32))))
+            self.assertLess(inp_diff, 4.0, f'Inpaint pixels do not match cropped clean image: mean diff={inp_diff}')
+
+            # 3) Text Layer position matches cropped coordinates 1:1 AND Txtt switches font to SegoeUISymbol on ♥ / ♡!
+            type_layers = [l for l in out_psd.descendants() if l.kind == 'type']
+            self.assertGreaterEqual(len(type_layers), 1)
+            heart_tl = next(l for l in type_layers if '♥' in str(l.text))
+            tl_cx = (heart_tl.left + heart_tl.right) / 2.0
+            tl_cy = (heart_tl.top + heart_tl.bottom) / 2.0
+            self.assertAlmostEqual(tl_cx, expected_cx, delta=6.0)
+            self.assertAlmostEqual(tl_cy, expected_cy, delta=6.0)
+
+            ed = heart_tl.engine_dict
+            font_set = [str(f.get('Name', '')) for f in heart_tl.resource_dict.get('FontSet', [])]
+            self.assertTrue(any('THSarabunNew' in fn for fn in font_set), f'Primary font missing from FontSet: {font_set}')
+            self.assertTrue(any('SegoeUISymbol' in fn for fn in font_set), f'SegoeUISymbol missing from FontSet: {font_set}')
+
+            # Verify StyleRun assigns SegoeUISymbol to ♥ and ♡
+            run_lens = [int(v) for v in ed['StyleRun']['RunLengthArray']]
+            run_arr = ed['StyleRun']['RunArray']
+            raw_ed_text = ed['Editor']['Text']
+            full_str = str(getattr(raw_ed_text, 'value', raw_ed_text))
+            pos = 0
+            font_by_char = {}
+            for rlen, rdata in zip(run_lens, run_arr):
+                f_idx = int(rdata['StyleSheet']['StyleSheetData'].get('Font', 0))
+                f_name = font_set[f_idx] if 0 <= f_idx < len(font_set) else ''
+                for ci in range(pos, min(len(full_str), pos + rlen)):
+                    font_by_char[ci] = f_name
+                pos += rlen
+            idx_solid = full_str.index('♥')
+            idx_outline = full_str.index('♡')
+            self.assertIn('SegoeUISymbol', font_by_char.get(idx_solid, ''))
+            self.assertIn('SegoeUISymbol', font_by_char.get(idx_outline, ''))
+            self.assertIn('THSarabunNew', font_by_char.get(0, ''))
+
+            # Verify rendered Text Layer bitmap in PSD has red pixels for ♥ (not empty/tofu)
+            tl_rgba = heart_tl.topil().convert('RGBA')
+            tl_arr = np.asarray(tl_rgba)
+            red_heart_px = int(np.count_nonzero((tl_arr[:, :, 3] > 100) & (tl_arr[:, :, 0] > 180) & (tl_arr[:, :, 1] < 90)))
+            self.assertGreater(red_heart_px, 40, f'Expected rendered red ♥ pixels in PSD type layer, got {red_heart_px}')
+
+
+@unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium')
+class HeartButtonsBrowserTests(unittest.TestCase):
+    def test_quick_insert_symbol_buttons_and_responsive_1280x720(self):
+        import uvicorn
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            img_path = Path(tmp) / 'heart_page.png'
+            im = Image.new('RGB', (720, 900), (248, 250, 252))
+            ImageDraw.Draw(im).ellipse((120, 120, 480, 320), fill=(255, 255, 255), outline=(20, 20, 20), width=4)
+            im.save(img_path)
+
+            b = Bubble(box=[120, 120, 480, 320], text='LOVE', translation='รักนะ', score=0.99)
+            b.text_layer = tl.layout_text(im, b, font_choice='TH Sarabun New Bold')
+            key = 'heartbrowser'
+            studio.save(key, 'heart_page.png', [Page(str(img_path), [b])], {})
+
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+                server = uvicorn.Server(uvicorn.Config(studio.app, log_level='warning'))
+                thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]})
+                thread.start()
+                try:
+                    for _ in range(300):
+                        if server.started:
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(server.started)
+
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch(headless=True)
+                        ctx = browser.new_context(viewport={'width': 1280, 'height': 720})
+                        tab = ctx.new_page()
+                        errors = []
+                        tab.on('pageerror', lambda err: errors.append(str(err)))
+                        tab.add_init_script(f"localStorage.setItem('studio-project', '{key}');")
+                        tab.goto(f'http://127.0.0.1:{port}/', wait_until='networkidle')
+                        tab.locator('#thai').wait_for(state='visible', timeout=15000)
+
+                        # Verify symbol buttons fit cleanly inside #right panel at 1280x720 with no overflow!
+                        fit = tab.evaluate("""() => {
+                          const right = document.getElementById('right').getBoundingClientRect();
+                          const btns = Array.from(document.querySelectorAll('.sym-btn')).map(b => {
+                            const r = b.getBoundingClientRect();
+                            return { sym: b.dataset.sym, left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height };
+                          });
+                          return { rightEdge: right.right, leftEdge: right.left, btns };
+                        }""")
+                        self.assertEqual([x['sym'] for x in fit['btns']], ['♥', '♡', '♪', '★'])
+                        for x in fit['btns']:
+                            self.assertGreater(x['w'], 15)
+                            self.assertLessEqual(x['right'], fit['rightEdge'] + 1)
+                            self.assertGreaterEqual(x['left'], fit['leftEdge'] - 1)
+
+                        # Place cursor in middle of "รักนะ" (after "รัก" = index 3) and click ♥, then end and click ♡
+                        tab.evaluate("""() => {
+                          const ta = document.getElementById('thai');
+                          ta.focus();
+                          ta.setSelectionRange(3, 3);
+                        }""")
+                        tab.locator('.sym-btn[data-sym="♥"]').click()
+                        self.assertEqual(tab.locator('#thai').input_value(), 'รัก♥นะ')
+
+                        tab.evaluate("""() => {
+                          const ta = document.getElementById('thai');
+                          ta.focus();
+                          ta.setSelectionRange(ta.value.length, ta.value.length);
+                        }""")
+                        tab.locator('.sym-btn[data-sym="♡"]').click()
+                        self.assertEqual(tab.locator('#thai').input_value(), 'รัก♥นะ♡')
+
+                        # Verify canvas text box uses Segoe UI Symbol fallback in font-family
+                        tab.locator('#views button', has_text='Text').click()
+                        tab.wait_for_timeout(120)
+                        canvas_info = tab.evaluate(f"""() => {{
+                          const el = document.querySelector('.bubble[data-id="{b.id}"]');
+                          return {{
+                            ff: el ? el.style.fontFamily : '',
+                            txt: el ? el.querySelector('.txt-fill')?.textContent : '',
+                          }};
+                        }}""")
+                        self.assertIn('Segoe UI Symbol', canvas_info['ff'])
+                        self.assertEqual(canvas_info['txt'], 'รัก♥นะ♡')
+                        self.assertEqual(errors, [])
+                        browser.close()
+                finally:
+                    server.should_exit = True
+                    thread.join(timeout=5)
+
+
+if __name__ == '__main__':
+    unittest.main()

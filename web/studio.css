@@ -1,6 +1,6 @@
 :root{
  color-scheme:dark;
- font:13.5px Inter,"Noto Sans Thai","Segoe UI",sans-serif;
+ font:13.5px Inter,"Noto Sans Thai","Segoe UI","Segoe UI Symbol","Arial Unicode MS","Noto Sans Symbols 2",sans-serif;
  color:#f4f5f7;
  background:#08090A;
  --bg:#08090A;
@@ -715,4 +715,11 @@ body.brush-editing #overlay .handle,body.brush-editing #overlay .rot-zone{displa
 body.brush-editing #paint{z-index:2;pointer-events:none}
 body.brush-painting .float,body.brush-painting #brushBar{backdrop-filter:none;-webkit-backdrop-filter:none}
 #brushCursor.color-brush{border:1.5px solid #fff;box-shadow:0 0 0 1px #111,inset 0 0 0 2px var(--brush-ring-color,#ffffff)}
+.thai-field-head{gap:4px}
+.thai-head-tools{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;min-width:0}
+.sym-bar{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto}
+.sym-btn{width:22px;min-width:22px;height:20px;padding:0;display:inline-flex;align-items:center;justify-content:center;font:600 12px/1 "Segoe UI Symbol","Arial Unicode MS","Noto Sans Symbols 2",sans-serif;color:#e2e8f0;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.12);border-radius:4px;cursor:pointer;transition:background .12s,border-color .12s,color .12s}
+.sym-btn:hover{background:rgba(244,114,182,.2);border-color:rgba(244,114,182,.55);color:#FCE7F3}
+.sym-btn:active{transform:scale(.94)}
+#thai{font-family:Inter,"Noto Sans Thai","Segoe UI","Segoe UI Symbol","Arial Unicode MS","Noto Sans Symbols 2",sans-serif}
 #brushCursor{position:fixed;top:0;left:0;pointer-events:none;z-index:15;border:1px solid white;box-shadow:0 0 0 1px #111;border-radius:50%;will-change:transform;contain:layout style}body.mask-editing .float,body.mask-editing #cleanPanel,body.mask-painting .float,body.mask-painting #cleanPanel{backdrop-filter:none;-webkit-backdrop-filter:none}#viewport.painting,#viewport.painting *{cursor:none}#viewport.hand,#viewport.hand *{cursor:grab!important}#viewport.hand:active,#viewport.hand:active *,#viewport.hand.panning,#viewport.hand.panning *{cursor:grabbing!important}body.alt-dup-ready #overlay .bubble{cursor:copy!important}body.alt-dup-dragging,body.alt-dup-dragging *{cursor:copy!important}.bubble.dup-ghost{border:2.5px dashed var(--blue)!important;background:rgba(59,130,246,.14)!important;z-index:8!important;pointer-events:none!important}.multi-count-pill{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;background:rgba(59,130,246,.2);color:#93C5FD;border:1px solid rgba(59,130,246,.45)}.working::before{content:"";display:inline-block;width:12px;height:12px;margin-right:7px;border:2px solid #7779;border-top-color:white;border-radius:50%;animation:spinExport .7s linear infinite}@keyframes spinExport{to{transform:rotate(360deg)}}#exportStatus{display:block;color:#c1c4d0}.export-ok#exportStatus{color:#70ce9a}

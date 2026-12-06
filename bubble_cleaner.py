@@ -57,24 +57,30 @@ class LamaModel:
             torch.set_num_threads(max(1, min(4, torch.get_num_threads())))
             self.fallback_reason = 'หน่วยความจำ GPU ไม่พอ ใช้ LaMa บน CPU ที่ความละเอียดเดิม'
 
-    def __call__(self,image,mask):
-        try:return self._predict(image,mask)
+    def __call__(self,image,mask,context_pad=None):
+        try:return self._predict(image,mask,context_pad=context_pad)
         except self.torch.cuda.OutOfMemoryError:
             if self.device.type!='cuda':raise
             self.device=self.torch.device('cpu');self.model=self.model.to(self.device)
             self.torch.cuda.empty_cache()
             self.torch.set_num_threads(max(1,min(4,self.torch.get_num_threads())))
             self.fallback_reason='หน่วยความจำ GPU ไม่พอ ใช้ LaMa บน CPU ที่ความละเอียดเดิม'
-        return self._predict(image,mask)
+        return self._predict(image,mask,context_pad=context_pad)
 
-    def _predict(self,image,mask):
+    def _predict(self,image,mask,context_pad=None):
         full_rgb=np.asarray(image.convert('RGB'))
         full_mask=(np.asarray(mask)>0)
         if not np.any(full_mask):
             return Image.fromarray(full_rgb.copy())
         H,W=full_rgb.shape[:2]
         ys,xs=np.nonzero(full_mask)
-        ctx=96
+        mask_span=max(int(xs.max())-int(xs.min())+1,int(ys.max())-int(ys.min())+1)
+        if context_pad is not None and int(context_pad)>0:
+            ctx=max(96,int(context_pad))
+        elif mask_span>=40:
+            ctx=128
+        else:
+            ctx=96
         x0=max(0,int(xs.min())-ctx);y0=max(0,int(ys.min())-ctx)
         x1=min(W,int(xs.max())+1+ctx);y1=min(H,int(ys.max())+1+ctx)
         if x1-x0<48 and W>=48:
@@ -139,6 +145,8 @@ class CleanRegion:
     manual_frame: bool = False
     manual_edited: bool = False
     auto_limit: np.ndarray | None = None
+    context_pad: int = 0
+    feather_px: int = 0
 
 
 def bounded_box(box, size, pad=0):
@@ -856,6 +864,114 @@ def _blend_seam(arr, result, mask, safe, chosen):
     return np.clip(np.rint(result.astype(np.float32)+seam_diff*alpha[:,:,None]),0,255).astype(np.uint8)
 
 
+def _feather_lama_output(arr, result, mask, feather_px):
+    """Softly feather the outermost `feather_px` (4-6px) strictly inside `mask > 0`."""
+    fpx = max(0, min(16, int(round(feather_px))))
+    if fpx <= 0:
+        return result
+    bin_m = (mask > 0).astype(np.uint8)
+    if not np.any(bin_m):
+        return result
+    dist = cv2.distanceTransform(bin_m, cv2.DIST_L2, 5)
+    alpha = np.clip((dist - 0.5) / float(fpx), 0.0, 1.0)
+    alpha = np.where(bin_m > 0, alpha, 0.0).astype(np.float32)
+    blended = arr.astype(np.float32) * (1.0 - alpha[:, :, None]) + result.astype(np.float32) * alpha[:, :, None]
+    return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+
+def expand_glow_halo_mask(image, mask, *, safe=None, min_expand_px=6, max_expand_px=14):
+    """Auto-expand mask outward (+6..+14px) when a chroma/luminance Outer Glow halo hugs the mask rim."""
+    base = (np.asarray(mask) > 0)
+    if not np.any(base):
+        return (base.astype(np.uint8) * 255)
+    arr = np.asarray(image.convert('RGB')) if isinstance(image, Image.Image) else np.asarray(image)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return (base.astype(np.uint8) * 255)
+    arr = arr[:, :, :3]
+    h, w = base.shape[:2]
+    if arr.shape[0] != h or arr.shape[1] != w:
+        return (base.astype(np.uint8) * 255)
+    allowed = (np.asarray(safe) > 0) if safe is not None else np.ones((h, w), dtype=bool)
+    max_px = max(2, min(28, int(round(max_expand_px))))
+    min_px = max(1, min(max_px, int(round(min_expand_px))))
+
+    dist_out = cv2.distanceTransform((~base).astype(np.uint8), cv2.DIST_L2, 5)
+    inner_ring = (dist_out > 0.0) & (dist_out <= 6.0) & allowed
+    if np.count_nonzero(inner_ring) < 8:
+        return (base.astype(np.uint8) * 255)
+
+    ref_ring = (dist_out >= float(max_px + 6)) & (dist_out <= float(max_px + 30)) & allowed
+    if np.count_nonzero(ref_ring) < 24:
+        ref_ring = (dist_out >= float(max_px + 2)) & (dist_out <= float(max_px + 28)) & allowed
+    if np.count_nonzero(ref_ring) < 20:
+        ref_ring = (dist_out > float(max_px)) & allowed
+    if np.count_nonzero(ref_ring) < 16:
+        return (base.astype(np.uint8) * 255)
+
+    lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref_lab = lab[ref_ring]
+    ref_rgb = arr[ref_ring].astype(np.float32)
+    bg_lab = np.median(ref_lab, axis=0)
+    bg_rgb = np.median(ref_rgb, axis=0)
+
+    dL = np.abs(lab[:, :, 0] - bg_lab[0])
+    dC = np.hypot(lab[:, :, 1] - bg_lab[1], lab[:, :, 2] - bg_lab[2])
+    dRGB = np.max(np.abs(arr.astype(np.float32) - bg_rgb), axis=2)
+
+    bg_dL_p80 = float(np.percentile(dL[ref_ring], 80))
+    bg_dC_p80 = float(np.percentile(dC[ref_ring], 80))
+    bg_dRGB_p80 = float(np.percentile(dRGB[ref_ring], 80))
+
+    # On busy textured backgrounds, tighten threshold so unrelated artwork is not engulfed.
+    busy_bg = (bg_dRGB_p80 > 32.0) or (bg_dC_p80 > 20.0)
+    c_thresh = max(14.0 if busy_bg else 8.0, bg_dC_p80 * (1.85 if busy_bg else 1.45) + (8.0 if busy_bg else 4.0))
+    l_thresh = max(18.0 if busy_bg else 10.0, bg_dL_p80 * (1.85 if busy_bg else 1.45) + (9.0 if busy_bg else 5.0))
+    rgb_thresh = max(24.0 if busy_bg else 12.0, bg_dRGB_p80 * (1.85 if busy_bg else 1.45) + (10.0 if busy_bg else 5.0))
+
+    band = (dist_out > 0.0) & (dist_out <= float(max_px)) & allowed
+    halo_cand = band & ((dC >= c_thresh) | (dL >= l_thresh) | (dRGB >= rgb_thresh))
+    if not np.any(halo_cand & inner_ring):
+        return (base.astype(np.uint8) * 255)
+
+    # Keep only halo pixels directly connected to the existing mask.
+    combined = (base | halo_cand).astype(np.uint8)
+    num, labels, _, _ = cv2.connectedComponentsWithStats(combined)
+    connected = np.zeros((h, w), dtype=bool)
+    seed_labels = np.unique(labels[base])
+    for lbl in seed_labels:
+        if lbl > 0:
+            connected |= (labels == lbl)
+
+    halo_only = connected & (~base)
+    halo_px = int(np.count_nonzero(halo_only))
+    if halo_px < max(12, int(np.count_nonzero(inner_ring) * 0.10)):
+        return (base.astype(np.uint8) * 255)
+
+    # Dilate detected halo tail outward to swallow faint 1-8% Gaussian glow falloff.
+    tail_pad = max(3, min(6, min_px))
+    k_tail = 2 * tail_pad + 1
+    expanded_halo = cv2.dilate(
+        halo_only.astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_tail, k_tail)),
+    ) > 0
+    # Ensure at least min_expand_px outward wherever inner_ring carried glow.
+    inner_halo = halo_only & inner_ring
+    if np.any(inner_halo):
+        k_min = 2 * min_px + 1
+        min_ring = cv2.dilate(
+            inner_halo.astype(np.uint8) * 255,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_min, k_min)),
+        ) > 0
+        expanded_halo |= min_ring
+
+    out = base | (expanded_halo & (dist_out <= float(max_px + 2)) & allowed)
+    out_u8 = out.astype(np.uint8) * 255
+    out_u8 = cv2.morphologyEx(out_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    out_u8[~allowed] = 0
+    out_u8[base] = 255
+    return out_u8
+
+
 class Cleaner:
     def __init__(self):
         self.lama=None
@@ -895,12 +1011,14 @@ class Cleaner:
         self._lama_signature=signature;self._lama_status=status
         return dict(status)
 
-    def clean(self, region, method='auto', color=None, cancel=None):
+    def clean(self, region, method='auto', color=None, cancel=None, context_pad=None, feather_px=None):
         self.last_diagnostics={'requested_method':method,'boundary_found':bool(region.boundary_found)}
         if cancel and cancel.is_set():raise InterruptedError('หยุดคลีนแล้ว')
         arr=np.asarray(region.image.convert('RGB')).copy()
         mask=((region.mask>0)&(region.safe>0)).astype(np.uint8)*255
         if not np.any(mask):raise ValueError('ไม่มีมาสก์ตัวอักษร — อ่าน OCR ก่อนหรือระบายมาสก์ในหน้าคลีน')
+        eff_ctx=int(context_pad) if context_pad is not None else int(getattr(region,'context_pad',0) or 0)
+        eff_feather=int(feather_px) if feather_px is not None else int(getattr(region,'feather_px',0) or 0)
         sampled=None;variation=float('inf');surface=None;error=float('inf')
         trusted=background_samples(mask,region.safe)
         sample_px=int(np.count_nonzero(trusted))
@@ -964,7 +1082,10 @@ class Cleaner:
             check_span=active_span if isinstance(predictor,LamaModel) else max(region.image.size)
             if check_span>2048 and not getattr(predictor,'large',False):
                 raise ValueError('LaMa รองรับกรอบด้านยาวไม่เกิน 2048 px ในรุ่นนี้ กรุณาเลือกกรอบเล็กลง')
-            result=np.asarray(predictor(region.image,Image.fromarray(mask)).convert('RGB'))
+            if isinstance(predictor,LamaModel):
+                result=np.asarray(predictor(region.image,Image.fromarray(mask),context_pad=eff_ctx or None).convert('RGB'))
+            else:
+                result=np.asarray(predictor(region.image,Image.fromarray(mask)).convert('RGB'))
             self.last_diagnostics['lama_device']=str(getattr(predictor,'device','unknown'))
             self.last_diagnostics['lama_fallback']=getattr(predictor,'fallback_reason','')
             if arr.shape[0]<=result.shape[0]<=arr.shape[0]+7 and arr.shape[1]<=result.shape[1]<=arr.shape[1]+7:
@@ -973,7 +1094,10 @@ class Cleaner:
         else:
             raise ValueError('โหมดคลีนไม่ถูกต้อง')
         if cancel and cancel.is_set():raise InterruptedError('หยุดคลีนแล้ว')
-        result=_blend_seam(arr,result,mask,region.safe,chosen)
+        if chosen in ('lama','legacy_big_lama') and eff_feather>0:
+            result=_feather_lama_output(arr,result,mask,eff_feather)
+        else:
+            result=_blend_seam(arr,result,mask,region.safe,chosen)
         output=arr.copy();output[mask>0]=result[mask>0]
         return Image.fromarray(output),mask,chosen
 
@@ -1041,7 +1165,7 @@ def export_cleaned(original, patches, destination):
     with destination.open('xb') as stream:image.save(stream,format='PNG')
 
 
-def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None):
+def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=14, protected_boxes=None, auto_expand_glow=True):
     """Build a page-sized uint8 mask hugging SFX glyphs and dilated outward to cover Outer Glow."""
     w,h=image.size
     full_mask=np.zeros((h,w),dtype=np.uint8)
@@ -1059,7 +1183,7 @@ def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None)
         bw,bh=x1-x0,y1-y0
         if bw<4 or bh<4:
             continue
-        pad=max(24,glow_px+16)
+        pad=max(44,glow_px+36)
         rx0,ry0=max(0,x0-pad),max(0,y0-pad)
         rx1,ry1=min(w,x1+pad),min(h,y1+pad)
         crop=np.asarray(rgb_im.crop((rx0,ry0,rx1,ry1)))
@@ -1068,7 +1192,12 @@ def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None)
         lx0,ly0,lx1,ly1=x0-rx0,y0-ry0,x1-rx0,y1-ry0
         box_mask=np.zeros((rh,rw),dtype=np.uint8)
         box_mask[ly0:ly1,lx0:lx1]=255
-        ring=(cv2.dilate(box_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(15,15)))>0)&(box_mask==0)
+        # Sample background ring far enough out so wide neon glow doesn't corrupt bg_med.
+        ring_in=cv2.dilate(box_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(15,15)))>0
+        ring_out=cv2.dilate(box_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(39,39)))>0
+        ring=ring_out&(~ring_in)
+        if np.count_nonzero(ring)<32:
+            ring=ring_in&(box_mask==0)
         if np.count_nonzero(ring)<32:
             eroded=cv2.erode(box_mask,np.ones((5,5),np.uint8))
             ring=(box_mask>0)&(eroded==0)
@@ -1078,7 +1207,7 @@ def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None)
             bg_med=np.median(ring_pts,axis=0).astype(np.float32)
             bg_spread=float(np.percentile(np.max(np.abs(ring_pts.astype(np.float32)-bg_med),axis=1),80))
             d_col=np.max(np.abs(crop.astype(np.float32)-bg_med),axis=2)
-            fg_col=d_col>=max(28.0,bg_spread*1.25)
+            fg_col=d_col>=max(24.0,bg_spread*1.25)
         else:
             fg_col=np.zeros((rh,rw),dtype=bool)
         kw=max(15,min(35,(max(8,min(bw,bh))//3)*2+1))
@@ -1107,6 +1236,8 @@ def build_sfx_mask(image, sfx_boxes, *, glow_expand_px=10, protected_boxes=None)
             expanded=cv2.dilate(fg,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k)))
         else:
             expanded=fg
+        if auto_expand_glow and np.any(expanded):
+            expanded=expand_glow_halo_mask(crop,expanded,min_expand_px=6,max_expand_px=14)
         full_mask[ry0:ry1,rx0:rx1]=cv2.bitwise_or(full_mask[ry0:ry1,rx0:rx1],expanded)
     for pbox in (protected_boxes or ()):
         if not pbox or len(pbox)!=4:
