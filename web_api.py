@@ -698,6 +698,77 @@ def _valid_visual_center(vc):
     )
 
 
+def _valid_visual_center_for_box(vc, box):
+    if not _valid_visual_center(vc):
+        return False
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return True
+    try:
+        vals = [float(v) for v in box]
+    except (TypeError, ValueError):
+        return True
+    if not all(math.isfinite(v) for v in vals):
+        return True
+    bx0, bx1 = sorted((vals[0], vals[2]))
+    by0, by1 = sorted((vals[1], vals[3]))
+    bw, bh = bx1 - bx0, by1 - by0
+    if bw <= 0 or bh <= 0:
+        return False
+    cx, cy = float(vc[0]), float(vc[1])
+    if not (bx0 <= cx <= bx1 and by0 <= cy <= by1):
+        return False
+    geo_cx, geo_cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+    if abs(cx - geo_cx) > bw * 0.35 + 0.5 or abs(cy - geo_cy) > bh * 0.35 + 0.5:
+        return False
+    return True
+
+
+def _normalize_box_4(raw):
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        vals = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    x0, x1 = sorted((vals[0], vals[2]))
+    y0, y1 = sorted((vals[1], vals[3]))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return [x0, y0, x1, y1]
+
+
+def _normalize_summary_text_layer(b, norm_box, width: int, height: int):
+    tl = b.text_layer
+    if not isinstance(tl, dict) or not tl:
+        return tl
+    tbox = _normalize_box_4(tl.get('box'))
+    if tbox is None:
+        return tl
+    ed_box = _normalize_box_4(tl.get('editor_box'))
+    bb_box = _normalize_box_4(tl.get('bubble_box'))
+    tl_vc = tl.get('visual_center')
+    bad_vc = (tl_vc is not None) and (not _valid_visual_center_for_box(tl_vc, norm_box))
+    need_copy = (
+        ed_box is None
+        or bb_box is None
+        or bad_vc
+        or tl.get('box') != tbox
+    )
+    if not need_copy:
+        return tl
+    out = dict(tl)
+    out['box'] = tbox
+    if bb_box is None:
+        out['bubble_box'] = list(norm_box)
+    if ed_box is None:
+        out['editor_box'] = _default_editor_box(b, out, _SizeOnlyImage(width, height))
+    if bad_vc:
+        out.pop('visual_center', None)
+    return out
+
+
 def _vc_cache_key(img_sig, b):
     return (
         img_sig,
@@ -710,13 +781,13 @@ def _vc_cache_key(img_sig, b):
 def _cached_bubble_visual_center(page, b, img_sig=None):
     """Read-only lookup of a bubble's cached visual_center (< 0.01 ms, never loads images)."""
     vc = getattr(b, 'visual_center', None)
-    if _valid_visual_center(vc):
+    if _valid_visual_center_for_box(vc, getattr(b, 'box', None)):
         return [round(float(vc[0]), 2), round(float(vc[1]), 2)]
     if img_sig is not None:
         ck = _vc_cache_key(img_sig, b)
         with _cache_lock:
             hit = _VISUAL_CENTER_CACHE.get(ck)
-        if hit is not None:
+        if hit is not None and _valid_visual_center_for_box(hit, getattr(b, 'box', None)):
             return list(hit)
     return None
 
@@ -746,11 +817,11 @@ def _compute_page_visual_centers(page, bubble_ids=None, clean_img=None, *, force
             for b in targets:
                 ck = _vc_cache_key(img_sig, b)
                 hit = _VISUAL_CENTER_CACHE.get(ck) if img_sig is not None else None
-                if hit is not None:
+                if hit is not None and _valid_visual_center_for_box(hit, b.box):
                     val = list(hit)
                     b.visual_center = val
                     results[b.id] = val
-                elif _valid_visual_center(getattr(b, 'visual_center', None)) and id_filter is None:
+                elif _valid_visual_center_for_box(getattr(b, 'visual_center', None), b.box) and id_filter is None:
                     val = [round(float(b.visual_center[0]), 2), round(float(b.visual_center[1]), 2)]
                     results[b.id] = val
                 else:
@@ -882,12 +953,12 @@ def summary(page):
         bubbles=[
             {
                 'id': b.id,
-                'box': list(b.box),
+                'box': (_nb := (_normalize_box_4(b.box) or list(b.box))),
                 'text': b.text,
                 'translation': b.translation,
                 'score': b.score,
                 'frame_type': b.frame_type,
-                'text_layer': b.text_layer,
+                'text_layer': _normalize_summary_text_layer(b, _nb, width, height),
                 'font_choice': b.font_choice,
                 'visual_center': _cached_bubble_visual_center(page, b, img_sig=clean_sig),
             }

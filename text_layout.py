@@ -1470,7 +1470,7 @@ def fast_direct_layer(image,bubble,translation,font_choice=None,preferred_size=0
     box=_clamp_box_in_page([cx-pad_w/2.0,cy-pad_h/2.0,cx+pad_w/2.0,cy+pad_h/2.0],image.size)
     color=_sample_text_color(image,box)
     q=[list(p) for p in getattr(bubble,'quad',[])]
-    out={'text':'\n'.join(lines),'translation':raw_text,'box':box,'bubble_box':list(bubble.box),
+    out={'text':'\n'.join(lines),'translation':raw_text,'box':box,'bubble_box':[bx0,by0,bx1,by1],
          'bubble_quad':q,'font':info.postscript,'font_size':size,'color':color,'auto_leading':True,
          'alignment':'center','layout_version':'3.1','paragraph_style':'manga-centred',
          'boundary_found':True,'needs_review':False,**CHARACTER_STYLE}
@@ -1483,6 +1483,23 @@ def fast_direct_layer(image,bubble,translation,font_choice=None,preferred_size=0
     elif valid_quad(q) and abs(quad_angle(q))>=0.1:
         out['text_size']=[float(pad_w),float(pad_h)]
         _apply_angle_to_layer(image,out,quad_angle(q),custom_rot=None)
+    # Normalize editor_box in image pixel coordinates right at load time so Smart Guides & Shift+C
+    # share identical frame geometry with box / bubble_box before SmartStitch or Apply Font Preset.
+    tbox=out['box']
+    ecx=(float(tbox[0])+float(tbox[2]))*0.5
+    ecy=(float(tbox[1])+float(tbox[3]))*0.5
+    pad_x=max(16.0,float(size)*0.45)
+    pad_y=max(20.0,float(size)*0.65)
+    tw_e,th_e=out.get('text_size') or (float(tbox[2]-tbox[0]),float(tbox[3]-tbox[1]))
+    img_w=float(image.width);img_h=float(image.height)
+    full_w=min(img_w,max(float(bw),float(tw_e)+2.0*pad_x))
+    full_h=min(img_h,max(float(bh),float(th_e)+2.0*pad_y))
+    full_w=max(min(full_w,2.0*ecx,2.0*(img_w-ecx)),min(img_w,float(tw_e)))
+    full_h=max(min(full_h,2.0*ecy,2.0*(img_h-ecy)),min(img_h,float(th_e)))
+    ncx=min(max(ecx,full_w*0.5),img_w-full_w*0.5)
+    ncy=min(max(ecy,full_h*0.5),img_h-full_h*0.5)
+    out['editor_box']=[round(ncx-full_w*0.5,2),round(ncy-full_h*0.5,2),
+                       round(ncx+full_w*0.5,2),round(ncy+full_h*0.5,2)]
     return out
 
 
@@ -2020,23 +2037,28 @@ def _extract_clean_bubble_mask(clean_img, bubble_box, *, seg_mask=None, use_segm
             comp_u8 = ff_mask[1:-1, 1:-1]
             visited[fy:fy + fh, fx:fx + fw] |= comp_u8[fy:fy + fh, fx:fx + fw]
 
-            # Reject components that leak to any non-page-edge ROI border (open/floating bg).
+            # Leak guard: reject components that touch any non-page-edge ROI border,
+            # touch > 1 ROI side (even near page edges), or exceed 2.2x bubble_box area.
             touches_l = (fx <= 0)
             touches_r = (fx + fw >= rw)
             touches_t = (fy <= 0)
             touches_b = (fy + fh >= rh)
+            touched_edges = int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b)
             leaked_non_edge = (
                 (rbox[0] > 0 and touches_l)
                 or (rbox[2] < W and touches_r)
                 or (rbox[1] > 0 and touches_t)
                 or (rbox[3] < H and touches_b)
             )
-            if leaked_non_edge or (int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b) >= 3):
+            if leaked_non_edge or touched_edges > 1:
                 leaked_in_box += int(np.count_nonzero(comp_u8[ly0:ly1, lx0:lx1]))
                 if leaked_in_box >= int(box_pix_total * 0.85) and best is None:
                     return None
                 continue
-            if count > rw * rh * 0.85 or count > max(scaled_box_area * 5.0, rw * rh * 0.85):
+            if count > scaled_box_area * 2.2 or count > rw * rh * 0.85:
+                leaked_in_box += int(np.count_nonzero(comp_u8[ly0:ly1, lx0:lx1]))
+                if leaked_in_box >= int(box_pix_total * 0.85) and best is None:
+                    return None
                 continue
 
             # Operate strictly on the tight component bbox (+4px margin for perimeter ring check).
@@ -2051,6 +2073,8 @@ def _extract_clean_bubble_mask(clean_img, bubble_box, *, seg_mask=None, use_segm
             sub_filled = np.zeros_like(sub_comp)
             main_c = max(contours, key=cv2.contourArea)
             cv2.drawContours(sub_filled, [main_c], -1, 255, cv2.FILLED)
+            if int(np.count_nonzero(sub_filled)) > scaled_box_area * 2.2:
+                continue
 
             ox0 = max(lx0, cx0) - cx0
             oy0 = max(ly0, cy0) - cy0
@@ -2106,12 +2130,18 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
     distance-weighted centroid of the core (`dist >= 0.75 * max_dist`).
     For floating/borderless text, safely falls back to the geometric center of `bubble.box`.
     """
-    box = getattr(bubble, 'box', None) if not isinstance(bubble, dict) else bubble.get('box')
+    box = getattr(bubble, 'box', None) if not isinstance(bubble, dict) else (bubble.get('box') or bubble.get('bubble_box'))
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         return [0.0, 0.0]
-    bx0, by0, bx1, by1 = [float(v) for v in box]
-    fallback = [round((bx0 + bx1) / 2.0, 2), round((by0 + by1) / 2.0, 2)]
-    if clean_img is None or bx1 <= bx0 or by1 <= by0:
+    raw_vals = [float(v) for v in box]
+    if not all(np.isfinite(raw_vals)):
+        return [0.0, 0.0]
+    bx0, bx1 = sorted((raw_vals[0], raw_vals[2]))
+    by0, by1 = sorted((raw_vals[1], raw_vals[3]))
+    bw, bh = bx1 - bx0, by1 - by0
+    geo_cx, geo_cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+    fallback = [round(geo_cx, 2), round(geo_cy, 2)]
+    if clean_img is None or bw <= 0 or bh <= 0:
         return fallback
 
     frame_type = (
@@ -2130,6 +2160,7 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
     rbox = None
     mask = None
     sx_ratio = sy_ratio = 1.0
+    used_verified_region = False
     if interior_region is not None:
         ir_box, ir_safe, ir_found = interior_region
         if ir_found and ir_safe is not None and np.count_nonzero(ir_safe) >= 64:
@@ -2138,6 +2169,7 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
             if rw_m > 0 and rh_m > 0:
                 rbox = [int(ir_box[0]) + rx, int(ir_box[1]) + ry, int(ir_box[0]) + rx + rw_m, int(ir_box[1]) + ry + rh_m]
                 mask = m_u8[ry:ry + rh_m, rx:rx + rw_m]
+                used_verified_region = True
 
     if mask is None:
         extracted = _extract_clean_bubble_mask(
@@ -2152,6 +2184,11 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
 
     if mask is None or rbox is None or not np.any(mask):
         return fallback
+
+    if not used_verified_region:
+        mask_area_img = float(np.count_nonzero(mask)) / max(1e-6, sx_ratio * sy_ratio)
+        if mask_area_img > (bw * bh) * 2.2:
+            return fallback
 
     binary = (mask > 0).astype(np.uint8)
     distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
@@ -2204,6 +2241,13 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
         return fallback
     cx_abs = max(0.0, min(float(clean_img.width), rbox[0] + (cx_local + 0.5) / sx_ratio - 0.5))
     cy_abs = max(0.0, min(float(clean_img.height), rbox[1] + (cy_local + 0.5) / sy_ratio - 0.5))
+    # Unbreakable containment & drift guard for flood-fill / unverified extraction:
+    # never return a visual_center outside the bubble's own box or drifted > 35% of box size.
+    if not used_verified_region:
+        if not (bx0 <= cx_abs <= bx1 and by0 <= cy_abs <= by1):
+            return fallback
+        if abs(cx_abs - geo_cx) > bw * 0.35 or abs(cy_abs - geo_cy) > bh * 0.35:
+            return fallback
     return [round(cx_abs, 2), round(cy_abs, 2)]
 
 

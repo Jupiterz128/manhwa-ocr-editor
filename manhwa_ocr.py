@@ -2158,6 +2158,117 @@ class GoogleVisionOCR:
         return result
 
 
+def _normalize_mtp_tl_coords(tl, W, H):
+    """Normalize an external `.mtp` textLayer's `(x, y)` and `(boxWidth, boxHeight)` into image pixel coords."""
+    if not isinstance(tl, dict):
+        return None, None, None
+    pref_xy = None
+    bw_l = None
+    bh_l = None
+    has_xy = ('x' in tl and 'y' in tl and tl['x'] is not None and tl['y'] is not None)
+    raw_bw = tl.get('boxWidth')
+    raw_bh = tl.get('boxHeight')
+    try:
+        if raw_bw is not None and float(raw_bw) > 0 and np.isfinite(float(raw_bw)):
+            bw_l = float(raw_bw)
+    except (TypeError, ValueError):
+        bw_l = None
+    try:
+        if raw_bh is not None and float(raw_bh) > 0 and np.isfinite(float(raw_bh)):
+            bh_l = float(raw_bh)
+    except (TypeError, ValueError):
+        bh_l = None
+    if has_xy:
+        try:
+            tx, ty = float(tl['x']), float(tl['y'])
+            if np.isfinite(tx) and np.isfinite(ty):
+                is_unit = (
+                    W > 10 and H > 10
+                    and 0.0 <= tx <= 1.0 and 0.0 <= ty <= 1.0
+                    and (bw_l is None or bw_l <= 1.05)
+                    and (bh_l is None or bh_l <= 1.05)
+                )
+                if is_unit:
+                    tx *= float(W)
+                    ty *= float(H)
+                    if bw_l is not None:
+                        bw_l *= float(W)
+                    if bh_l is not None:
+                        bh_l *= float(H)
+                tx = max(0.0, min(float(W), tx))
+                ty = max(0.0, min(float(H), ty))
+                pref_xy = (tx, ty)
+        except (TypeError, ValueError):
+            pref_xy = None
+    return pref_xy, bw_l, bh_l
+
+
+def _normalize_mtp_box(raw_b, W, H, tl_center=None):
+    """Normalize an external `.mtp` box (polygon, [x0,y0,x1,y1], [x,y,w,h], normalized [0..1], or dict) into image pixel coords."""
+    q = []
+    if isinstance(raw_b, dict):
+        try:
+            if all(k in raw_b for k in ('x0', 'y0', 'x1', 'y1')):
+                vals = [float(raw_b['x0']), float(raw_b['y0']), float(raw_b['x1']), float(raw_b['y1'])]
+            elif all(k in raw_b for k in ('left', 'top', 'right', 'bottom')):
+                vals = [float(raw_b['left']), float(raw_b['top']), float(raw_b['right']), float(raw_b['bottom'])]
+            elif 'x' in raw_b and 'y' in raw_b and ('width' in raw_b or 'w' in raw_b) and ('height' in raw_b or 'h' in raw_b):
+                x0 = float(raw_b['x']); y0 = float(raw_b['y'])
+                bw = float(raw_b.get('width', raw_b.get('w', 0))); bh = float(raw_b.get('height', raw_b.get('h', 0)))
+                vals = [x0, y0, x0 + bw, y0 + bh]
+            else:
+                return None, []
+        except (TypeError, ValueError):
+            return None, []
+        if not all(np.isfinite(vals)):
+            return None, []
+        if W > 10 and H > 10 and all(0.0 <= v <= 1.05 for v in vals) and max(vals) <= 1.05:
+            vals = [vals[0] * W, vals[1] * H, vals[2] * W, vals[3] * H]
+        return clip_box(vals, W, H), []
+
+    if isinstance(raw_b, (list, tuple)) and len(raw_b) >= 3 and isinstance(raw_b[0], (list, tuple)):
+        try:
+            pts = [[float(pt[0]), float(pt[1])] for pt in raw_b]
+        except (TypeError, ValueError, IndexError):
+            return None, []
+        if not all(np.isfinite(c) for pt in pts for c in pt):
+            return None, []
+        xs = [pt[0] for pt in pts]; ys = [pt[1] for pt in pts]
+        if (W > 10 and H > 10 and min(xs) >= 0.0 and min(ys) >= 0.0
+                and max(xs) <= 1.05 and max(ys) <= 1.05 and (max(xs) - min(xs)) <= 1.05 and (max(ys) - min(ys)) <= 1.05):
+            pts = [[pt[0] * W, pt[1] * H] for pt in pts]
+        bbox = clip_box(polygon_box(pts), W, H)
+        if len(pts) == 4 and valid_quad(pts) and abs(quad_angle(pts)) >= 1.5:
+            q = pts
+        return bbox, q
+
+    if isinstance(raw_b, (list, tuple)) and len(raw_b) == 4:
+        try:
+            a, b, c, d = [float(v) for v in raw_b]
+        except (TypeError, ValueError):
+            return None, []
+        if not all(np.isfinite((a, b, c, d))):
+            return None, []
+        if W > 10 and H > 10 and all(0.0 <= v <= 1.05 for v in (a, b, c, d)) and max(a, b, c, d) <= 1.05:
+            if (c <= a or d <= b) and a + c <= 1.05 and b + d <= 1.05:
+                a, b, c, d = a * W, b * H, (a + c) * W, (b + d) * H
+            else:
+                a, b, c, d = a * W, b * H, c * W, d * H
+        elif c > 0 and d > 0 and (c <= a or d <= b):
+            use_xywh = False
+            if tl_center is not None:
+                d_xywh = np.hypot((a + c * 0.5) - tl_center[0], (b + d * 0.5) - tl_center[1])
+                d_xyxy = np.hypot(((a + c) * 0.5) - tl_center[0], ((b + d) * 0.5) - tl_center[1])
+                use_xywh = d_xywh < d_xyxy
+            elif a + c <= W + 4 and b + d <= H + 4:
+                use_xywh = True
+            if use_xywh:
+                c, d = a + c, b + d
+        return clip_box([a, b, c, d], W, H), []
+
+    return None, []
+
+
 def read_mtp(mtp_file, cancel, emit, extract_dir=None):
     from text_layout import FRAME_TYPE_LABELS,extract_frame_tag,fast_direct_layer,normalize_font_choice,resolve_font
     emit(('log',f'กำลังอ่านไฟล์ .mtp: {mtp_file.name}…'))
@@ -2226,21 +2337,28 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
         editor_layers={}
         mtp_id_to_bid={}
         for t_it in text_entries:
-            raw_b=t_it.get('box')
-            q=[]
-            if isinstance(raw_b,list) and len(raw_b)==4 and isinstance(raw_b[0],(list,tuple)):
-                bbox=clip_box(polygon_box(raw_b),W,H)
-                if valid_quad(raw_b) and abs(quad_angle(raw_b))>=1.5:
-                    q=[[float(pt[0]),float(pt[1])] for pt in raw_b]
-            elif isinstance(raw_b,list) and len(raw_b)==4:
-                bbox=clip_box(raw_b,W,H)
-            else:
-                continue
-            if area(bbox)<=16:continue
-
             tl=tl_by_id.get(str(t_it.get('targetLayerId','')))
+            pref_xy,tl_bw,tl_bh=_normalize_mtp_tl_coords(tl,W,H) if tl is not None else (None,None,None)
+            bbox,q=_normalize_mtp_box(t_it.get('box'),W,H,tl_center=pref_xy)
+            if bbox is None and t_it.get('patchRect') is not None:
+                bbox,q=_normalize_mtp_box(t_it.get('patchRect'),W,H,tl_center=pref_xy)
+            if bbox is None and pref_xy is not None:
+                bw_fb=max(24.0,tl_bw or 140.0);bh_fb=max(24.0,tl_bh or 80.0)
+                bbox=clip_box([pref_xy[0]-bw_fb/2.0,pref_xy[1]-bh_fb/2.0,pref_xy[0]+bw_fb/2.0,pref_xy[1]+bh_fb/2.0],W,H)
+                q=[]
+            if bbox is None or area(bbox)<=16:continue
+
             if tl is not None:
                 used_tl_ids.add(str(tl.get('id')))
+                # If external .mtp moved textLayer center outside the raw OCR/tsData box, reconcile
+                # bubble.box around textLayer center so Smart Guides & Shift+C share the same frame.
+                if pref_xy is not None:
+                    bw_cur=max(1.0,float(bbox[2]-bbox[0]));bh_cur=max(1.0,float(bbox[3]-bbox[1]))
+                    tol_x=max(12.0,bw_cur*0.20);tol_y=max(12.0,bh_cur*0.20)
+                    if not (bbox[0]-tol_x<=pref_xy[0]<=bbox[2]+tol_x and bbox[1]-tol_y<=pref_xy[1]<=bbox[3]+tol_y):
+                        nw=max(24.0,tl_bw or bw_cur);nh=max(24.0,tl_bh or bh_cur)
+                        bbox=clip_box([pref_xy[0]-nw/2.0,pref_xy[1]-nh/2.0,pref_xy[0]+nw/2.0,pref_xy[1]+nh/2.0],W,H)
+                        q=[]
             src_txt=str(t_it.get('originalText') or t_it.get('text') or '').strip()
             trn_txt=str(t_it.get('translation') or (tl.get('text') if tl else '') or '').strip()
             ft_raw=str(t_it.get('fontType') or (tl.get('fontType') if tl else '') or 'normal').lower()
@@ -2264,7 +2382,6 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             )
             if tl is not None:
                 pref_sz=int(round(float(tl.get('fontSize') or tl.get('size') or 0)))
-                pref_xy=(float(tl['x']),float(tl['y'])) if ('x' in tl and 'y' in tl) else None
                 raw_rot=float(tl.get('rot') or 0.0)
                 pref_rot=raw_rot if abs(raw_rot)>=0.2 else None
                 if isinstance(tl.get('studioTextLayer'),dict):editor_layers[b_obj.id]=tl['studioTextLayer']
@@ -2280,9 +2397,10 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             if tid in used_tl_ids:continue
             trn_txt=str(tl.get('text') or '').strip()
             if not trn_txt:continue
-            cx=float(tl.get('x',W/2.0));cy=float(tl.get('y',H/2.0))
-            bw_l=max(24.0,float(tl.get('boxWidth') or 140.0))
-            bh_l=max(24.0,float(tl.get('boxHeight') or 80.0))
+            tl_xy,tl_bw,tl_bh=_normalize_mtp_tl_coords(tl,W,H)
+            cx,cy=tl_xy if tl_xy is not None else (W/2.0,H/2.0)
+            bw_l=max(24.0,tl_bw or 140.0)
+            bh_l=max(24.0,tl_bh or 80.0)
             bbox=clip_box([cx-bw_l/2.0,cy-bh_l/2.0,cx+bw_l/2.0,cy+bh_l/2.0],W,H)
             if area(bbox)<=16:continue
             ft_raw=str(tl.get('fontType') or 'normal').lower()
@@ -2355,7 +2473,21 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                     if saved:
                         from text_layout import validate_layer
                         validate_layer(saved)
-                        b_obj.text_layer=dict(saved,bubble_box=list(b_obj.box),bubble_quad=b_obj.quad)
+                        fallback_ed=b_obj.text_layer.get('editor_box')
+                        merged_saved=dict(saved,bubble_box=list(b_obj.box),bubble_quad=b_obj.quad)
+                        if not (isinstance(merged_saved.get('editor_box'),list) and len(merged_saved['editor_box'])==4):
+                            if fallback_ed:
+                                merged_saved['editor_box']=list(fallback_ed)
+                        saved_vc=merged_saved.get('visual_center')
+                        if isinstance(saved_vc,(list,tuple)) and len(saved_vc)==2:
+                            try:
+                                vcx,vcy=float(saved_vc[0]),float(saved_vc[1])
+                                bx0_s,by0_s,bx1_s,by1_s=[float(v) for v in b_obj.box]
+                                if not (np.isfinite(vcx) and np.isfinite(vcy) and bx0_s<=vcx<=bx1_s and by0_s<=vcy<=by1_s):
+                                    merged_saved.pop('visual_center',None)
+                            except (TypeError,ValueError):
+                                merged_saved.pop('visual_center',None)
+                        b_obj.text_layer=merged_saved
                         b_obj.custom_size=int(saved.get('custom_size',0))
                         b_obj.custom_rotation=saved.get('custom_rotation')
                         b_obj.custom_width=int(saved.get('custom_width',0))
@@ -2596,6 +2728,7 @@ def stitch_pages(src_pages, src_drafts, rough_height, width_mode, custom_width, 
             if getattr(b,'text_offset',[]) and len(b.text_offset)==2:
                 nb.text_offset=[round(b.text_offset[0]*sx,2),round(b.text_offset[1]*sy,2)]
             nb.text_layer={}
+            nb.visual_center=[]
             global_bubbles.append((nb,old_layer,sx,sy,y_cursor))
             protected_spans.append((nb.box[1]-4,nb.box[3]+4))
 
