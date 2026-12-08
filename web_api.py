@@ -48,6 +48,7 @@ from text_layout import (
     detect_and_parse_translations,
     detect_sfx_boxes,
     export_source_script,
+    fast_wrap_existing_text,
     layout_text,
     load_custom_fonts,
     load_font_presets,
@@ -58,6 +59,7 @@ from text_layout import (
     resolve_font,
     save_font_presets,
     validate_layer,
+    warmup_thai_tokenizer,
 )
 from text_style_sampler import effects, normalize_color_spans, remap_color_spans, sample_style
 from windows_text import (
@@ -300,18 +302,118 @@ _BASE_IMAGE_CACHE: dict[tuple[str, int, int], Image.Image] = {}
 _MAX_BASE_IMAGE_CACHE = 4
 _IMAGE_BYTES_CACHE: dict[tuple, bytes] = {}
 _MAX_IMAGE_BYTES_CACHE = 8
+_INTERIOR_REGION_CACHE: dict[tuple, tuple] = {}
+_MAX_INTERIOR_REGION_CACHE = 128
+_INITIALIZED_SQLITE_DBS: set[str] = set()
+_THAI_WARMUP_STARTED = False
+
+
+def _ensure_thai_warmup():
+    global _THAI_WARMUP_STARTED
+    if _THAI_WARMUP_STARTED:
+        return
+    _THAI_WARMUP_STARTED = True
+    t = threading.Timer(0.6, warmup_thai_tokenizer)
+    t.daemon = True
+    t.name = 'pythainlp-warmup'
+    t.start()
+
+
+def _fast_copy_dict(d):
+    if not isinstance(d, dict) or not d:
+        return {} if isinstance(d, dict) else d
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, list):
+            if v and isinstance(v[0], (dict, list)):
+                out[k] = [dict(x) if isinstance(x, dict) else (list(x) if isinstance(x, list) else x) for x in v]
+            else:
+                out[k] = list(v)
+        elif isinstance(v, dict):
+            out[k] = _fast_copy_dict(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _clone_bubble(b):
+    b_copy = copy.copy(b)
+    b_copy.box = list(b.box) if b.box else []
+    b_copy.lines = [copy.copy(ln) if not isinstance(ln, dict) else dict(ln) for ln in b.lines] if b.lines else []
+    b_copy.candidates = list(b.candidates) if b.candidates else []
+    b_copy.text_layer = _fast_copy_dict(b.text_layer) if b.text_layer else {}
+    b_copy.quad = [list(pt) if isinstance(pt, (list, tuple)) else pt for pt in b.quad] if b.quad else []
+    b_copy.text_offset = list(b.text_offset) if b.text_offset else []
+    b_copy.visual_center = list(b.visual_center) if b.visual_center else []
+    return b_copy
+
+
+def _line_to_dict(ln):
+    if isinstance(ln, dict):
+        return ln
+    return {
+        'text': ln.text,
+        'box': ln.box,
+        'score': ln.score,
+        'engine': ln.engine,
+        'quad': ln.quad,
+    }
+
+
+def _bubble_to_dict(b):
+    return {
+        'box': b.box,
+        'text': b.text,
+        'translation': b.translation,
+        'lines': [_line_to_dict(ln) for ln in b.lines] if b.lines else [],
+        'score': b.score,
+        'engine': b.engine,
+        'candidates': b.candidates,
+        'reviewed': b.reviewed,
+        'id': b.id,
+        'text_layer': b.text_layer,
+        'quad': b.quad,
+        'font_choice': b.font_choice,
+        'custom_size': b.custom_size,
+        'custom_width': b.custom_width,
+        'text_offset': b.text_offset,
+        'frame_type': b.frame_type,
+        'custom_rotation': b.custom_rotation,
+        'detector_class': b.detector_class,
+        'frame_type_locked': b.frame_type_locked,
+        'detected_frame_type': b.detected_frame_type,
+        'manual_font': b.manual_font,
+        'visual_center': b.visual_center,
+    }
+
+
+def _page_to_dict(p):
+    return {
+        'path': p.path,
+        'bubbles': [_bubble_to_dict(b) for b in p.bubbles] if p.bubbles else [],
+        'error': p.error,
+        'processed': p.processed,
+        'id': p.id,
+        'clean_patches': p.clean_patches,
+        'clean_path': p.clean_path,
+        'source_psd_path': p.source_psd_path,
+        'inpaint_layer_name': p.inpaint_layer_name,
+        'inpaint_base_hash': p.inpaint_base_hash,
+        'image_overlays': p.image_overlays,
+        'psd_crop_rect': p.psd_crop_rect,
+    }
 
 
 def _db_file_sig():
     db_path = ROOT / 'projects.sqlite3'
     wal_path = ROOT / 'projects.sqlite3-wal'
     try:
-        st = db_path.stat()
+        st = os.stat(db_path)
         s1 = (st.st_mtime_ns, st.st_size)
     except OSError:
         s1 = (0, 0)
     try:
-        st2 = wal_path.stat()
+        st2 = os.stat(wal_path)
         s2 = (st2.st_mtime_ns, st2.st_size)
     except OSError:
         s2 = (0, 0)
@@ -322,22 +424,24 @@ def _file_sig(path_str: str):
     if not path_str:
         return ('', 0, 0)
     try:
-        p = Path(path_str).resolve()
-        st = p.stat()
-        return (str(p), st.st_mtime_ns, st.st_size)
+        abs_p = os.path.abspath(path_str)
+        st = os.stat(abs_p)
+        return (os.path.normcase(abs_p), st.st_mtime_ns, st.st_size)
     except OSError:
         return (str(path_str), 0, 0)
 
 
+def _clone_single_page(p):
+    p_copy = copy.copy(p)
+    p_copy.bubbles = [_clone_bubble(b) for b in p.bubbles]
+    p_copy.clean_patches = [dict(pt) for pt in p.clean_patches]
+    p_copy.image_overlays = [dict(ov) for ov in (getattr(p, 'image_overlays', None) or [])]
+    p_copy.psd_crop_rect = list(p.psd_crop_rect) if getattr(p, 'psd_crop_rect', None) else []
+    return p_copy
+
+
 def _clone_pages(pages):
-    out = []
-    for p in pages:
-        p_copy = copy.copy(p)
-        p_copy.bubbles = [copy.deepcopy(b) for b in p.bubbles]
-        p_copy.clean_patches = [dict(pt) for pt in p.clean_patches]
-        p_copy.image_overlays = [dict(ov) for ov in (getattr(p, 'image_overlays', None) or [])]
-        out.append(p_copy)
-    return out
+    return [_clone_single_page(p) for p in pages]
 
 
 def _clone_masks(masks):
@@ -345,7 +449,7 @@ def _clone_masks(masks):
 
 
 def _project_cache_get(key: str):
-    ck = (str(ROOT.resolve()), str(key))
+    ck = (os.path.normcase(os.path.abspath(str(ROOT))), str(key))
     sig = _db_file_sig()
     with _cache_lock:
         ent = _PROJECT_CACHE.get(ck)
@@ -356,16 +460,27 @@ def _project_cache_get(key: str):
     return None
 
 
-def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pages, masks):
-    ck = (str(ROOT.resolve()), str(key))
+def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pages, masks, page_jsons=None, dirty_page_idx=None, prev_cached=None):
+    ck = (os.path.normcase(os.path.abspath(str(ROOT))), str(key))
     sig = _db_file_sig()
+    if (
+        dirty_page_idx is not None
+        and prev_cached is not None
+        and len(prev_cached.get('pages') or ()) == len(pages)
+        and 0 <= dirty_page_idx < len(pages)
+    ):
+        cached_pages = list(prev_cached['pages'])
+        cached_pages[dirty_page_idx] = _clone_single_page(pages[dirty_page_idx])
+    else:
+        cached_pages = _clone_pages(pages)
     ent = dict(
         sig=sig,
         name=name,
         json_path=json_path,
         font_preset=font_preset,
-        pages=_clone_pages(pages),
+        pages=cached_pages,
         masks=_clone_masks(masks),
+        page_jsons=list(page_jsons) if page_jsons is not None else None,
     )
     with _cache_lock:
         _PROJECT_CACHE.pop(ck, None)
@@ -375,20 +490,27 @@ def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pa
 
 
 def store():
-    ROOT.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(ROOT / 'projects.sqlite3', timeout=15.0)
+    db_path = ROOT / 'projects.sqlite3'
+    db_key = os.path.normcase(os.path.abspath(str(db_path)))
+    is_init = (db_key in _INITIALIZED_SQLITE_DBS) and db_path.is_file()
+    if not is_init:
+        ROOT.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(db_path, timeout=15.0)
     try:
-        db.execute('PRAGMA journal_mode=WAL')
         db.execute('PRAGMA synchronous=NORMAL')
+        if not is_init:
+            db.execute('PRAGMA journal_mode=WAL')
     except sqlite3.DatabaseError:
         pass
-    db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT,updated_at REAL DEFAULT 0)')
-    try:
-        cols = {r[1] for r in db.execute('PRAGMA table_info(projects)').fetchall()}
-        if 'updated_at' not in cols:
-            db.execute('ALTER TABLE projects ADD COLUMN updated_at REAL DEFAULT 0')
-    except sqlite3.DatabaseError:
-        pass
+    if not is_init:
+        db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT,updated_at REAL DEFAULT 0)')
+        try:
+            cols = {r[1] for r in db.execute('PRAGMA table_info(projects)').fetchall()}
+            if 'updated_at' not in cols:
+                db.execute('ALTER TABLE projects ADD COLUMN updated_at REAL DEFAULT 0')
+        except sqlite3.DatabaseError:
+            pass
+        _INITIALIZED_SQLITE_DBS.add(db_key)
     return db
 
 
@@ -508,23 +630,29 @@ def resolve_preset_font(preset_name, frame_type='normal'):
     return info.choice, info.postscript
 
 
-def save(key, name, pages, masks, json_path=None, font_preset=None):
+def save(key, name, pages, masks, json_path=None, font_preset=None, dirty_page_idx=None):
     cached = _project_cache_get(key)
     if json_path is None:
         json_path = cached['json_path'] if cached is not None else project_json_path(key)
     if font_preset is None:
         font_preset = (cached['font_preset'] if (cached is not None and cached.get('font_preset')) else project_font_preset(key))
     eff_name = name or (cached['name'] if cached is not None else '')
-    state = json.dumps(
-        dict(
-            pages=[asdict(p) for p in pages],
-            masks=masks,
-            json_path=str(json_path or ''),
-            font_preset=str(font_preset or default_preset_name()),
-        ),
-        ensure_ascii=False,
-        separators=(',', ':'),
-    )
+    eff_preset = str(font_preset or default_preset_name())
+    cached_pjs = cached.get('page_jsons') if cached is not None else None
+    if (
+        dirty_page_idx is not None
+        and cached_pjs is not None
+        and len(cached_pjs) == len(pages)
+        and 0 <= dirty_page_idx < len(pages)
+    ):
+        page_jsons = list(cached_pjs)
+        page_jsons[dirty_page_idx] = json.dumps(_page_to_dict(pages[dirty_page_idx]), ensure_ascii=False, separators=(',', ':'))
+    else:
+        page_jsons = [json.dumps(_page_to_dict(p), ensure_ascii=False, separators=(',', ':')) for p in pages]
+    masks_json = json.dumps(masks, ensure_ascii=False, separators=(',', ':'))
+    jpath_json = json.dumps(str(json_path or ''), ensure_ascii=False)
+    preset_json = json.dumps(eff_preset, ensure_ascii=False)
+    state = '{"pages":[' + ','.join(page_jsons) + '],"masks":' + masks_json + ',"json_path":' + jpath_json + ',"font_preset":' + preset_json + '}'
     ts = float(now_ts())
     with closing(store()) as db, db:
         db.execute(
@@ -535,7 +663,7 @@ def save(key, name, pages, masks, json_path=None, font_preset=None):
         if not eff_name:
             row = db.execute('SELECT name FROM projects WHERE id=?', (key,)).fetchone()
             eff_name = row[0] if row and row[0] else 'manhwa'
-    _project_cache_put(key, eff_name, str(json_path or ''), str(font_preset or default_preset_name()), pages, masks)
+    _project_cache_put(key, eff_name, str(json_path or ''), eff_preset, pages, masks, page_jsons=page_jsons, dirty_page_idx=dirty_page_idx, prev_cached=cached)
 
 
 def _load_json_project_file(json_file: Path):
@@ -566,17 +694,17 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
     records = []
     for p in pages:
-        rec = asdict(p)
+        rec = _page_to_dict(p)
         rec['clean_drafts'] = {
             b.id: masks[b.id]
             for b in p.bubbles
             if b.id in masks and isinstance(masks[b.id], dict) and 'image' in masks[b.id]
         }
-        rec['path'] = str(Path(p.path).resolve())
+        rec['path'] = os.path.abspath(p.path)
         if getattr(p, 'clean_path', ''):
-            rec['clean_path'] = str(Path(p.clean_path).resolve())
+            rec['clean_path'] = os.path.abspath(p.clean_path)
         if getattr(p, 'source_psd_path', ''):
-            rec['source_psd_path'] = str(Path(p.source_psd_path).resolve())
+            rec['source_psd_path'] = os.path.abspath(p.source_psd_path)
         norm_ovs = []
         for raw_ov in (getattr(p, 'image_overlays', None) or []):
             nv = core.normalize_image_overlay(raw_ov)
@@ -603,36 +731,73 @@ def _write_json_project_file(dest: Path, pages, masks, title, font_preset=None):
     return dest.resolve()
 
 
-def _load_cached_pil_image(path_str: str) -> Image.Image:
+def _load_cached_pil_image_ro(path_str: str) -> Image.Image:
     sig = _file_sig(path_str)
     with _cache_lock:
         hit = _BASE_IMAGE_CACHE.get(sig)
         if hit is not None:
             _BASE_IMAGE_CACHE[sig] = _BASE_IMAGE_CACHE.pop(sig)
-            return hit.copy()
+            return hit
     im = core.load_image(path_str)
     with _cache_lock:
         _BASE_IMAGE_CACHE.pop(sig, None)
         _BASE_IMAGE_CACHE[sig] = im
         while len(_BASE_IMAGE_CACHE) > _MAX_BASE_IMAGE_CACHE:
             _BASE_IMAGE_CACHE.pop(next(iter(_BASE_IMAGE_CACHE)))
-    return im.copy()
+    return im
+
+
+def _load_cached_pil_image(path_str: str) -> Image.Image:
+    return _load_cached_pil_image_ro(path_str).copy()
+
+
+def _page_original_image_ro(page):
+    return _load_cached_pil_image_ro(page.path)
 
 
 def _page_original_image(page):
     return _load_cached_pil_image(page.path)
 
 
-def _page_clean_base_image(page):
+def _page_clean_base_image_ro(page):
     cpath = getattr(page, 'clean_path', '') or ''
-    if cpath and Path(cpath).is_file():
-        return _load_cached_pil_image(cpath)
-    return _load_cached_pil_image(page.path)
+    if cpath and os.path.isfile(cpath):
+        return _load_cached_pil_image_ro(cpath)
+    return _load_cached_pil_image_ro(page.path)
+
+
+def _page_clean_base_image(page):
+    return _page_clean_base_image_ro(page).copy()
+
+
+def _page_clean_image_ro(page):
+    base = _page_clean_base_image_ro(page)
+    return compose_page(base, page.clean_patches) if page.clean_patches else base
 
 
 def _page_clean_image(page):
     base = _page_clean_base_image(page)
     return compose_page(base, page.clean_patches) if page.clean_patches else base
+
+
+def _cached_interior_region(page, clean_im, b):
+    try:
+        sig = _page_image_state_sig(page, 'clean')
+        ck = (sig, b.id, tuple(int(round(float(v))) for v in b.box), str(getattr(b, 'engine', '') or ''))
+    except Exception:
+        return None
+    with _cache_lock:
+        hit = _INTERIOR_REGION_CACHE.get(ck)
+        if hit is not None:
+            _INTERIOR_REGION_CACHE[ck] = _INTERIOR_REGION_CACHE.pop(ck)
+            return (list(hit[0]), hit[1].copy(), hit[2])
+    reg = _bubble_interior_region(clean_im, b, page.bubbles)
+    with _cache_lock:
+        _INTERIOR_REGION_CACHE.pop(ck, None)
+        _INTERIOR_REGION_CACHE[ck] = (list(reg[0]), reg[1].copy(), reg[2])
+        while len(_INTERIOR_REGION_CACHE) > _MAX_INTERIOR_REGION_CACHE:
+            _INTERIOR_REGION_CACHE.pop(next(iter(_INTERIOR_REGION_CACHE)))
+    return reg
 
 
 def _page_image_state_sig(page, view: str):
@@ -865,7 +1030,7 @@ def _sync_cached_visual_centers_to_project(key: str, n: int, computed: dict, ref
     """Best-effort update of in-memory _PROJECT_CACHE bubble visual_centers without touching global lock or disk."""
     if not computed:
         return
-    ck = (str(ROOT.resolve()), str(key))
+    ck = (os.path.normcase(os.path.abspath(str(ROOT))), str(key))
     with _cache_lock:
         ent = _PROJECT_CACHE.get(ck)
         if ent is None:
@@ -873,10 +1038,14 @@ def _sync_cached_visual_centers_to_project(key: str, n: int, computed: dict, ref
         pages = ent.get('pages') or []
         if not (0 <= n < len(pages)):
             return
+        changed = False
         for b in pages[n].bubbles:
             vc = computed.get(b.id)
             if vc is not None and tuple(round(float(v), 2) for v in b.box) == ref_boxes.get(b.id):
                 b.visual_center = list(vc)
+                changed = True
+        if changed and ent.get('page_jsons') is not None and n < len(ent['page_jsons']):
+            ent['page_jsons'][n] = json.dumps(_page_to_dict(pages[n]), ensure_ascii=False, separators=(',', ':'))
 
 
 def _schedule_page_visual_centers_bg(key: str, n: int):
@@ -2440,6 +2609,7 @@ def set_project_font_preset(key: str, d: dict):
 
 @app.get('/api/{key}/state')
 def state(key: str):
+    _ensure_thai_warmup()
     pages, _ = load(key)
     return dict(
         pages=[summary(p) for p in pages],
@@ -2549,7 +2719,8 @@ def _get_or_init_freehand_session(key, n, im):
     skey = (key, n, FREEHAND_MASK_ID)
     sess = mask_sessions.get(skey)
     if sess is None:
-        src = im.copy()
+        # `source` is strictly read-only (only .crop() is called on it); avoid copying 720x12000 RGB buffers!
+        src = im
         sess = {
             'region': _make_empty_freehand_region(src),
             'source': src,
@@ -2666,7 +2837,7 @@ def image(key: str, n: int, view: str = 'original', bid: str = ''):
             if cached_bytes is not None:
                 _IMAGE_BYTES_CACHE[img_ck] = _IMAGE_BYTES_CACHE.pop(img_ck)
                 return Response(cached_bytes, media_type='image/png', headers=headers)
-        im = _page_original_image(page) if norm_view == 'original' else _page_clean_image(page)
+        im = _page_original_image_ro(page) if norm_view == 'original' else _page_clean_image_ro(page)
         buf = io.BytesIO()
         im.save(buf, 'PNG', compress_level=1)
         data = buf.getvalue()
@@ -2785,6 +2956,25 @@ def _default_editor_box(b, layer, im):
     return [cx - full_w / 2.0, cy - full_h / 2.0, cx + full_w / 2.0, cy + full_h / 2.0]
 
 
+def _can_fast_update_existing_text_layer(b, d):
+    """True when editing translation on an existing positioned/sized/styled text_layer can skip full image load & OpenCV."""
+    previous = getattr(b, 'text_layer', None)
+    if not isinstance(previous, dict) or not previous:
+        return False
+    if not previous.get('font_size') or not (previous.get('editor_box') or previous.get('box')):
+        return False
+    if not (
+        previous.get('manual_position')
+        or previous.get('manual_size')
+        or previous.get('psd_imported')
+        or previous.get('manual_effects')
+        or ('box' in d)
+        or ('wrapped' in d)
+    ):
+        return False
+    return True
+
+
 def text_update(im, page, b, d, font_preset=None):
     prev_translation = str(b.translation or '')
     prev_layer_text = str((b.text_layer or {}).get('text') or '')
@@ -2834,7 +3024,6 @@ def text_update(im, page, b, d, font_preset=None):
     previous = b.text_layer
     layer = previous
     if not layer or 'translation' in d:
-        clean_work = _page_clean_image(page)
         new_norm = (b.translation or '').strip().replace('\r\n', '\n').replace('\r', '\n')
         merged_to_single_line = (
             'translation' in d
@@ -2845,54 +3034,107 @@ def text_update(im, page, b, d, font_preset=None):
         ed_width = 0.0
         if isinstance(prev_ed_box, list) and len(prev_ed_box) == 4:
             ed_width = max(0.0, float(prev_ed_box[2]) - float(prev_ed_box[0]))
-        psd_pref = float(
-            (previous or {}).get('psd_font_size')
-            or (previous or {}).get('font_size')
-            or 0
-        ) if (previous and (previous.get('psd_imported') or getattr(b, 'engine', '') == 'PSD')) else 0.0
-        prev_manual_sz = None
-        if previous and (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('font_size'):
-            prev_manual_sz = int(round(float(previous['font_size'])))
-        layer = layout_text(
-            clean_work, b, original=im, cleaned=clean_work,
-            custom_size=prev_manual_sz,
-            page_bubbles=page.bubbles, preferred_size=psd_pref,
-            prefer_single_line=merged_to_single_line,
-            editor_width=ed_width,
-        )
-        if (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('editor_box'):
-            new_text_box = layer.get('box')
-            if previous.get('manual_position'):
-                layer['manual_position'] = True
-            if previous.get('manual_size'):
-                layer['manual_size'] = True
-            if previous.get('psd_imported'):
-                layer['psd_imported'] = True
-            for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size', 'psd_font_size', 'psd_font_size_pt', 'psd_dpi'):
-                if field in previous:
-                    layer[field] = previous[field]
-            # If new text / line breaks grew larger than old editor_box, expand around existing center.
-            if 'box' not in d and isinstance(new_text_box, list) and len(new_text_box) == 4:
-                ped = list(previous['editor_box'])
-                pw, ph = ped[2] - ped[0], ped[3] - ped[1]
-                fs_cur = float(layer.get('font_size', 24) or 24)
-                pad_xy = max(12.0, round(fs_cur * 0.25))
-                nw = max(pw, float(new_text_box[2] - new_text_box[0]) + pad_xy * 2.0)
-                nh = max(ph, float(new_text_box[3] - new_text_box[1]) + pad_xy * 2.0)
-                if nw > pw + 0.5 or nh > ph + 0.5:
-                    pcx = (ped[0] + ped[2]) / 2.0
-                    pcy = (ped[1] + ped[3]) / 2.0
-                    layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
-        if previous.get('manual_effects'):
-            for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
-                if field in previous:
-                    layer[field] = previous[field]
-        if previous and previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
-            layer['color_spans'] = remap_color_spans(
-                previous.get('color_spans'),
-                prev_layer_text or prev_translation,
-                layer.get('text') or b.translation,
+        if _can_fast_update_existing_text_layer(b, d):
+            # Fast targeted update: wrap/measure text only — ZERO 720x12000 image load, ZERO OpenCV prepare_region!
+            layer = _fast_copy_dict(previous)
+            eff_choice = normalize_font_choice(b.font_choice or layer.get('font_choice') or FONT_NAME)
+            cur_fs = float(d.get('font_size', layer.get('font_size', 24)) or 24)
+            ref_rect = d.get('box') if (isinstance(d.get('box'), list) and len(d.get('box')) == 4) else (prev_ed_box or layer.get('box') or b.box)
+            max_w_hint = max(32.0, float(ref_rect[2]) - float(ref_rect[0]) - max(16.0, cur_fs * 0.4))
+            wrapped_res = fast_wrap_existing_text(
+                b.translation,
+                eff_choice,
+                cur_fs,
+                max_w_hint,
+                prefer_single_line=merged_to_single_line,
             )
+            if wrapped_res is not None:
+                info = wrapped_res['info']
+                b.font_choice = info.choice
+                layer['font'] = info.postscript
+                if info.choice != FONT_NAME:
+                    layer['font_choice'] = info.choice
+                else:
+                    layer.pop('font_choice', None)
+                layer['text'] = wrapped_res['text']
+                layer['translation'] = b.translation
+                layer['wrapped'] = wrapped_res['text']
+                layer['font_size'] = cur_fs
+                layer['leading'] = round(cur_fs * 1.2)
+                layer['auto_leading'] = True
+                if not isinstance(layer.get('color'), list) or len(layer['color']) != 3:
+                    layer['color'] = [0, 0, 0]
+                if not isinstance(layer.get('bubble_box'), list) or len(layer['bubble_box']) != 4:
+                    layer['bubble_box'] = list(b.box)
+                if 'box' not in d and isinstance(prev_ed_box, list) and len(prev_ed_box) == 4:
+                    ped = list(prev_ed_box)
+                    pw, ph = ped[2] - ped[0], ped[3] - ped[1]
+                    pad_xy = max(12.0, round(cur_fs * 0.25))
+                    nw = max(pw, wrapped_res['width'] + pad_xy * 2.0)
+                    nh = max(ph, wrapped_res['height'] + pad_xy * 2.0)
+                    if nw > pw + 0.5 or nh > ph + 0.5:
+                        pcx = (ped[0] + ped[2]) / 2.0
+                        pcy = (ped[1] + ped[3]) / 2.0
+                        layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
+            if previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
+                layer['color_spans'] = remap_color_spans(
+                    previous.get('color_spans'),
+                    prev_layer_text or prev_translation,
+                    layer.get('text') or b.translation,
+                )
+        else:
+            clean_work = _page_clean_image_ro(page)
+            psd_pref = float(
+                (previous or {}).get('psd_font_size')
+                or (previous or {}).get('font_size')
+                or 0
+            ) if (previous and (previous.get('psd_imported') or getattr(b, 'engine', '') == 'PSD')) else 0.0
+            prev_manual_sz = None
+            if previous and (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('font_size'):
+                prev_manual_sz = int(round(float(previous['font_size'])))
+            cached_ir = _cached_interior_region(page, clean_work, b)
+            layer = layout_text(
+                clean_work, b, original=im, cleaned=clean_work,
+                custom_size=prev_manual_sz,
+                page_bubbles=page.bubbles,
+                interior_region=cached_ir,
+                preferred_size=psd_pref,
+                prefer_single_line=merged_to_single_line,
+                editor_width=ed_width,
+            )
+            if (previous.get('manual_position') or previous.get('manual_size') or previous.get('psd_imported')) and previous.get('editor_box'):
+                new_text_box = layer.get('box')
+                if previous.get('manual_position'):
+                    layer['manual_position'] = True
+                if previous.get('manual_size'):
+                    layer['manual_size'] = True
+                if previous.get('psd_imported'):
+                    layer['psd_imported'] = True
+                for field in ('editor_box', 'rotation', 'alignment', 'color', 'hidden', 'font_size', 'psd_font_size', 'psd_font_size_pt', 'psd_dpi'):
+                    if field in previous:
+                        layer[field] = previous[field]
+                # If new text / line breaks grew larger than old editor_box, expand around existing center.
+                if 'box' not in d and isinstance(new_text_box, list) and len(new_text_box) == 4:
+                    ped = list(previous['editor_box'])
+                    pw, ph = ped[2] - ped[0], ped[3] - ped[1]
+                    fs_cur = float(layer.get('font_size', 24) or 24)
+                    pad_xy = max(12.0, round(fs_cur * 0.25))
+                    nw = max(pw, float(new_text_box[2] - new_text_box[0]) + pad_xy * 2.0)
+                    nh = max(ph, float(new_text_box[3] - new_text_box[1]) + pad_xy * 2.0)
+                    if nw > pw + 0.5 or nh > ph + 0.5:
+                        pcx = (ped[0] + ped[2]) / 2.0
+                        pcy = (ped[1] + ped[3]) / 2.0
+                        layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
+            if previous.get('manual_effects'):
+                for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
+                    if field in previous:
+                        layer[field] = previous[field]
+            if previous and previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
+                layer['color_spans'] = remap_color_spans(
+                    previous.get('color_spans'),
+                    prev_layer_text or prev_translation,
+                    layer.get('text') or b.translation,
+                )
     elif manual_font_set or font_synced:
         # Update font immediately on existing text_layer without resetting user's editor_box or font_size!
         info = resolve_font(normalize_font_choice(b.font_choice or FONT_NAME))
@@ -3933,12 +4175,12 @@ def brush_stroke_page(key: str, n: int, d: dict = None):
     with lock:
         pages, masks = load(key)
         p, _ = find(pages, n, None)
-        base = _page_clean_base_image(p)
-        patch = _render_brush_stroke_patch(base.size, points, size, color_rgb)
+        page_size = _page_image_size(p)
+        patch = _render_brush_stroke_patch(page_size, points, size, color_rgb)
         if patch is None:
             return dict(page=summary(p), patch_id='', applied=False, note='เส้นแปรงอยู่นอกขอบภาพ')
         p.clean_patches.append(patch)
-        save(key, '', pages, masks)
+        save(key, '', pages, masks, dirty_page_idx=n)
         return dict(
             page=summary(p),
             patch_id=patch['patch_id'],
@@ -4369,7 +4611,7 @@ def api_patch_page_overlay_body(key: str, n: int, d: dict):
                     idx = by_id[oid]
                     p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], entry)
                     changed.append(_overlay_summary_item(p.image_overlays[idx]))
-            save(key, '', pages, masks)
+            save(key, '', pages, masks, dirty_page_idx=n)
             return dict(ok=True, overlays=changed, page=summary(p))
         oid = str(payload.get('id') or '').strip()
         if not oid:
@@ -4378,7 +4620,7 @@ def api_patch_page_overlay_body(key: str, n: int, d: dict):
         if idx < 0:
             raise HTTPException(404, 'ไม่พบภาพซ้อนที่ต้องการแก้ไข')
         p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], payload)
-        save(key, '', pages, masks)
+        save(key, '', pages, masks, dirty_page_idx=n)
         return dict(ok=True, overlay=_overlay_summary_item(p.image_overlays[idx]), page=summary(p))
 
 
@@ -4399,7 +4641,7 @@ def _delete_page_overlay_impl(key: str, n: int, oid: str):
         if idx < 0:
             raise HTTPException(404, 'ไม่พบภาพซ้อนที่ต้องการลบ')
         removed = p.image_overlays.pop(idx)
-        save(key, '', pages, masks)
+        save(key, '', pages, masks, dirty_page_idx=n)
         return dict(
             ok=True,
             deleted=dict(removed),
@@ -4533,17 +4775,19 @@ def action(key: str, n: int, action: str, d: dict):
 
         def get_im():
             if _im_cache[0] is None:
-                _im_cache[0] = _page_original_image(p)
+                _im_cache[0] = _page_original_image_ro(p)
             return _im_cache[0]
 
         def get_clean_src():
             if _clean_src_cache[0] is None:
-                _clean_src_cache[0] = _page_clean_base_image(p)
+                _clean_src_cache[0] = _page_clean_base_image_ro(p)
             return _clean_src_cache[0]
 
         def _text_update_im(target_b, patch):
             tr_val = patch.get('translation', getattr(target_b, 'translation', ''))
             if str(tr_val or '').strip() and (not getattr(target_b, 'text_layer', None) or 'translation' in patch):
+                if _can_fast_update_existing_text_layer(target_b, patch):
+                    return size_im
                 return get_im()
             return size_im
 
@@ -4729,11 +4973,13 @@ def action(key: str, n: int, action: str, d: dict):
                 if 'font_choice' in d:
                     presets = load_font_presets()
                     if active_preset in presets and category in FRAME_TYPE_LABELS:
-                        updated_profile = dict(presets[active_preset])
-                        updated_profile[category] = font.choice
-                        presets[active_preset] = updated_profile
-                        save_font_presets(presets)
-                    extra_out['presets'] = load_font_presets()
+                        if presets[active_preset].get(category) != font.choice:
+                            updated_profile = dict(presets[active_preset])
+                            updated_profile[category] = font.choice
+                            presets[active_preset] = updated_profile
+                            save_font_presets(presets)
+                            presets = load_font_presets()
+                    extra_out['presets'] = presets
             if 'bubble_box' in d:
                 masks.pop(b.id, None)
                 masks.pop('undo:' + b.id, None)
@@ -4853,7 +5099,7 @@ def action(key: str, n: int, action: str, d: dict):
                     masks.pop(b.id, None)
         elif action == 'mask_start' and is_freehand:
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
-            sess = _get_or_init_freehand_session(key, n, _page_clean_image(p))
+            sess = _get_or_init_freehand_session(key, n, _page_clean_image_ro(p))
             if 'session_token' in d:
                 sess['session_token'] = d.get('session_token')
             return dict(
@@ -5159,7 +5405,8 @@ def action(key: str, n: int, action: str, d: dict):
             note = f'คลีน {len(targets)} กรอบ • ต้องตรวจเพิ่ม {review}'
         else:
             raise ValueError('เลือกกรอบข้อความก่อนใช้คำสั่งนี้')
-        save(key, '', pages, masks)
+        dirty_idx = None if extra_out.get('following_pages') else n
+        save(key, '', pages, masks, dirty_page_idx=dirty_idx)
         return dict(page=summary(p), note=note, **extra_out)
 
 

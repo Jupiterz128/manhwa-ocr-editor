@@ -169,12 +169,14 @@ def custom_fonts_config_path():
 
 
 _CUSTOM_FONTS_LOCK=threading.RLock()
+_CUSTOM_FONTS_MEM_CACHE=(None,None)
+_ALL_FONT_CHOICES_MEM_CACHE=(None,None,None)
 
 
 def _custom_fonts_sig():
     path=custom_fonts_config_path()
     try:
-        st=path.stat()
+        st=os.stat(path)
         return (str(path),st.st_mtime_ns,st.st_size)
     except OSError:
         return (str(path),0,0)
@@ -182,17 +184,19 @@ def _custom_fonts_sig():
 
 def load_custom_fonts():
     """Load persisted custom Windows fonts from %LOCALAPPDATA%\\ManhwaOCREditor\\custom_fonts.json."""
+    global _CUSTOM_FONTS_MEM_CACHE
     with _CUSTOM_FONTS_LOCK:
+        sig=_custom_fonts_sig()
+        if _CUSTOM_FONTS_MEM_CACHE[0]==sig and _CUSTOM_FONTS_MEM_CACHE[1] is not None:
+            return [dict(r) for r in _CUSTOM_FONTS_MEM_CACHE[1]]
         path=custom_fonts_config_path()
-        try:
-            exists=path.is_file()
-        except OSError:
-            return []
-        if not exists:
+        if sig[2]==0:
+            _CUSTOM_FONTS_MEM_CACHE=(sig,())
             return []
         try:
             raw=json.loads(path.read_text(encoding='utf-8-sig'))
         except Exception:
+            _CUSTOM_FONTS_MEM_CACHE=(sig,())
             return []
         items=raw.get('fonts',[]) if isinstance(raw,dict) else (raw if isinstance(raw,list) else [])
         out=[];seen=set()
@@ -219,11 +223,13 @@ def load_custom_fonts():
                 'italic':int(bool(rec.get('italic',0))),
                 'has_thai':bool(rec.get('has_thai',True)),
             })
+        _CUSTOM_FONTS_MEM_CACHE=(sig,tuple(dict(r) for r in out))
         return out
 
 
 def save_custom_fonts(records):
     """Atomically save custom Windows fonts and invalidate font caches."""
+    global _CUSTOM_FONTS_MEM_CACHE, _ALL_FONT_CHOICES_MEM_CACHE
     with _CUSTOM_FONTS_LOCK:
         path=custom_fonts_config_path()
         path.parent.mkdir(parents=True,exist_ok=True)
@@ -253,26 +259,39 @@ def save_custom_fonts(records):
         try:
             with tmp.open('w',encoding='utf-8',newline='\n') as fh:
                 fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
             os.replace(tmp,path)
         finally:
             tmp.unlink(missing_ok=True)
-        _resolve_font_cached.cache_clear()
+        _CUSTOM_FONTS_MEM_CACHE=(None,None)
+        _ALL_FONT_CHOICES_MEM_CACHE=(None,None,None)
+        resolve_font.cache_clear()
         _font_catalog.cache_clear()
         return clean
 
 
+def _all_font_choices_cached():
+    global _ALL_FONT_CHOICES_MEM_CACHE
+    with _CUSTOM_FONTS_LOCK:
+        sig=_custom_fonts_sig()
+        if _ALL_FONT_CHOICES_MEM_CACHE[0]==sig and _ALL_FONT_CHOICES_MEM_CACHE[1] is not None:
+            return _ALL_FONT_CHOICES_MEM_CACHE[1], _ALL_FONT_CHOICES_MEM_CACHE[2]
+        out=list(FONT_CHOICES)
+        seen={name.strip().casefold() for name in out}
+        for rec in load_custom_fonts():
+            cf=rec['name'].casefold()
+            if cf not in seen:
+                seen.add(cf)
+                out.append(rec['name'])
+        tup=tuple(out)
+        fset=frozenset(tup)
+        _ALL_FONT_CHOICES_MEM_CACHE=(sig,tup,fset)
+        return tup,fset
+
+
 def all_font_choices():
     """Return built-in font choices plus any user-added Windows fonts (deduplicated)."""
-    out=list(FONT_CHOICES)
-    seen={name.strip().casefold() for name in out}
-    for rec in load_custom_fonts():
-        cf=rec['name'].casefold()
-        if cf not in seen:
-            seen.add(cf)
-            out.append(rec['name'])
-    return out
+    tup,_=_all_font_choices_cached()
+    return list(tup)
 
 
 def add_custom_font(path, name=None, font_index=0):
@@ -345,6 +364,7 @@ def remove_custom_font(name=None, path=None, font_index=None):
 
 
 _PRESETS_LOCK=threading.RLock()
+_PRESETS_MEM_CACHE=(None,None)
 _LEGACY_FRAME_KEY_ALIASES={
     'thought':('think',),
     'narration':('narr_in','narr_out'),
@@ -353,15 +373,24 @@ _LEGACY_FRAME_KEY_ALIASES={
 }
 
 
+def _presets_file_sig():
+    path=presets_config_path()
+    try:
+        st=os.stat(path)
+        return (str(path),st.st_mtime_ns,st.st_size)
+    except OSError:
+        return (str(path),0,0)
+
+
 def load_font_presets():
+    global _PRESETS_MEM_CACHE
     with _PRESETS_LOCK:
+        sig=(_presets_file_sig(),_custom_fonts_sig())
+        if _PRESETS_MEM_CACHE[0]==sig and _PRESETS_MEM_CACHE[1] is not None:
+            return {name:dict(mapping) for name,mapping in _PRESETS_MEM_CACHE[1].items()}
         presets={name:dict(mapping) for name,mapping in DEFAULT_FONT_PRESETS.items()}
         path=presets_config_path()
-        try:
-            exists=path.is_file()
-        except OSError:
-            exists=False
-        if exists:
+        if sig[0][2]>0:
             try:
                 saved=json.loads(path.read_text(encoding='utf-8-sig'))
                 if isinstance(saved,dict):
@@ -383,10 +412,12 @@ def load_font_presets():
                         presets[p_name]=base
             except Exception:
                 pass
+        _PRESETS_MEM_CACHE=(sig,{name:dict(mapping) for name,mapping in presets.items()})
         return {name:dict(mapping) for name,mapping in presets.items()}
 
 
 def save_font_presets(presets):
+    global _PRESETS_MEM_CACHE
     with _PRESETS_LOCK:
         path=presets_config_path()
         path.parent.mkdir(parents=True,exist_ok=True)
@@ -405,11 +436,10 @@ def save_font_presets(presets):
         try:
             with tmp.open('w',encoding='utf-8',newline='\n') as fh:
                 fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
             os.replace(tmp,path)
         finally:
             tmp.unlink(missing_ok=True)
+        _PRESETS_MEM_CACHE=(None,None)
 
 
 _TYPE_CLASSES=('normal','shout','thought','system','narration','floating')
@@ -1051,8 +1081,8 @@ def _fuzzy_match_builtin_font(raw_name):
     return None
 
 
-def resolve_thai_fallback_font():
-    """Return an installed FontInfo guaranteed to contain complete Thai consonants, vowels, and tone marks."""
+@lru_cache(maxsize=8)
+def _resolve_thai_fallback_cached(custom_sig):
     from windows_text import font_supports_thai, scan_windows_fonts, extract_font_face_ttf, get_font_cmap
     # 1. Primary default & built-in Thai choices
     ordered=[FONT_NAME]+[f for f in FONT_CHOICES if f!=FONT_NAME]
@@ -1110,15 +1140,14 @@ def resolve_thai_fallback_font():
     raise RuntimeError('ไม่พบฟอนต์ภาษาไทยที่รองรับสระและวรรณยุกต์ครบในเครื่อง')
 
 
-def resolve_safe_thai_font_choice(raw_name, text='', require_thai=True):
-    """Resolve a font name (e.g. from `.mtp`) with fuzzy spelling match & guaranteed Thai-glyph fallback.
+def resolve_thai_fallback_font():
+    """Return an installed FontInfo guaranteed to contain complete Thai consonants, vowels, and tone marks."""
+    return _resolve_thai_fallback_cached(_custom_fonts_sig())
 
-    Never returns an uninstalled font or an English-only font lacking Thai diacritics when `require_thai` is True.
-    Returns `(choice_name, FontInfo)`.
-    """
+
+@lru_cache(maxsize=512)
+def _resolve_safe_thai_cached(raw_str, need_thai, custom_sig):
     from windows_text import font_supports_thai
-    need_thai=bool(require_thai or _contains_thai(text))
-    raw_str=str(raw_name or '').strip()
     candidates=[]
     if raw_str:
         # 1. Exact / case-insensitive / custom / alias match
@@ -1150,6 +1179,17 @@ def resolve_safe_thai_font_choice(raw_name, text='', require_thai=True):
             continue
     fb=resolve_thai_fallback_font()
     return fb.choice,fb
+
+
+def resolve_safe_thai_font_choice(raw_name, text='', require_thai=True):
+    """Resolve a font name (e.g. from `.mtp`) with fuzzy spelling match & guaranteed Thai-glyph fallback.
+
+    Never returns an uninstalled font or an English-only font lacking Thai diacritics when `require_thai` is True.
+    Returns `(choice_name, FontInfo)`.
+    """
+    need_thai=bool(require_thai or _contains_thai(text))
+    raw_str=str(raw_name or '').strip()
+    return _resolve_safe_thai_cached(raw_str,need_thai,_custom_fonts_sig())
 
 
 def _match_custom_font_record(text):
@@ -1214,11 +1254,26 @@ def _font_roots():
     return roots
 
 
+_FONT_ENTRY_LOCK=threading.RLock()
+_FONT_ENTRY_CACHE={}
+
+
 def _read_font_entry(path):
+    p=Path(path)
+    cache_key=None
+    try:
+        st=os.stat(p)
+        cache_key=(os.path.normcase(os.path.abspath(str(p))),st.st_mtime_ns,st.st_size)
+        with _FONT_ENTRY_LOCK:
+            hit=_FONT_ENTRY_CACHE.get(cache_key)
+            if hit is not None:
+                return hit
+    except OSError:
+        pass
     from fontTools.ttLib import TTFont
-    with TTFont(path,fontNumber=0) as font:
+    with TTFont(p,lazy=True,fontNumber=0) as font:
         names=font['name']
-        family=(names.getDebugName(16) or names.getDebugName(1) or path.stem).strip()
+        family=(names.getDebugName(16) or names.getDebugName(1) or p.stem).strip()
         gdi_family=(names.getDebugName(1) or family).strip()
         sub=(names.getDebugName(17) or names.getDebugName(2) or '').strip()
         full=(names.getDebugName(4) or '').strip()
@@ -1230,13 +1285,19 @@ def _read_font_entry(path):
     is_thin=int('thin' in sub_all or 'light' in sub_all)
     is_black=int('black' in sub_all or 'heavy' in sub_all)
     weight=700 if (is_bold or is_black) else (300 if is_thin else 400)
-    hay=' '.join([_slug(family),_slug(gdi_family),_slug(full),_slug(ps),_slug(path.stem)])
-    return {'path':str(path),'family':gdi_family,'sub':sub,'full':full,'ps':ps,
-            'weight':weight,'italic':is_italic,'bold':is_bold,'thin':is_thin,'black':is_black,
-            'hay':hay,'cmap':cmap}
+    hay=' '.join([_slug(family),_slug(gdi_family),_slug(full),_slug(ps),_slug(p.stem)])
+    entry={'path':str(p),'family':gdi_family,'sub':sub,'full':full,'ps':ps,
+           'weight':weight,'italic':is_italic,'bold':is_bold,'thin':is_thin,'black':is_black,
+           'hay':hay,'cmap':cmap}
+    if cache_key is not None:
+        with _FONT_ENTRY_LOCK:
+            if len(_FONT_ENTRY_CACHE)>=1024:
+                _FONT_ENTRY_CACHE.clear()
+            _FONT_ENTRY_CACHE[cache_key]=entry
+    return entry
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _font_catalog(fast_only=True):
     try:import fontTools.ttLib  # noqa: F401
     except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
@@ -1344,17 +1405,12 @@ def _match_entry(choice,records):
 
 
 def _resolve_custom_font_info(rec):
-    from fontTools.ttLib import TTFont
-    from windows_text import extract_font_face_ttf
+    from windows_text import extract_font_face_ttf, get_font_cmap
     raw_path=Path(rec['path'])
     if not raw_path.is_file():
         raise RuntimeError(f'ไม่พบไฟล์ฟอนต์ "{rec["name"]}" ที่ {rec["path"]}')
     idx=max(0,int(rec.get('font_index',0) or 0))
-    kwargs={'lazy':True}
-    if raw_path.suffix.lower()=='.ttc':
-        kwargs['fontNumber']=idx
-    with TTFont(raw_path,**kwargs) as font:
-        cmap=frozenset(font.getBestCmap() or ())
+    cmap=get_font_cmap(raw_path,idx)
     playable=extract_font_face_ttf(raw_path,idx)
     return FontInfo(
         rec['name'],
@@ -1367,30 +1423,42 @@ def _resolve_custom_font_info(rec):
     )
 
 
-@lru_cache(maxsize=64)
+_MISSING_FONT_SENTINEL=object()
+
+
+@lru_cache(maxsize=128)
 def _resolve_font_cached(canonical, custom_sig):
     custom=_match_custom_font_record(canonical)
     if custom and canonical not in FONT_CHOICES:
         return _resolve_custom_font_info(custom)
     entry=_match_entry(canonical,_font_catalog(True))
     if entry is None:
-        _font_catalog.cache_clear()
         entry=_match_entry(canonical,_font_catalog(False))
     if entry is None:
         if custom:
             return _resolve_custom_font_info(custom)
-        if canonical==FONT_NAME:
-            raise RuntimeError('ไม่พบ TH Sarabun New Bold กรุณาติดตั้งฟอนต์นี้แล้วเปิดโปรแกรมใหม่ (ไม่ใช้ฟอนต์อื่นแทน)')
-        raise RuntimeError(f'ไม่พบฟอนต์ "{canonical}" ในเครื่อง กรุณาติดตั้งไฟล์ .ttf/.otf ลงใน Windows (หรือวางไว้ในโฟลเดอร์ assets/fonts) แล้วลองอีกครั้ง')
+        return _MISSING_FONT_SENTINEL
     return FontInfo(canonical,entry['path'],entry['family'],entry['ps'],entry['weight'],entry['italic'],entry['cmap'])
 
 
 def resolve_font(choice=FONT_NAME):
     canonical=normalize_font_choice(choice)
-    return _resolve_font_cached(canonical,_custom_fonts_sig())
+    info=_resolve_font_cached(canonical,_custom_fonts_sig())
+    if info is _MISSING_FONT_SENTINEL:
+        if canonical==FONT_NAME:
+            raise RuntimeError('ไม่พบ TH Sarabun New Bold กรุณาติดตั้งฟอนต์นี้แล้วเปิดโปรแกรมใหม่ (ไม่ใช้ฟอนต์อื่นแทน)')
+        raise RuntimeError(f'ไม่พบฟอนต์ "{canonical}" ในเครื่อง กรุณาติดตั้งไฟล์ .ttf/.otf ลงใน Windows (หรือวางไว้ในโฟลเดอร์ assets/fonts) แล้วลองอีกครั้ง')
+    return info
 
 
-resolve_font.cache_clear=_resolve_font_cached.cache_clear
+def _clear_all_font_caches():
+    _resolve_font_cached.cache_clear()
+    _resolve_thai_fallback_cached.cache_clear()
+    _resolve_safe_thai_cached.cache_clear()
+    find_font.cache_clear()
+
+
+resolve_font.cache_clear=_clear_all_font_caches
 
 
 @lru_cache(maxsize=1)
@@ -2744,13 +2812,38 @@ def _merge_sticky_tokens(raw_tokens):
     return merged
 
 
-def _tokenize_for_wrap(paragraph,width=None,renderer=None,*,force=False):
-    try:from pythainlp.tokenize import word_tokenize,subword_tokenize
+@lru_cache(maxsize=2048)
+def _cached_merged_tokens(paragraph):
+    try:from pythainlp.tokenize import word_tokenize
     except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
     raw=word_tokenize(paragraph,engine='newmm',keep_whitespace=True)
-    merged=_merge_sticky_tokens(raw)
+    return tuple(_merge_sticky_tokens(raw))
+
+
+@lru_cache(maxsize=1024)
+def _cached_subword_tokens(token):
+    try:from pythainlp.tokenize import subword_tokenize
+    except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
+    return tuple(_merge_sticky_tokens(subword_tokenize(token,engine='tcc')))
+
+
+def warmup_thai_tokenizer():
+    """Pre-import pythainlp newmm trie and symbol fallback fonts in background so first Thai edit never blocks."""
+    try:
+        _cached_merged_tokens('ทดสอบ')
+    except Exception:
+        pass
+    try:
+        from windows_text import discover_symbol_fallback_fonts
+        discover_symbol_fallback_fonts()
+    except Exception:
+        pass
+
+
+def _tokenize_for_wrap(paragraph,width=None,renderer=None,*,force=False):
+    merged=_cached_merged_tokens(paragraph)
     if width is None or renderer is None:
-        return merged
+        return list(merged)
     out=[]
     for token in merged:
         if token.isspace() or renderer.measure(token)[0]<=width:
@@ -2760,7 +2853,7 @@ def _tokenize_for_wrap(paragraph,width=None,renderer=None,*,force=False):
         # returning None lets the layout solver pick an appropriate font size instead.
         if not force and _base_char_count(token)<=10:
             return None
-        sub=_merge_sticky_tokens(subword_tokenize(token,engine='tcc'))
+        sub=_cached_subword_tokens(token)
         if not force and any(s.strip() and renderer.measure(s.strip())[0]>width for s in sub):
             return None
         out.extend(sub)
@@ -2785,8 +2878,12 @@ def wrap_text(text,width,renderer,*,preserve_newlines=False):
         return user_lines
     lines=[]
     for paragraph in text.split('\n'):
-        if not paragraph.strip():
+        stripped_p=paragraph.strip()
+        if not stripped_p:
             lines.append('')
+            continue
+        if renderer.measure(stripped_p)[0]<=width:
+            lines.append(stripped_p)
             continue
         parts=_tokenize_for_wrap(paragraph,width,renderer,force=False)
         if parts is None:
@@ -3429,6 +3526,40 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     return out
 
 
+def fast_wrap_existing_text(text, font_choice, font_size, max_width, *, prefer_single_line=False):
+    """Fast text wrap + pixel bbox measurement for editing an existing text_layer without loading full page images."""
+    from windows_text import TextRenderer
+    clean_text=str(text or '').strip().replace('\r\n','\n').replace('\r','\n')
+    if not clean_text:
+        return None
+    chosen_req=normalize_font_choice(font_choice or FONT_NAME)
+    render_txt,info,chosen=_prepare_render_text_and_font(clean_text,chosen_req)
+    sz=max(6,min(220,int(round(float(font_size or 24)))))
+    has_nl='\n' in render_txt
+    target_w=max(24,int(round(float(max_width or 240))))
+    with TextRenderer(sz,info.path,info.family,info.weight,info.italic) as renderer:
+        if has_nl:
+            lines=[ln.strip() for ln in render_txt.split('\n')]
+        elif prefer_single_line:
+            lines=[render_txt]
+        else:
+            lines=wrap_text(render_txt,target_w,renderer)
+            if not lines:
+                lines=_force_wrap_text(render_txt,target_w,renderer)
+        widths=[renderer.measure(ln)[0] for ln in lines if ln]
+        max_w=max(widths,default=sz)
+        spacing=round(sz*1.2)
+        block_h=max(sz,spacing*max(1,len(lines)))
+    return {
+        'info':info,
+        'lines':lines,
+        'text':'\n'.join(lines),
+        'width':float(max_w),
+        'height':float(block_h),
+        'font_size':sz,
+    }
+
+
 def validate_layer(layer):
     if not isinstance(layer,dict):raise ValueError('ข้อมูลชั้นข้อความไม่ถูกต้อง')
     for key in ('text','translation'):
@@ -3440,7 +3571,8 @@ def validate_layer(layer):
     if not isinstance(size,(int,float)) or not np.isfinite(size) or not 6<=size<=220:raise ValueError('ขนาด Text ไม่ถูกต้อง')
     choice=layer.get('font_choice',FONT_NAME)
     ps_font=layer.get('font')
-    if choice not in all_font_choices() or not isinstance(ps_font,str) or not ps_font.strip():
+    _,choices_set=_all_font_choices_cached()
+    if choice not in choices_set or not isinstance(ps_font,str) or not ps_font.strip():
         raise ValueError('รูปแบบฟอนต์ Text ไม่ตรงกับค่าที่รองรับ')
     if choice==FONT_NAME and ps_font!=FONT_POSTSCRIPT:
         raise ValueError('รูปแบบ Text ไม่ตรงกับค่าที่รองรับ')

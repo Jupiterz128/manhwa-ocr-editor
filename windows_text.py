@@ -41,10 +41,26 @@ _THAI_REQUIRED_CODEPOINTS=(
 )
 
 
+_CMAP_THAI_CACHE={}
+_CMAP_THAI_LOCK=threading.RLock()
+
+
 def font_supports_thai(cmap):
     """Return True iff `cmap` contains Thai consonants plus upper/lower vowels and tone marks."""
     if not cmap:
         return False
+    if isinstance(cmap,frozenset):
+        cid=id(cmap)
+        with _CMAP_THAI_LOCK:
+            hit=_CMAP_THAI_CACHE.get(cid)
+            if hit is not None and hit[0] is cmap:
+                return hit[1]
+        res=all(cp in cmap for cp in _THAI_REQUIRED_CODEPOINTS)
+        with _CMAP_THAI_LOCK:
+            if len(_CMAP_THAI_CACHE)>=1024:
+                _CMAP_THAI_CACHE.clear()
+            _CMAP_THAI_CACHE[cid]=(cmap,res)
+        return res
     return all(cp in cmap for cp in _THAI_REQUIRED_CODEPOINTS)
 
 
@@ -165,10 +181,16 @@ def rotate_rgba_premultiplied(tile_rgba, angle_deg):
 WINDOWS_FONT_EXTS=frozenset({'.ttf','.otf','.ttc'})
 _FONT_SCAN_LOCK=threading.RLock()
 _FONT_SCAN_CACHE={}
+_FONT_FACE_META_LOCK=threading.RLock()
+_FONT_FACE_META_CACHE={}
 _FONT_CMAP_LOCK=threading.RLock()
 _FONT_CMAP_CACHE={}
 _FALLBACK_FONTS_LOCK=threading.RLock()
 _FALLBACK_FONTS_CACHE=None
+_FALLBACK_SPANS_LOCK=threading.RLock()
+_FALLBACK_SPANS_CACHE={}
+_MAX_FALLBACK_SPANS_CACHE=2048
+_MAX_FONT_CMAP_CACHE=512
 _SYMBOL_FALLBACK_FILES=(
     'seguisym.ttf',
     'arialuni.ttf',
@@ -242,11 +264,23 @@ def _ttc_font_count(path):
 
 def read_windows_font_face(path, font_index=0):
     """Read display/family/PostScript metadata and Thai glyph support from one TTF/OTF/TTC face."""
-    from fontTools.ttLib import TTFont
     p=Path(path).resolve()
     idx=max(0,int(font_index or 0))
+    is_ttc=p.suffix.lower()=='.ttc'
+    eff_idx=idx if is_ttc else 0
+    cache_key=None
+    try:
+        st=os.stat(p)
+        cache_key=(os.path.normcase(str(p)),st.st_mtime_ns,st.st_size,eff_idx)
+        with _FONT_FACE_META_LOCK:
+            hit=_FONT_FACE_META_CACHE.get(cache_key)
+            if hit is not None:
+                return dict(hit)
+    except OSError:
+        pass
+    from fontTools.ttLib import TTFont
     kwargs={'lazy':True}
-    if p.suffix.lower()=='.ttc':
+    if is_ttc:
         kwargs['fontNumber']=idx
     with TTFont(p,**kwargs) as font:
         names=font['name']
@@ -255,8 +289,8 @@ def read_windows_font_face(path, font_index=0):
         subfamily=(names.getDebugName(17) or names.getDebugName(2) or '').strip()
         full_name=(names.getDebugName(4) or '').strip()
         ps_name=(names.getDebugName(6) or _font_slug(full_name or typo_family) or p.stem).strip()
-        cmap=font.getBestCmap() or {}
-        has_thai=font_supports_thai(cmap)
+        cmap_set=frozenset((font.getBestCmap() or {}).keys())
+        has_thai=font_supports_thai(cmap_set)
     if full_name:
         display_name=full_name
     elif subfamily and subfamily.lower() not in ('regular','normal'):
@@ -269,19 +303,29 @@ def read_windows_font_face(path, font_index=0):
     is_thin=int('thin' in sub_all or 'light' in sub_all)
     is_black=int('black' in sub_all or 'heavy' in sub_all)
     weight=700 if (is_bold or is_black) else (300 if is_thin else 400)
-    return {
+    meta={
         'name':display_name,
         'family':gdi_family,
         'display_family':typo_family,
         'subfamily':subfamily,
         'postscript':ps_name,
         'path':str(p),
-        'font_index':idx if p.suffix.lower()=='.ttc' else 0,
+        'font_index':eff_idx,
         'weight':weight,
         'italic':is_italic,
         'has_thai':has_thai,
         'ext':p.suffix.lower(),
     }
+    if cache_key is not None:
+        with _FONT_CMAP_LOCK:
+            _FONT_CMAP_CACHE[cache_key]=cmap_set
+            while len(_FONT_CMAP_CACHE)>_MAX_FONT_CMAP_CACHE:
+                _FONT_CMAP_CACHE.pop(next(iter(_FONT_CMAP_CACHE)))
+        with _FONT_FACE_META_LOCK:
+            if len(_FONT_FACE_META_CACHE)>=1024:
+                _FONT_FACE_META_CACHE.clear()
+            _FONT_FACE_META_CACHE[cache_key]=dict(meta)
+    return meta
 
 
 def _scan_single_font_file(path):
@@ -388,12 +432,14 @@ def get_font_cmap(path, font_index=0):
     if not path:
         return frozenset()
     try:
-        p=Path(path).resolve()
-        st=p.stat()
+        raw_str=os.fspath(path)
+        abs_p=os.path.abspath(raw_str)
+        st=os.stat(abs_p)
     except OSError:
         return frozenset()
-    idx=max(0,int(font_index or 0)) if p.suffix.lower()=='.ttc' else 0
-    cache_key=(os.path.normcase(str(p)),st.st_mtime_ns,st.st_size,idx)
+    is_ttc=abs_p.lower().endswith('.ttc')
+    idx=max(0,int(font_index or 0)) if is_ttc else 0
+    cache_key=(os.path.normcase(abs_p),st.st_mtime_ns,st.st_size,idx)
     with _FONT_CMAP_LOCK:
         hit=_FONT_CMAP_CACHE.get(cache_key)
         if hit is not None:
@@ -401,14 +447,16 @@ def get_font_cmap(path, font_index=0):
     try:
         from fontTools.ttLib import TTFont
         kwargs={'lazy':True}
-        if p.suffix.lower()=='.ttc':
+        if is_ttc:
             kwargs['fontNumber']=idx
-        with TTFont(p,**kwargs) as font:
+        with TTFont(abs_p,**kwargs) as font:
             cmap=frozenset((font.getBestCmap() or {}).keys())
     except Exception:
         cmap=frozenset()
     with _FONT_CMAP_LOCK:
         _FONT_CMAP_CACHE[cache_key]=cmap
+        while len(_FONT_CMAP_CACHE)>_MAX_FONT_CMAP_CACHE:
+            _FONT_CMAP_CACHE.pop(next(iter(_FONT_CMAP_CACHE)))
     return cmap
 
 
@@ -429,6 +477,8 @@ def discover_symbol_fallback_fonts(force=False):
         for root in search_dirs:
             cand=root/fname
             if not cand.is_file():
+                if os.name=='nt':
+                    continue
                 try:
                     cand=next((x for x in root.iterdir() if x.is_file() and x.name.casefold()==target_cf),None)
                 except OSError:
@@ -480,11 +530,37 @@ def split_text_font_runs(text, primary_path=None, primary_postscript='', primary
     if not text:
         return []
     cmap=primary_cmap if primary_cmap is not None else (get_font_cmap(primary_path) if primary_path else frozenset())
+    if not cmap:
+        return [{
+            'start':0,
+            'end':len(text),
+            'text':text,
+            'fallback':False,
+            'font':None,
+            'postscript':primary_postscript,
+        }]
+    # Fast path: check if every non-space char is already covered by primary cmap (or Thai range).
+    has_missing=False
+    for ch in text:
+        if not ch.isspace():
+            cp=ord(ch)
+            if cp<=0xFFFF and not (0x0E00<=cp<=0x0E7F) and cp not in cmap:
+                has_missing=True
+                break
+    if not has_missing:
+        return [{
+            'start':0,
+            'end':len(text),
+            'text':text,
+            'fallback':False,
+            'font':None,
+            'postscript':primary_postscript,
+        }]
     fonts=discover_symbol_fallback_fonts() if fallback_fonts is None else fallback_fonts
     runs=[]
     for idx,ch in enumerate(text):
         fb=None
-        if not ch.isspace() and cmap and ord(ch) not in cmap:
+        if not ch.isspace() and ord(ch) not in cmap:
             fb=find_fallback_font_for_char(ch,primary_cmap=cmap,fallback_fonts=fonts)
         fb_ps=fb['postscript'] if fb is not None else primary_postscript
         is_fb=fb is not None
@@ -507,6 +583,14 @@ def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', 
     """Return UTF-16 indexed fallback font spans for PSD TextStyleRange (`Txtt`)."""
     if not text:
         return []
+    cache_key=None
+    if primary_cmap is None and fallback_fonts is None and not inline_font_ranges:
+        p_norm=os.path.normcase(os.path.abspath(os.fspath(primary_path))) if primary_path else ''
+        cache_key=(text,p_norm,str(primary_postscript or ''))
+        with _FALLBACK_SPANS_LOCK:
+            hit=_FALLBACK_SPANS_CACHE.get(cache_key)
+            if hit is not None:
+                return [dict(s) for s in hit]
     if not inline_font_ranges:
         runs=split_text_font_runs(
             text,
@@ -517,7 +601,7 @@ def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', 
         )
     else:
         base_cmap=primary_cmap if primary_cmap is not None else (get_font_cmap(primary_path) if primary_path else frozenset())
-        fonts=discover_symbol_fallback_fonts() if fallback_fonts is None else fallback_fonts
+        fonts=None
         range_cmaps=[]
         for rng in inline_font_ranges:
             if not isinstance(rng,dict):
@@ -536,6 +620,8 @@ def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', 
                     eff_ps=rps
             fb=None
             if not ch.isspace() and eff_cmap and ord(ch) not in eff_cmap:
+                if fonts is None:
+                    fonts=discover_symbol_fallback_fonts() if fallback_fonts is None else fallback_fonts
                 fb=find_fallback_font_for_char(ch,primary_cmap=eff_cmap,fallback_fonts=fonts)
             fb_ps=fb['postscript'] if fb is not None else eff_ps
             is_fb=fb is not None
@@ -552,6 +638,11 @@ def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', 
                     'postscript':fb_ps,
                 })
     if not any(r['fallback'] for r in runs):
+        if cache_key is not None:
+            with _FALLBACK_SPANS_LOCK:
+                if len(_FALLBACK_SPANS_CACHE)>=_MAX_FALLBACK_SPANS_CACHE:
+                    _FALLBACK_SPANS_CACHE.pop(next(iter(_FALLBACK_SPANS_CACHE)))
+                _FALLBACK_SPANS_CACHE[cache_key]=()
         return []
     u16=[0]
     acc=0
@@ -576,6 +667,11 @@ def compute_font_fallback_spans(text, primary_path=None, primary_postscript='', 
             'font_path':str(fb_path),
             'family':fb.get('family',''),
         })
+    if cache_key is not None:
+        with _FALLBACK_SPANS_LOCK:
+            if len(_FALLBACK_SPANS_CACHE)>=_MAX_FALLBACK_SPANS_CACHE:
+                _FALLBACK_SPANS_CACHE.pop(next(iter(_FALLBACK_SPANS_CACHE)))
+            _FALLBACK_SPANS_CACHE[cache_key]=tuple(dict(s) for s in spans)
     return spans
 
 
