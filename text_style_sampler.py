@@ -743,7 +743,7 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy, ssaa_scale=1):
     if og['enabled'] and og['size'] > 0 and og['opacity'] > 0:
         g_size = max(0, min(250, int(og['size'])))
         g_col = _parse_color_rgb(og['color']) or [255, 255, 255]
-        glow_pad = min(180, max(4, int(round(g_size * 1.5)) + 4))
+        glow_pad = min(220, max(6, int(round(g_size * 1.5)) + 6))
         if outer_stroke_alpha is not None:
             base_left = fill_left - outer_stroke_pad
             base_top = fill_top - outer_stroke_pad
@@ -883,7 +883,7 @@ def styled_tile(tile, layer, ssaa_scale=1):
     if og['enabled'] and og['size'] > 0 and og['opacity'] > 0:
         g_size = max(0, min(250, int(og['size'])))
         g_col = tuple(_parse_color_rgb(og['color']) or [255, 255, 255])
-        pad = min(180, max(4, int(round(g_size * 1.5)) + 4))
+        pad = min(220, max(6, int(round(g_size * 1.5)) + 6))
         if sc > 1 and g_size <= 32:
             expanded = ImageOps.expand(tile, border=pad * sc, fill=(0, 0, 0, 0))
             cur_w_1x += 2 * pad

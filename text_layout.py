@@ -960,36 +960,196 @@ _FONT_ALIAS_MAP={
     'krasip':'MN KRASIP',
     'thsarabunnewbold':'TH Sarabun New Bold',
     'thsarabunnew':'TH Sarabun New Bold',
+    'thsarabunnewregular':'TH Sarabun New Bold',
+    'thsarabunpsk':'TH Sarabun New Bold',
+    'thsarabunpskbold':'TH Sarabun New Bold',
+    'thsarabun':'TH Sarabun New Bold',
+    'sarabun':'TH Sarabun New Bold',
     'fcmuffin':'FC Muffin',
     'fcmuffinregular':'FC Muffin',
     'fcmuffinbold':'FC Muffin',
+    'muffin':'FC Muffin',
     'itim':'Itim',
     'itimregular':'Itim',
     'tfmaniwika':'TF MANIWIKA',
+    'tfmaniwikaregular':'TF MANIWIKA',
     'tfmanawika':'TF MANIWIKA',
+    'tfmanawikaregular':'TF MANIWIKA',
+    'maniwika':'TF MANIWIKA',
+    'manawika':'TF MANIWIKA',
     'jstoomtam':'JS Toomtam',
+    'jstoomtamregular':'JS Toomtam',
+    'toomtam':'JS Toomtam',
     'edmuzazhi':'EDMuzazhi',
+    'edmuzazhiregular':'EDMuzazhi',
+    'muzazhi':'EDMuzazhi',
     'tflanna':'TF LANNA',
+    'tflannaregular':'TF LANNA',
     'tflannabold':'TF LANNA',
     'tfphetai':'TF PHETAI',
+    'tfphetairegular':'TF PHETAI',
+    'tfphetaibold':'TF PHETAI',
     'tfphethai':'TF PHETAI',
+    'tfphethairegular':'TF PHETAI',
     'tfphethaibold':'TF PHETAI',
+    'phethai':'TF PHETAI',
+    'phetai':'TF PHETAI',
     'tfphethaiitalic':'TF Phethai Italic',
     'tfphetaiitalic':'TF Phethai Italic',
     'iannnnntiger':'iannnnn-TIGER',
     '2005iannnnntiger':'iannnnn-TIGER',
     'layijitamaitine1':'Layiji TaMaiTine1',
+    'layijitamaitine1regular':'Layiji TaMaiTine1',
     'layijitamaitine':'Layiji TaMaiTine1',
     'tamaitine1':'Layiji TaMaiTine1',
+    'tamaitine':'Layiji TaMaiTine1',
     'layijijarakefadhang':'Layiji JaRaKeFadHang',
+    'layijijarakefadhangv10':'Layiji JaRaKeFadHang',
+    'layijijarakefadhangv1':'Layiji JaRaKeFadHang',
     'jarakefadhang':'Layiji JaRaKeFadHang',
     'thbaijambold':'TH Baijam Bold',
     'thbaijam':'TH Baijam Bold',
+    'thbaijamregular':'TH Baijam Bold',
     'baijambold':'TH Baijam Bold',
     'irisupcbold':'IrisUPC Bold',
     'irisupc':'IrisUPC Bold',
+    'irisupcregular':'IrisUPC Bold',
     'upcib':'IrisUPC Bold',
 }
+
+
+def _contains_thai(text):
+    return any('\u0e00'<=ch<='\u0e7f' for ch in (text or ''))
+
+
+def _fuzzy_match_builtin_font(raw_name):
+    """Fuzzy-match a slightly misspelled Thai font name against FONT_CHOICES and _FONT_ALIAS_MAP."""
+    text=str(raw_name or '').strip()
+    if not text:
+        return None
+    slug=_slug(Path(text).stem if text.lower().endswith(('.ttf','.otf','.ttc')) else text)
+    if len(slug)<4:
+        return None
+    if slug in _FONT_ALIAS_MAP:
+        return _FONT_ALIAS_MAP[slug]
+    want_italic=('italic' in slug or 'oblique' in slug)
+    best_score=0.0
+    best_choice=None
+    candidates=[(name,_slug(name)) for name in FONT_CHOICES]
+    candidates.extend((target,alias_slug) for alias_slug,target in _FONT_ALIAS_MAP.items())
+    for target,cand_slug in candidates:
+        if not cand_slug:
+            continue
+        if want_italic and target=='TF PHETAI':
+            continue
+        score=SequenceMatcher(None,slug,cand_slug).ratio()
+        if score>best_score:
+            best_score=score
+            best_choice=target
+    if best_score>=0.80 and best_choice:
+        return best_choice
+    return None
+
+
+def resolve_thai_fallback_font():
+    """Return an installed FontInfo guaranteed to contain complete Thai consonants, vowels, and tone marks."""
+    from windows_text import font_supports_thai, scan_windows_fonts, extract_font_face_ttf, get_font_cmap
+    # 1. Primary default & built-in Thai choices
+    ordered=[FONT_NAME]+[f for f in FONT_CHOICES if f!=FONT_NAME]
+    for name in ordered:
+        try:
+            info=resolve_font(name)
+            if font_supports_thai(info.cmap):
+                return info
+        except Exception:
+            continue
+    # 2. User-added custom Thai fonts
+    for rec in load_custom_fonts():
+        try:
+            info=_resolve_custom_font_info(rec)
+            if font_supports_thai(info.cmap):
+                return info
+        except Exception:
+            continue
+    # 3. Standard Windows system Thai fonts (never English-only fonts)
+    sys_priority=(
+        'leelawadeeui','leelawadee','tahoma','cordianew','angsananew',
+        'browallianew','irisupc','dilleniaupc','eucrosiaupc','freesiaupc',
+        'jasmineupc','kodchiangupc','lilyupc','thsarabun','sarabun',
+    )
+    try:
+        scanned=[f for f in scan_windows_fonts() if f.get('has_thai')]
+    except Exception:
+        scanned=[]
+    def _sys_rank(item):
+        sl=_slug(item.get('name') or item.get('family') or '')
+        for i,tok in enumerate(sys_priority):
+            if tok in sl:
+                return (0,i,item.get('italic',0))
+        return (1,99,item.get('italic',0))
+    scanned.sort(key=_sys_rank)
+    for item in scanned:
+        try:
+            p=Path(item['path'])
+            idx=int(item.get('font_index',0) or 0)
+            cmap=get_font_cmap(p,idx)
+            if not font_supports_thai(cmap):
+                continue
+            playable=extract_font_face_ttf(p,idx)
+            return FontInfo(
+                item['name'],
+                str(playable),
+                item['family'],
+                item['postscript'],
+                int(item.get('weight',400) or 400),
+                int(bool(item.get('italic',0))),
+                cmap,
+            )
+        except Exception:
+            continue
+    raise RuntimeError('ไม่พบฟอนต์ภาษาไทยที่รองรับสระและวรรณยุกต์ครบในเครื่อง')
+
+
+def resolve_safe_thai_font_choice(raw_name, text='', require_thai=True):
+    """Resolve a font name (e.g. from `.mtp`) with fuzzy spelling match & guaranteed Thai-glyph fallback.
+
+    Never returns an uninstalled font or an English-only font lacking Thai diacritics when `require_thai` is True.
+    Returns `(choice_name, FontInfo)`.
+    """
+    from windows_text import font_supports_thai
+    need_thai=bool(require_thai or _contains_thai(text))
+    raw_str=str(raw_name or '').strip()
+    candidates=[]
+    if raw_str:
+        # 1. Exact / case-insensitive / custom / alias match
+        if raw_str in FONT_CHOICES:
+            candidates.append(raw_str)
+        elif raw_str.casefold() in _FONT_CHOICES_CASEFOLD:
+            candidates.append(_FONT_CHOICES_CASEFOLD[raw_str.casefold()])
+        else:
+            custom=_match_custom_font_record(raw_str)
+            if custom:
+                candidates.append(custom['name'])
+            slug=_slug(Path(raw_str).stem if raw_str.lower().endswith(('.ttf','.otf','.ttc')) else raw_str)
+            if slug in _FONT_ALIAS_MAP:
+                candidates.append(_FONT_ALIAS_MAP[slug])
+            else:
+                fuzzy=_fuzzy_match_builtin_font(raw_str)
+                if fuzzy:
+                    candidates.append(fuzzy)
+    seen=set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            info=resolve_font(cand)
+            if (not need_thai) or font_supports_thai(info.cmap):
+                return info.choice,info
+        except Exception:
+            continue
+    fb=resolve_thai_fallback_font()
+    return fb.choice,fb
 
 
 def _match_custom_font_record(text):
@@ -1322,22 +1482,34 @@ def _adapt_punctuation(text,cmap):
 
 
 def _prepare_render_text_and_font(raw_text,chosen):
-    """Adapt text to `chosen` font; if legacy font lacks core letters/digits, fall back to `FONT_NAME`."""
-    from windows_text import find_fallback_font_for_char
-    info=resolve_font(chosen)
+    """Adapt text to `chosen` font; if font is missing or lacks Thai glyphs/diacritics, fall back to a full Thai font."""
+    from windows_text import find_fallback_font_for_char, font_supports_thai
+    has_thai_text=_contains_thai(raw_text)
+    try:
+        info=resolve_font(chosen)
+    except Exception:
+        chosen,info=resolve_safe_thai_font_choice(chosen,raw_text,require_thai=has_thai_text or True)
+    # Never let an English-only or incomplete font render Thai text (prevents missing vowels/tone marks or □ boxes).
+    if has_thai_text and (
+        not font_supports_thai(info.cmap)
+        or any(('\u0e00'<=ch<='\u0e7f') and ord(ch) not in info.cmap for ch in raw_text)
+    ):
+        fb_info=resolve_thai_fallback_font()
+        fb_adapted=_adapt_punctuation(raw_text,fb_info.cmap)
+        return fb_adapted,fb_info,fb_info.choice
     adapted=_adapt_punctuation(raw_text,info.cmap)
     missing=[
         ch for ch in adapted
         if not ch.isspace() and ord(ch) not in info.cmap and find_fallback_font_for_char(ch) is None
     ]
     if missing and chosen!=FONT_NAME:
-        fb_info=resolve_font(FONT_NAME)
+        fb_info=resolve_thai_fallback_font()
         fb_adapted=_adapt_punctuation(raw_text,fb_info.cmap)
         if not any(
             ord(ch) not in fb_info.cmap and find_fallback_font_for_char(ch) is None
             for ch in fb_adapted if not ch.isspace()
         ):
-            return fb_adapted,fb_info,FONT_NAME
+            return fb_adapted,fb_info,fb_info.choice
     if missing:
         stripped=''.join(
             (ch if (ch.isspace() or ord(ch) in info.cmap or find_fallback_font_for_char(ch) is not None) else ' ')
@@ -3346,6 +3518,7 @@ def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
     raw_spans=normalize_color_spans(layer.get('color_spans'),len(render_text))
     line_spans=None
     if raw_spans:
+        from windows_text import font_supports_thai
         span_font_cache={}
         for sp in raw_spans:
             sp_font=sp.get('font')
@@ -3359,9 +3532,22 @@ def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
                         'italic':fi.italic,
                         'cmap':fi.cmap,
                         'postscript':fi.postscript,
+                        'has_thai':font_supports_thai(fi.cmap),
                     }
                 except Exception:
-                    span_font_cache[sp_font]=None
+                    try:
+                        _,fi=resolve_safe_thai_font_choice(sp_font,render_text,require_thai=True)
+                        span_font_cache[sp_font]={
+                            'path':str(fi.path),
+                            'family':fi.family,
+                            'weight':fi.weight,
+                            'italic':fi.italic,
+                            'cmap':fi.cmap,
+                            'postscript':fi.postscript,
+                            'has_thai':font_supports_thai(fi.cmap),
+                        }
+                    except Exception:
+                        span_font_cache[sp_font]=None
         line_spans=[[] for _ in lines]
         pos=0
         for li,line in enumerate(lines):
@@ -3379,7 +3565,11 @@ def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
                     if 'size' in sp:
                         entry['size']=float(sp['size'])
                     if 'font' in sp and span_font_cache.get(sp['font']) is not None:
-                        entry['font_meta']=span_font_cache[sp['font']]
+                        fmeta=span_font_cache[sp['font']]
+                        span_sub=line[ov_s-l_start:ov_e-l_start]
+                        # Never let an English-only inline font drop Thai vowels/diacritics
+                        if not _contains_thai(span_sub) or fmeta.get('has_thai'):
+                            entry['font_meta']=fmeta
                     if len(entry)>2:
                         line_spans[li].append(entry)
             pos=l_end+1
@@ -3467,9 +3657,11 @@ def composite_text_crop(crop,bubbles,origin):
         layer=bubble.text_layer;b=layer['box']
         stroke_cfg=layer.get('stroke') or {}
         glow_cfg=layer.get('outer_glow') or {}
-        pad=(max(1,min(20,int(stroke_cfg.get('size',3))))+4) if stroke_cfg.get('enabled') else 0
+        pad=max(24,int(round(float(layer.get('font_size') or 24)*0.6)))
+        if stroke_cfg.get('enabled'):
+            pad+=max(1,min(20,int(stroke_cfg.get('size',3))))+4
         if glow_cfg.get('enabled'):
-            pad+=min(180,max(4,int(round(int(glow_cfg.get('size',12))*1.5))+4))
+            pad+=min(220,max(6,int(round(int(glow_cfg.get('size',12))*1.5))+6))
         if b[2]+pad<=x or b[0]-pad>=x+crop.width or b[3]+pad<=y or b[1]-pad>=y+crop.height:continue
         tile=rendered_tile(layer['text'],layer['font_size'],layer.get('font_choice',FONT_NAME))
         if layer.get('color')==[255,255,255]:

@@ -2,13 +2,14 @@
 import ctypes as c
 from ctypes import wintypes as w
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
 import struct
 import threading
 import uuid
-from PIL import Image
+from PIL import Image, ImageOps
 
 COMPONENT_VERSION='5.0'
 SSAA_SMALL_FONT_THRESHOLD=60
@@ -16,6 +17,51 @@ SSAA_SCALE_SMALL=3
 SSAA_SCALE_LARGE=2
 MAX_RENDER_FONT_SIZE=720
 MAX_RENDER_DIB_PIXELS=80_000_000
+THAI_SAFE_TOP_RATIO=0.55
+THAI_SAFE_BOTTOM_RATIO=0.45
+THAI_SAFE_SIDE_RATIO=0.65
+_THAI_COMBINING_MARKS=frozenset(
+    '\u0e31\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e3a'
+    '\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d\u0e4e'
+)
+_THAI_REQUIRED_CODEPOINTS=(
+    0x0E01,  # ก
+    0x0E23,  # ร
+    0x0E31,  # ั
+    0x0E34,  # ิ
+    0x0E35,  # ี
+    0x0E36,  # ึ
+    0x0E37,  # ื
+    0x0E38,  # ุ
+    0x0E39,  # ู
+    0x0E48,  # ่
+    0x0E49,  # ้
+    0x0E4A,  # ๊
+    0x0E4B,  # ๋
+)
+
+
+def font_supports_thai(cmap):
+    """Return True iff `cmap` contains Thai consonants plus upper/lower vowels and tone marks."""
+    if not cmap:
+        return False
+    return all(cp in cmap for cp in _THAI_REQUIRED_CODEPOINTS)
+
+
+def compute_safe_dib_margins(font_size, ascent=0, descent=0, extra_pad=0):
+    """Return safe (top, bottom, side) DIB margins guaranteeing Thai stacked diacritics and FX never clip.
+
+    Guarantees at least 0.45 * font_size top and 0.35 * font_size bottom (using 0.55 / 0.45 + metric headroom
+    and at least 1.0 * font_size) plus any requested Stroke/Outer Glow padding.
+    """
+    sz=max(6.0,float(font_size or 24))
+    asc=max(0.0,float(ascent or 0))
+    desc=max(0.0,float(descent or 0))
+    fx=max(0,int(math.ceil(float(extra_pad or 0))))
+    top=max(int(math.ceil(sz)),int(math.ceil(sz*THAI_SAFE_TOP_RATIO+asc*0.50)))+fx
+    bottom=max(int(math.ceil(sz)),int(math.ceil(sz*THAI_SAFE_BOTTOM_RATIO+desc*0.65)))+fx
+    side=max(int(math.ceil(sz)),int(math.ceil(sz*THAI_SAFE_SIDE_RATIO+asc*0.25)))+fx
+    return top,bottom,side
 
 
 def choose_ssaa_scale(font_size, scale_override=None):
@@ -93,6 +139,8 @@ def rotate_rgba_premultiplied(tile_rgba, angle_deg):
     rgba=tile_rgba.convert('RGBA')
     if abs(float(angle_deg))<0.05:
         return rgba
+    # Add a 4px transparent safety border so BICUBIC filtering never clips extreme Thai tone marks/vowels at corners.
+    rgba=ImageOps.expand(rgba,border=4,fill=(0,0,0,0))
     arr=np.asarray(rgba,dtype=np.float32)
     a=arr[:,:,3]*(1.0/255.0)
     rot_ang=-float(angle_deg)
@@ -208,7 +256,7 @@ def read_windows_font_face(path, font_index=0):
         full_name=(names.getDebugName(4) or '').strip()
         ps_name=(names.getDebugName(6) or _font_slug(full_name or typo_family) or p.stem).strip()
         cmap=font.getBestCmap() or {}
-        has_thai=bool(0x0E01 in cmap and 0x0E23 in cmap)
+        has_thai=font_supports_thai(cmap)
     if full_name:
         display_name=full_name
     elif subfamily and subfamily.lower() not in ('regular','normal'):
@@ -413,6 +461,10 @@ def find_fallback_font_for_char(ch, primary_cmap=None, fallback_fonts=None):
         return None
     cp=ord(ch)
     if cp>0xFFFF:
+        return None
+    # Never route Thai letters/vowels/tone marks through symbol fallback fonts (e.g. Arial/Segoe Symbol),
+    # because splitting Thai clusters breaks Uniscribe diacritic stacking and drops vowels.
+    if 0x0E00<=cp<=0x0E7F:
         return None
     if primary_cmap is not None and cp in primary_cmap:
         return None
@@ -712,8 +764,10 @@ class TextRenderer:
                 self.cache[text]=(total_w,max_h or self.size)
         return self.cache[text]
 
-    def _draw_line_runs(self,line,x0,y0,lh,spacing,width,height,spans_for_line=None,rgb_arr=None):
+    def _draw_line_runs(self,line,x0,y0,lh,spacing,width,height,spans_for_line=None,rgb_arr=None,band_y0=None,band_y1=None):
         runs=self._line_runs(line)
+        eff_y0=max(0,y0-max(2,self.size//2)) if band_y0 is None else max(0,min(height,int(band_y0)))
+        eff_y1=min(height,y0+max(lh,spacing)+max(2,self.size//2)) if band_y1 is None else max(0,min(height,int(band_y1)))
         if runs is None:
             analysis=self.analyse(line)
             try:
@@ -726,8 +780,6 @@ class TextRenderer:
                         acc+=2 if ord(ch)>0xFFFF else 1
                         u16_offsets.append(acc)
                     n_chars=len(line)
-                    band_y0=max(0,y0-max(2,self.size//2))
-                    band_y1=min(height,y0+max(lh,spacing)+max(2,self.size//2))
                     for s_idx,e_idx,sp_rgb in spans_for_line:
                         s_c=max(0,min(n_chars,int(s_idx)))
                         e_c=max(0,min(n_chars,int(e_idx)))
@@ -741,17 +793,15 @@ class TextRenderer:
                         if r1==0 and r2==0:
                             px0=max(0,min(width,x0+min(xs.value,xe.value)))
                             px1=max(0,min(width,x0+max(xs.value,xe.value)))
-                            if px1>px0:
-                                rgb_arr[band_y0:band_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
-                                rgb_arr[band_y0:band_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
-                                rgb_arr[band_y0:band_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
+                            if px1>px0 and eff_y1>eff_y0:
+                                rgb_arr[eff_y0:eff_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
+                                rgb_arr[eff_y0:eff_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
+                                rgb_arr[eff_y0:eff_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
             finally:
                 self.u.ScriptStringFree(c.byref(analysis))
             return
 
         cur_x=x0
-        band_y0=max(0,y0-max(2,self.size//2))
-        band_y1=min(height,y0+max(lh,spacing)+max(2,self.size//2))
         try:
             for run in runs:
                 rtxt=run['text']
@@ -790,10 +840,10 @@ class TextRenderer:
                             if r1==0 and r2==0:
                                 px0=max(0,min(width,cur_x+min(xs.value,xe.value)))
                                 px1=max(0,min(width,cur_x+max(xs.value,xe.value)))
-                                if px1>px0:
-                                    rgb_arr[band_y0:band_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
-                                    rgb_arr[band_y0:band_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
-                                    rgb_arr[band_y0:band_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
+                                if px1>px0 and eff_y1>eff_y0:
+                                    rgb_arr[eff_y0:eff_y1,px0:px1,0]=max(0,min(255,int(sp_rgb[0])))
+                                    rgb_arr[eff_y0:eff_y1,px0:px1,1]=max(0,min(255,int(sp_rgb[1])))
+                                    rgb_arr[eff_y0:eff_y1,px0:px1,2]=max(0,min(255,int(sp_rgb[2])))
                 finally:
                     self.u.ScriptStringFree(c.byref(analysis))
                 cur_x+=rw
@@ -803,9 +853,12 @@ class TextRenderer:
     def render(self,lines):
         spacing=round(self.size*1.2)
         sizes=[self.measure(line) for line in lines]
-        width=max(v[0] for v in sizes)+self.size*2
-        height=max(v[1] for v in sizes)+(len(lines)-1)*spacing+self.size*2
-        if width*height>12_000_000:raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
+        max_w=max((v[0] for v in sizes),default=0)
+        max_h=max(max((v[1] for v in sizes),default=self.size),self.primary_height)
+        top_pad,bot_pad,side_pad=compute_safe_dib_margins(self.size,self.primary_ascent,self.primary_descent)
+        width=max(2,max_w+side_pad*2)
+        height=max(2,top_pad+(len(lines)-1)*spacing+max_h+bot_pad)
+        if width*height>MAX_RENDER_DIB_PIXELS:raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
         header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
         bits=c.c_void_p();bitmap=self.g.CreateDIBSection(self.dc,c.byref(header),0,c.byref(bits),None,0)
         if not bitmap:raise RuntimeError('สร้างภาพตัวอย่างข้อความไม่สำเร็จ')
@@ -815,7 +868,7 @@ class TextRenderer:
             for index,line in enumerate(lines):
                 if not line:continue
                 lw,lh=sizes[index]
-                self._draw_line_runs(line,(width-lw)//2,self.size+index*spacing,lh,spacing,width,height)
+                self._draw_line_runs(line,side_pad+(max_w-lw)//2,top_pad+index*spacing,lh,spacing,width,height)
             self.g.GdiFlush()
             rgb=Image.frombytes('RGB',(width,height),c.string_at(bits,width*height*4),'raw','BGRX')
             alpha=rgb.getchannel('R').point(lambda x:255-x)
@@ -831,9 +884,19 @@ class TextRenderer:
         if not line:
             return []
         fallback_fonts=None
-        n=len(line)
         runs=[]
         for idx,ch in enumerate(line):
+            # Keep Thai combining vowels/tone marks in the same shaping run as their base consonant so Uniscribe
+            # always stacks diacritics properly and never drops or detaches them.
+            if ch in _THAI_COMBINING_MARKS and runs and runs[-1]['text'] and not runs[-1]['text'][-1].isspace():
+                prev_meta=runs[-1]['font_meta']
+                prev_cmap=(prev_meta.get('cmap') if prev_meta is not None else self.primary_cmap)
+                if prev_cmap is None and prev_meta is not None and prev_meta.get('path'):
+                    prev_cmap=get_font_cmap(prev_meta['path'])
+                if not prev_cmap or ord(ch) in prev_cmap:
+                    runs[-1]['end']=idx+1
+                    runs[-1]['text']+=ch
+                    continue
             eff_size=self.size
             eff_meta=None
             for sp in (spans_for_line or ()):
@@ -876,6 +939,8 @@ class TextRenderer:
         line_runs_list=[]
         line_metrics=[]
         max_any_size=self.size
+        max_any_asc=self.primary_ascent
+        max_any_desc=self.primary_descent
         try:
             for li,line in enumerate(lines):
                 spans_l=(line_spans[li] if (line_spans and li<len(line_spans)) else None)
@@ -902,6 +967,10 @@ class TextRenderer:
                     if r['size']>max_sz:max_sz=r['size']
                 if max_sz>max_any_size:
                     max_any_size=max_sz
+                if max_asc>max_any_asc:
+                    max_any_asc=max_asc
+                if max_desc>max_any_desc:
+                    max_any_desc=max_desc
                 line_runs_list.append(measured_runs)
                 line_metrics.append({
                     'width':total_w,
@@ -914,15 +983,16 @@ class TextRenderer:
             self.g.SelectObject(self.dc,self.font)
 
         max_w=max((m['width'] for m in line_metrics),default=0)
-        pad=max(self.size,max_any_size)
+        top_pad,bot_pad,side_pad=compute_safe_dib_margins(max_any_size,max_any_asc,max_any_desc)
         baselines=[]
         for li,m in enumerate(line_metrics):
             if li==0:
-                baselines.append(pad+m['ascent'])
+                baselines.append(top_pad+m['ascent'])
             else:
                 baselines.append(baselines[-1]+m['leading'])
-        width=max(2,max_w+pad*2)
-        height=max(2,baselines[-1]+line_metrics[-1]['descent']+pad)
+        width=max(2,max_w+side_pad*2)
+        max_bottom=max(baselines[li]+line_metrics[li]['descent'] for li in range(len(lines)))
+        height=max(2,max_bottom+bot_pad)
         if width*height>MAX_RENDER_DIB_PIXELS:
             raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
         header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
@@ -942,21 +1012,24 @@ class TextRenderer:
                 m=line_metrics[li]
                 lw=m['width']
                 if align=='left':
-                    x0=pad
+                    x0=side_pad
                 elif align=='right':
-                    x0=pad+(max_w-lw)
+                    x0=side_pad+(max_w-lw)
                 else:
-                    x0=pad+(max_w-lw)//2
+                    x0=side_pad+(max_w-lw)//2
                 base_y=baselines[li]
-                band_y0=max(0,base_y-m['ascent']-max(4,m['max_size']//2))
-                band_y1=min(height,base_y+m['descent']+max(4,m['max_size']//2))
-                if li>0:
-                    mid_prev=(baselines[li-1]+m['descent']+base_y-m['ascent'])//2
-                    band_y0=max(band_y0,min(base_y-m['ascent'],mid_prev))
-                if li+1<len(lines):
+                if li==0:
+                    band_y0=0
+                else:
+                    prev_m=line_metrics[li-1]
+                    mid_prev=(baselines[li-1]+prev_m['descent']+base_y-m['ascent'])//2
+                    band_y0=max(0,min(base_y-m['ascent'],mid_prev))
+                if li+1>=len(lines):
+                    band_y1=height
+                else:
                     next_m=line_metrics[li+1]
                     mid_next=(base_y+m['descent']+baselines[li+1]-next_m['ascent'])//2
-                    band_y1=min(band_y1,max(base_y+m['descent'],mid_next))
+                    band_y1=min(height,max(base_y+m['descent'],mid_next))
                 spans_l=(line_spans[li] if (line_spans and li<len(line_spans)) else None)
                 color_spans_l=[]
                 if spans_l:
@@ -1097,10 +1170,10 @@ class TextRenderer:
         spacing=round(self.size*1.2)
         sizes=[self.measure(line) for line in lines]
         max_w=max((v[0] for v in sizes),default=0)
-        max_h=max((v[1] for v in sizes),default=self.size)
-        pad=self.size
-        width=max(2,max_w+pad*2)
-        height=max(2,max_h+(len(lines)-1)*spacing+pad*2)
+        max_h=max(max((v[1] for v in sizes),default=self.size),self.primary_height)
+        top_pad,bot_pad,side_pad=compute_safe_dib_margins(self.size,self.primary_ascent,self.primary_descent)
+        width=max(2,max_w+side_pad*2)
+        height=max(2,top_pad+(len(lines)-1)*spacing+max_h+bot_pad)
         if width*height>MAX_RENDER_DIB_PIXELS:
             raise ValueError('พื้นที่ข้อความใหญ่เกินไป')
         header=BITMAPINFOHEADER(c.sizeof(BITMAPINFOHEADER),width,-height,1,32,0,0,0,0,0,0)
@@ -1114,19 +1187,22 @@ class TextRenderer:
         rgb_arr[:,:,2]=max(0,min(255,int(base_color[2])))
         try:
             c.memset(bits,255,width*height*4)
+            n_lines=len(lines)
             for index,line in enumerate(lines):
                 if not line:
                     continue
                 lw,lh=sizes[index]
                 if align=='left':
-                    x0=pad
+                    x0=side_pad
                 elif align=='right':
-                    x0=pad+(max_w-lw)
+                    x0=side_pad+(max_w-lw)
                 else:
-                    x0=pad+(max_w-lw)//2
-                y0=pad+index*spacing
+                    x0=side_pad+(max_w-lw)//2
+                y0=top_pad+index*spacing
+                band_y0=0 if index==0 else max(0,y0-max(2,(spacing-lh)//2 if spacing>lh else 2))
+                band_y1=height if index+1>=n_lines else min(height,y0+spacing)
                 spans_for_line=(norm_color_spans[index] if (norm_color_spans and index<len(norm_color_spans)) else None)
-                self._draw_line_runs(line,x0,y0,lh,spacing,width,height,spans_for_line=spans_for_line,rgb_arr=rgb_arr)
+                self._draw_line_runs(line,x0,y0,lh,spacing,width,height,spans_for_line=spans_for_line,rgb_arr=rgb_arr,band_y0=band_y0,band_y1=band_y1)
             self.g.GdiFlush()
             raw_rgb=Image.frombytes('RGB',(width,height),c.string_at(bits,width*height*4),'raw','BGRX')
             alpha=raw_rgb.getchannel('R').point(lambda x:255-x)

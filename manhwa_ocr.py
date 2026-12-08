@@ -2270,7 +2270,14 @@ def _normalize_mtp_box(raw_b, W, H, tl_center=None):
 
 
 def read_mtp(mtp_file, cancel, emit, extract_dir=None):
-    from text_layout import FRAME_TYPE_LABELS,extract_frame_tag,fast_direct_layer,normalize_font_choice,resolve_font
+    from text_layout import (
+        FRAME_TYPE_LABELS,
+        extract_frame_tag,
+        fast_direct_layer,
+        normalize_font_choice,
+        resolve_font,
+        resolve_safe_thai_font_choice,
+    )
     emit(('log',f'กำลังอ่านไฟล์ .mtp: {mtp_file.name}…'))
     data=json.loads(mtp_file.read_text(encoding='utf-8-sig'))
     files_list=data.get('files')
@@ -2292,13 +2299,17 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
     tl_all=data.get('textLayersData') if isinstance(data.get('textLayersData'),dict) else {}
     ov_all=data.get('studioImageOverlays') if isinstance(data.get('studioImageOverlays'),dict) else {}
 
-    def safe_font(raw_name):
-        cand=normalize_font_choice(raw_name)
+    def safe_font(raw_name, text=''):
         try:
-            resolve_font(cand)
-            return cand
+            choice_name, _ = resolve_safe_thai_font_choice(raw_name, text=text, require_thai=True)
+            return choice_name
         except Exception:
-            return DEFAULT_FONT_CHOICE
+            cand=normalize_font_choice(raw_name)
+            try:
+                resolve_font(cand)
+                return cand
+            except Exception:
+                return DEFAULT_FONT_CHOICE
 
     pages_out=[]
     total_bubbles=0;total_patches=0;total_laid=0
@@ -2365,7 +2376,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             locked_type=t_it.get('studioLockedFrameType') or (tl.get('studioLockedFrameType') if tl else None)
             ftype=locked_type if locked_type in FRAME_TYPE_LABELS else MTP_TYPE_TO_FRAME.get(ft_raw,'normal')
             raw_font=(tl.get('fontFamily') if tl else None) or font_reg.get(ft_raw) or DEFAULT_FONT_CHOICE
-            f_choice=safe_font(raw_font)
+            f_choice=safe_font(raw_font, trn_txt)
 
             b_obj=Bubble(
                 box=bbox,
@@ -2412,7 +2423,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                 score=0.99,
                 engine='MTP',
                 reviewed=True,
-                font_choice=safe_font(tl.get('fontFamily') or DEFAULT_FONT_CHOICE),
+                font_choice=safe_font(tl.get('fontFamily') or DEFAULT_FONT_CHOICE, trn_txt),
                 frame_type=tl['studioLockedFrameType'] if tl.get('studioLockedFrameType') in FRAME_TYPE_LABELS else MTP_TYPE_TO_FRAME.get(ft_raw,'normal'),
                 frame_type_locked=tl.get('studioLockedFrameType') in FRAME_TYPE_LABELS,
             )
@@ -2472,9 +2483,32 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                     saved=editor_layers.get(b_obj.id)
                     if saved:
                         from text_layout import validate_layer
-                        validate_layer(saved)
+                        sanitized_saved=dict(saved)
+                        raw_saved_font=sanitized_saved.get('font_choice') or b_obj.font_choice or DEFAULT_FONT_CHOICE
+                        safe_choice,safe_info=resolve_safe_thai_font_choice(
+                            raw_saved_font,
+                            text=str(sanitized_saved.get('text') or b_obj.translation or ''),
+                            require_thai=True,
+                        )
+                        sanitized_saved['font']=safe_info.postscript
+                        if safe_choice!=DEFAULT_FONT_CHOICE:
+                            sanitized_saved['font_choice']=safe_choice
+                        else:
+                            sanitized_saved.pop('font_choice',None)
+                        if isinstance(sanitized_saved.get('color_spans'),list):
+                            fixed_spans=[]
+                            for sp in sanitized_saved['color_spans']:
+                                if isinstance(sp,dict) and sp.get('font'):
+                                    sp_copy=dict(sp)
+                                    sp_safe,_=resolve_safe_thai_font_choice(sp.get('font'),text=b_obj.translation,require_thai=True)
+                                    sp_copy['font']=sp_safe
+                                    fixed_spans.append(sp_copy)
+                                else:
+                                    fixed_spans.append(sp)
+                            sanitized_saved['color_spans']=fixed_spans
+                        validate_layer(sanitized_saved)
                         fallback_ed=b_obj.text_layer.get('editor_box')
-                        merged_saved=dict(saved,bubble_box=list(b_obj.box),bubble_quad=b_obj.quad)
+                        merged_saved=dict(sanitized_saved,bubble_box=list(b_obj.box),bubble_quad=b_obj.quad)
                         if not (isinstance(merged_saved.get('editor_box'),list) and len(merged_saved['editor_box'])==4):
                             if fallback_ed:
                                 merged_saved['editor_box']=list(fallback_ed)
@@ -2488,13 +2522,14 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                             except (TypeError,ValueError):
                                 merged_saved.pop('visual_center',None)
                         b_obj.text_layer=merged_saved
-                        b_obj.custom_size=int(saved.get('custom_size',0))
-                        b_obj.custom_rotation=saved.get('custom_rotation')
-                        b_obj.custom_width=int(saved.get('custom_width',0))
-                        b_obj.text_offset=saved.get('text_offset',[])
+                        b_obj.custom_size=int(sanitized_saved.get('custom_size',0))
+                        b_obj.custom_rotation=sanitized_saved.get('custom_rotation')
+                        b_obj.custom_width=int(sanitized_saved.get('custom_width',0))
+                        b_obj.text_offset=sanitized_saved.get('text_offset',[])
                     b_obj.text_layer.update(layer_styles.get(b_obj.id,{}))
                     if b_obj.text_layer.get('font_choice'):
-                        b_obj.font_choice=b_obj.text_layer['font_choice']
+                        b_obj.font_choice=safe_font(b_obj.text_layer['font_choice'], b_obj.translation)
+                        b_obj.text_layer['font_choice']=b_obj.font_choice
                     total_laid+=1
                 except Exception as exc:
                     emit(('log',f'จัด Text {clean_name}: {exc}'))

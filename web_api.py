@@ -5230,9 +5230,31 @@ def _alpha_composite_clipped(canvas: Image.Image, tile: Image.Image, left: int, 
     canvas.alpha_composite(tile, (dx, dy), (sx, sy, sx + cw, sy + ch))
 
 
+JPG_EXPORT_DEFAULT_QUALITY = 95
+JPG_EXPORT_MIN_QUALITY = 80
+JPG_EXPORT_MAX_QUALITY = 100
+JPG_EXPORT_SUBSAMPLING = 0  # 4:4:4 chroma subsampling (zero chroma bleed on sharp text/stroke edges)
+JPG_EXPORT_OPTIMIZE = True
+
+
+def save_export_jpg(rgb_img: Image.Image, out: Path, quality: int = JPG_EXPORT_DEFAULT_QUALITY) -> Path:
+    """Save full-resolution RGB page as Photoshop-grade JPEG (4:4:4 subsampling=0, optimize=True, Q95..100)."""
+    q = max(JPG_EXPORT_MIN_QUALITY, min(JPG_EXPORT_MAX_QUALITY, int(round(float(quality)))))
+    rgb = rgb_img if rgb_img.mode == 'RGB' else rgb_img.convert('RGB')
+    rgb.save(
+        out,
+        format='JPEG',
+        quality=q,
+        subsampling=JPG_EXPORT_SUBSAMPLING,
+        optimize=JPG_EXPORT_OPTIMIZE,
+    )
+    return out
+
+
 def render_page_for_jpg(page, include_overlays: bool = True) -> Image.Image:
     """Directly composite clean/inpaint -> image_overlays -> SSAA Thai text (with color_spans & 4 fx) -> RGB.
 
+    Preserves 100% original page resolution (width x height) and never crops text tiles to bubble_box/editor_box.
     Shared 1:1 by both Export JPG and Export PNG (lossless 100%).
     """
     from text_layout import composite_rich_text_on_canvas, is_current
@@ -5318,9 +5340,12 @@ def export(key: str, d: dict):
     if fmt == 'mtp' and d.get('backend') not in (None, '', 'photoshop', 'photopea'):
         raise ValueError('ตัวเลือกส่งออกไม่ถูกต้อง')
     try:
-        jpg_quality = max(80, min(100, int(round(float(d.get('jpg_quality', 95))))))
+        jpg_quality = max(
+            JPG_EXPORT_MIN_QUALITY,
+            min(JPG_EXPORT_MAX_QUALITY, int(round(float(d.get('jpg_quality', JPG_EXPORT_DEFAULT_QUALITY))))),
+        )
     except Exception:
-        jpg_quality = 95
+        jpg_quality = JPG_EXPORT_DEFAULT_QUALITY
     include_overlays = bool(d.get('include_overlays', True))
     scope = str(d.get('scope') or 'all').strip().lower()
     if scope not in ('all', 'current'):
@@ -5384,7 +5409,7 @@ def export(key: str, d: dict):
                     if is_png:
                         rgb_img.save(out, format='PNG', compress_level=4)
                     else:
-                        rgb_img.save(out, format='JPEG', quality=jpg_quality, subsampling=0, optimize=True)
+                        save_export_jpg(rgb_img, out, quality=jpg_quality)
                     print(f'Exported {out.name} ({perf_counter()-started:.2f}s)', flush=True)
                     files.append(out)
                     progress['value'] = int(step_idx * 95 / total_export)
