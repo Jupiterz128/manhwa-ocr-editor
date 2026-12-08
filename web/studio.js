@@ -5963,6 +5963,7 @@ function enterMaskModeInstant(freehand=false){
  samplingPixel=false;
  erase=false;
  $('maskMethod').value='lama';
+ if($('maskAutoHalo'))$('maskAutoHalo').checked=false;
  if(!prevWasMask){prevView=view;prevMove=move}
  compareOriginal=false;
  move=false;
@@ -6148,6 +6149,7 @@ async function runSfxMaskCurrentPage(){
  samplingPixel=false;
  erase=false;
  $('maskMethod').value='lama';
+ if($('maskAutoHalo'))$('maskAutoHalo').checked=true;
  prevView=view;
  prevMove=move;
  compareOriginal=false;
@@ -6263,10 +6265,10 @@ async function applyMaskEdit(){
   if(!maskEdit||tok!==maskSessionToken)return;
   const methodVal=$('maskMethod').value;
   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
-  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:true;
+  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:false;
   const payload=isFreehand
    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal,auto_expand_glow:autoHalo}
-   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal};
+   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal,auto_expand_glow:autoHalo};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_apply',payload,{timeoutMs:90000});
   pages[pageIdx]=res.page;
   if(res?.before_clean_snap_id&&res?.after_clean_snap_id&&key===projKey&&n===pageIdx){
@@ -6320,10 +6322,10 @@ async function previewMaskEdit(engine="lama"){
   if(!maskEdit||tok!==maskSessionToken)return;
   const methodVal=$('maskMethod').value;
   const colorVal=methodVal==='solid'?triplet($('solidColor').value):null;
-  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:true;
+  const autoHalo=$('maskAutoHalo')?!!$('maskAutoHalo').checked:false;
   const payload=isFreehand
    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,engine,method:methodVal,color:colorVal,auto_expand_glow:autoHalo}
-   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal};
+   : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal,auto_expand_glow:autoHalo};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_preview',payload,{timeoutMs:120000});
   hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
   bars();image();draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success');

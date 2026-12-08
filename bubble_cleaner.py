@@ -20,12 +20,28 @@ def lama_model_path():
     return Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ManhwaOCREditor'/'lama_models'/'big-lama.pt'
 
 
-class LamaModel:
-    """Native large generator or legacy TorchScript with Snap-to-8 Dynamic ROI (96 px context) + Reflection Padding.
+def dynamic_lama_context_pad(mask_span: int, *, sfx_glow: bool = False) -> int:
+    """Compute a balanced LaMa ROI context pad from mask span.
 
-    Providing 96 px of clean surrounding structure lets Fast Fourier Convolutions
-    continue hair strands, collar lines, window frames and wall tiles straight
-    across removed lettering without pulling distant panel borders into the fill.
+    Normal cleaning (M, J, 3 Clean): 32-64 px so LaMa sees local interior
+    context (such as white speech bubbles) instead of pulling distant hair
+    strands or vertical speedlines across bubble borders.
+    SFX / auto-halo mode: 96-128 px to preserve wide artwork continuity behind
+    glowing SFX.
+    """
+    span = max(1, int(mask_span))
+    if sfx_glow:
+        return int(np.clip(round(span * 0.65), 96, 128))
+    return int(np.clip(round(span * 0.45), 32, 64))
+
+
+class LamaModel:
+    """Native large generator or legacy TorchScript with Snap-to-8 Dynamic ROI + Reflection Padding.
+
+    Uses a balanced dynamic ROI context (32-64 px for normal cleaning; 96-128 px
+    when explicitly requested for SFX/auto-halo) so Fast Fourier Convolutions
+    reconstruct local backgrounds cleanly without pulling distant dark hair or
+    speedlines across white bubble borders.
     """
     def __init__(self, legacy=False):
         import torch
@@ -76,11 +92,9 @@ class LamaModel:
         ys,xs=np.nonzero(full_mask)
         mask_span=max(int(xs.max())-int(xs.min())+1,int(ys.max())-int(ys.min())+1)
         if context_pad is not None and int(context_pad)>0:
-            ctx=max(96,int(context_pad))
-        elif mask_span>=40:
-            ctx=128
+            ctx=max(24,min(256,int(context_pad)))
         else:
-            ctx=96
+            ctx=dynamic_lama_context_pad(mask_span,sfx_glow=False)
         x0=max(0,int(xs.min())-ctx);y0=max(0,int(ys.min())-ctx)
         x1=min(W,int(xs.max())+1+ctx);y1=min(H,int(ys.max())+1+ctx)
         if x1-x0<48 and W>=48:
@@ -880,7 +894,11 @@ def _feather_lama_output(arr, result, mask, feather_px):
 
 
 def expand_glow_halo_mask(image, mask, *, safe=None, min_expand_px=6, max_expand_px=14):
-    """Auto-expand mask outward (+6..+14px) when a chroma/luminance Outer Glow halo hugs the mask rim."""
+    """Auto-expand mask outward (+6..+14px) when a chroma/luminance Outer Glow halo hugs the mask rim.
+
+    Respects a gradient edge barrier so expansion never crosses dark bubble borders,
+    black hair strands, or crisp dark speedlines/lineart.
+    """
     base = (np.asarray(mask) > 0)
     if not np.any(base):
         return (base.astype(np.uint8) * 255)
@@ -895,16 +913,46 @@ def expand_glow_halo_mask(image, mask, *, safe=None, min_expand_px=6, max_expand
     max_px = max(2, min(28, int(round(max_expand_px))))
     min_px = max(1, min(max_px, int(round(min_expand_px))))
 
+    # Gradient edge barrier: prevent halo expansion from eating into or crossing
+    # dark bubble outlines, black hair strands, or sharp dark speedlines.
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    max_ch = np.max(arr, axis=2)
+    grad3 = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    dark_ink_out = (gray <= 110) & (max_ch <= 125) & (~base)
+    edge_barrier = np.zeros((h, w), dtype=bool)
+    if np.any(dark_ink_out):
+        near_dark_out = cv2.dilate(dark_ink_out.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        sharp_dark_edge = (grad3 >= 48) & near_dark_out & (~base)
+        if np.any(sharp_dark_edge):
+            _, dk_labels, _, _ = cv2.connectedComponentsWithStats(dark_ink_out.astype(np.uint8))
+            touch_labels = np.unique(dk_labels[sharp_dark_edge & dark_ink_out])
+            dark_wall = np.zeros((h, w), dtype=bool)
+            for lbl in touch_labels:
+                if lbl > 0:
+                    dark_wall |= (dk_labels == lbl)
+            edge_rim = cv2.dilate(sharp_dark_edge.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            edge_barrier = (dark_wall | edge_rim) & (~base)
+
+    passable = allowed & (~edge_barrier)
+    _, reach_labels, _, _ = cv2.connectedComponentsWithStats((base | passable).astype(np.uint8))
+    same_side = np.zeros((h, w), dtype=bool)
+    for lbl in np.unique(reach_labels[base]):
+        if lbl > 0:
+            same_side |= (reach_labels == lbl)
+    same_side &= passable
+
     dist_out = cv2.distanceTransform((~base).astype(np.uint8), cv2.DIST_L2, 5)
-    inner_ring = (dist_out > 0.0) & (dist_out <= 6.0) & allowed
+    inner_ring = (dist_out > 0.0) & (dist_out <= 6.0) & same_side
     if np.count_nonzero(inner_ring) < 8:
         return (base.astype(np.uint8) * 255)
 
-    ref_ring = (dist_out >= float(max_px + 6)) & (dist_out <= float(max_px + 30)) & allowed
+    ref_ring = (dist_out >= float(max_px + 6)) & (dist_out <= float(max_px + 30)) & same_side
     if np.count_nonzero(ref_ring) < 24:
-        ref_ring = (dist_out >= float(max_px + 2)) & (dist_out <= float(max_px + 28)) & allowed
+        ref_ring = (dist_out >= float(max_px + 2)) & (dist_out <= float(max_px + 28)) & same_side
     if np.count_nonzero(ref_ring) < 20:
-        ref_ring = (dist_out > float(max_px)) & allowed
+        ref_ring = (dist_out > float(max_px)) & same_side
+    if np.count_nonzero(ref_ring) < 16:
+        ref_ring = (dist_out > 6.0) & same_side
     if np.count_nonzero(ref_ring) < 16:
         return (base.astype(np.uint8) * 255)
 
@@ -928,7 +976,7 @@ def expand_glow_halo_mask(image, mask, *, safe=None, min_expand_px=6, max_expand
     l_thresh = max(18.0 if busy_bg else 10.0, bg_dL_p80 * (1.85 if busy_bg else 1.45) + (9.0 if busy_bg else 5.0))
     rgb_thresh = max(24.0 if busy_bg else 12.0, bg_dRGB_p80 * (1.85 if busy_bg else 1.45) + (10.0 if busy_bg else 5.0))
 
-    band = (dist_out > 0.0) & (dist_out <= float(max_px)) & allowed
+    band = (dist_out > 0.0) & (dist_out <= float(max_px)) & same_side
     halo_cand = band & ((dC >= c_thresh) | (dL >= l_thresh) | (dRGB >= rgb_thresh))
     if not np.any(halo_cand & inner_ring):
         return (base.astype(np.uint8) * 255)
@@ -964,10 +1012,15 @@ def expand_glow_halo_mask(image, mask, *, safe=None, min_expand_px=6, max_expand
         ) > 0
         expanded_halo |= min_ring
 
-    out = base | (expanded_halo & (dist_out <= float(max_px + 2)) & allowed)
+    cand_out = base | (expanded_halo & (dist_out <= float(max_px + 2)) & same_side)
+    _, out_labels, _, _ = cv2.connectedComponentsWithStats(cand_out.astype(np.uint8))
+    out = np.zeros((h, w), dtype=bool)
+    for lbl in np.unique(out_labels[base]):
+        if lbl > 0:
+            out |= (out_labels == lbl)
     out_u8 = out.astype(np.uint8) * 255
     out_u8 = cv2.morphologyEx(out_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    out_u8[~allowed] = 0
+    out_u8[~same_side] = 0
     out_u8[base] = 255
     return out_u8
 
@@ -1019,6 +1072,7 @@ class Cleaner:
         if not np.any(mask):raise ValueError('ไม่มีมาสก์ตัวอักษร — อ่าน OCR ก่อนหรือระบายมาสก์ในหน้าคลีน')
         eff_ctx=int(context_pad) if context_pad is not None else int(getattr(region,'context_pad',0) or 0)
         eff_feather=int(feather_px) if feather_px is not None else int(getattr(region,'feather_px',0) or 0)
+        explicit_feather=(feather_px is not None) or (getattr(region,'feather_px',0) not in (None,0))
         sampled=None;variation=float('inf');surface=None;error=float('inf')
         trusted=background_samples(mask,region.safe)
         sample_px=int(np.count_nonzero(trusted))
@@ -1078,12 +1132,16 @@ class Cleaner:
                 if not status['ready']:raise RuntimeError(status['message'])
             if chosen!='legacy_big_lama':predictor=self.lama
             mys,mxs=np.nonzero(mask)
-            active_span=max(int(mys.max()-mys.min())+1,int(mxs.max()-mxs.min())+1)+192
+            mask_span=max(int(mys.max()-mys.min())+1,int(mxs.max()-mxs.min())+1)
+            pad_est=eff_ctx if eff_ctx>0 else dynamic_lama_context_pad(mask_span,sfx_glow=False)
+            active_span=mask_span+pad_est*2
             check_span=active_span if isinstance(predictor,LamaModel) else max(region.image.size)
             if check_span>2048 and not getattr(predictor,'large',False):
                 raise ValueError('LaMa รองรับกรอบด้านยาวไม่เกิน 2048 px ในรุ่นนี้ กรุณาเลือกกรอบเล็กลง')
             if isinstance(predictor,LamaModel):
                 result=np.asarray(predictor(region.image,Image.fromarray(mask),context_pad=eff_ctx or None).convert('RGB'))
+                if not explicit_feather:
+                    eff_feather=2
             else:
                 result=np.asarray(predictor(region.image,Image.fromarray(mask)).convert('RGB'))
             self.last_diagnostics['lama_device']=str(getattr(predictor,'device','unknown'))

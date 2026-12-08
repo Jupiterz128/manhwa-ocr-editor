@@ -32,7 +32,7 @@ import manhwa_ocr as core
 import psd_import
 from sound_effects import SoundEffects
 sounds=SoundEffects()
-from bubble_cleaner import auto_region, build_sfx_mask, Cleaner, CleanRegion, compose_page, expand_glow_halo_mask, prepare_region, encode_region, decode_region, encode_patch, decode_patch, split_mask_cluster_boxes
+from bubble_cleaner import auto_region, build_sfx_mask, Cleaner, CleanRegion, compose_page, dynamic_lama_context_pad, expand_glow_halo_mask, prepare_region, encode_region, decode_region, encode_patch, decode_patch, split_mask_cluster_boxes
 from clean_quality import clean_checked, quality_note
 from text_layout import (
     DEFAULT_FONT_PRESETS,
@@ -2587,8 +2587,8 @@ def _paint_on_freehand_region(sess, points, radius, erase=False):
             safe=np.full((bh, bw), 255, dtype=np.uint8),
             boundary_found=False,
             manual_edited=True,
-            context_pad=128,
-            feather_px=5,
+            context_pad=0,
+            feather_px=2,
         )
         sess['region'] = reg
         sess['has_strokes'] = True
@@ -3719,6 +3719,8 @@ def batch_action(key: str, action: str, d: dict):
                     reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(im,item)
                     if reg is None:
                         continue
+                    reg.context_pad = 0
+                    reg.feather_px = 2
                     repaired, mask, method, quality = clean_checked(
                         cleaner, reg, cancel=cancel, reader=_make_verifier(reg)
                     )
@@ -3789,7 +3791,7 @@ def _make_region_from_full_mask(source, full_mask, pad=128, protected_boxes=None
         boundary_found=False,
         manual_edited=True,
         context_pad=max(96, int(pad)),
-        feather_px=5,
+        feather_px=4,
     )
 
 
@@ -3801,14 +3803,31 @@ def _clean_freehand_clusters(
     method='lama',
     color=None,
     cancel=None,
-    auto_expand_glow=True,
-    context_pad=128,
-    feather_px=5,
+    auto_expand_glow=False,
+    context_pad=None,
+    feather_px=None,
 ):
     rx0, ry0, rx1, ry1 = reg.box
-    ctx = max(96, int(context_pad))
-    fpx = max(0, min(8, int(feather_px)))
     do_halo = bool(auto_expand_glow and method in ('lama', 'legacy_big_lama', 'auto'))
+    if context_pad is not None and int(context_pad) > 0:
+        explicit_ctx = int(context_pad)
+    elif int(getattr(reg, 'context_pad', 0) or 0) > 0:
+        explicit_ctx = int(reg.context_pad)
+    else:
+        explicit_ctx = 0
+    if feather_px is not None:
+        fpx = max(0, min(8, int(feather_px)))
+    elif do_halo:
+        fpx = 4
+    else:
+        reg_f = getattr(reg, 'feather_px', 2)
+        fpx = max(0, min(8, int(2 if reg_f is None else reg_f)))
+
+    def _cluster_ctx(span):
+        if explicit_ctx > 0:
+            return max(96, min(256, explicit_ctx)) if do_halo else max(24, min(256, explicit_ctx))
+        return dynamic_lama_context_pad(span, sfx_glow=do_halo)
+
     clusters = split_mask_cluster_boxes(reg.mask) if max(rx1 - rx0, ry1 - ry0) > 480 else []
     if len(clusters) <= 1:
         mys, mxs = np.nonzero(reg.mask)
@@ -3823,6 +3842,7 @@ def _clean_freehand_clusters(
         py0 = ry0 + int(mys.min())
         px1 = rx0 + int(mxs.max()) + 1
         py1 = ry0 + int(mys.max()) + 1
+        ctx = _cluster_ctx(max(px1 - px0, py1 - py0))
         bx0 = max(0, px0 - ctx)
         by0 = max(0, py0 - ctx)
         bx1 = min(source_im.width, px1 + ctx)
@@ -3860,6 +3880,7 @@ def _clean_freehand_clusters(
     last_quality = {}
     for cx0, cy0, cx1, cy1 in clusters:
         px0, py0, px1, py1 = rx0 + cx0, ry0 + cy0, rx0 + cx1, ry0 + cy1
+        ctx = _cluster_ctx(max(px1 - px0, py1 - py0))
         bx0 = max(0, px0 - ctx)
         by0 = max(0, py0 - ctx)
         bx1 = min(working.width, px1 + ctx)
@@ -4024,6 +4045,7 @@ def sfx_mask_page(key: str, n: int, d: dict = None):
             'preview_patch': None,
             'preview_patches': None,
             'freehand': True,
+            'sfx_mode': True,
             'has_strokes': True,
             'session_token': d.get('session_token'),
         }
@@ -4077,7 +4099,7 @@ def sfx_clean_all(key: str, d: dict = None):
                 cancel=None,
                 auto_expand_glow=auto_expand_glow,
                 context_pad=128,
-                feather_px=5,
+                feather_px=4,
             )
             for pt in patches:
                 pt['bubble_id'] = ''
@@ -4869,6 +4891,9 @@ def action(key: str, n: int, action: str, d: dict):
                 sess['preview_patch'] = encode_patch(reg.box, repaired, mask, 'diffusion', '')
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
+            is_sfx_sess = bool(sess.get('sfx_mode', False))
+            auto_glow = bool(d.get('auto_expand_glow', is_sfx_sess))
+            use_sfx_params = auto_glow or is_sfx_sess
             patches, method, quality = _clean_freehand_clusters(
                 cleaner,
                 sess['source'],
@@ -4876,9 +4901,9 @@ def action(key: str, n: int, action: str, d: dict):
                 method=d.get('method', 'lama'),
                 color=d.get('color'),
                 cancel=cancel,
-                auto_expand_glow=bool(d.get('auto_expand_glow', True)),
-                context_pad=128,
-                feather_px=5,
+                auto_expand_glow=auto_glow,
+                context_pad=(128 if is_sfx_sess else None),
+                feather_px=(4 if use_sfx_params else 2),
             )
             sess['preview_patches'] = patches
             sess['preview_patch'] = patches[0] if len(patches) == 1 else None
@@ -4904,6 +4929,9 @@ def action(key: str, n: int, action: str, d: dict):
                 patches = [copy.deepcopy(preview_patch)]
             else:
                 cleaner = get_cleaner()
+                is_sfx_sess = bool(sess.get('sfx_mode', False))
+                auto_glow = bool(d.get('auto_expand_glow', is_sfx_sess))
+                use_sfx_params = auto_glow or is_sfx_sess
                 patches, _, _ = _clean_freehand_clusters(
                     cleaner,
                     sess['source'],
@@ -4911,9 +4939,9 @@ def action(key: str, n: int, action: str, d: dict):
                     method=d.get('method', 'lama'),
                     color=d.get('color'),
                     cancel=cancel,
-                    auto_expand_glow=bool(d.get('auto_expand_glow', True)),
-                    context_pad=128,
-                    feather_px=5,
+                    auto_expand_glow=auto_glow,
+                    context_pad=(128 if is_sfx_sess else None),
+                    feather_px=(4 if use_sfx_params else 2),
                 )
             before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, '')
             for pt in patches:
@@ -4996,11 +5024,24 @@ def action(key: str, n: int, action: str, d: dict):
                 return dict(page=summary(p), has_preview=True, method='diffusion',
                             note='AI วาดซ่อมเสร็จแล้ว กดตกลง (หรือ Enter) เพื่อบันทึก')
             method_req = d.get('method', 'auto')
-            verify = None if (reg.manual_edited or method_req == 'solid') else _make_verifier(reg)
+            auto_glow = bool(d.get('auto_expand_glow', False))
+            work_reg = copy.deepcopy(reg)
+            if auto_glow and method_req in ('lama', 'legacy_big_lama', 'auto'):
+                work_reg.mask = expand_glow_halo_mask(
+                    work_reg.image, work_reg.mask, safe=work_reg.safe, min_expand_px=6, max_expand_px=14
+                )
+                mys, mxs = np.nonzero(work_reg.mask)
+                span = max(int(mxs.max() - mxs.min()) + 1, int(mys.max() - mys.min()) + 1) if len(mxs) else 64
+                work_reg.context_pad = dynamic_lama_context_pad(span, sfx_glow=True)
+                work_reg.feather_px = 4
+            else:
+                work_reg.context_pad = 0
+                work_reg.feather_px = 2
+            verify = None if (work_reg.manual_edited or method_req == 'solid') else _make_verifier(work_reg)
             repaired, mask, method, quality = clean_checked(
-                cleaner, reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
+                cleaner, work_reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
             )
-            patch = encode_patch(reg.box, repaired, mask, method, b.id)
+            patch = encode_patch(work_reg.box, repaired, mask, method, b.id)
             patch['quality'] = quality
             sess['preview_patch'] = patch
             return dict(
@@ -5021,11 +5062,24 @@ def action(key: str, n: int, action: str, d: dict):
             if patch is None:
                 cleaner = get_cleaner()
                 method_req = d.get('method', 'auto')
-                verify = None if (reg.manual_edited or method_req == 'solid') else _make_verifier(reg)
+                auto_glow = bool(d.get('auto_expand_glow', False))
+                work_reg = copy.deepcopy(reg)
+                if auto_glow and method_req in ('lama', 'legacy_big_lama', 'auto'):
+                    work_reg.mask = expand_glow_halo_mask(
+                        work_reg.image, work_reg.mask, safe=work_reg.safe, min_expand_px=6, max_expand_px=14
+                    )
+                    mys, mxs = np.nonzero(work_reg.mask)
+                    span = max(int(mxs.max() - mxs.min()) + 1, int(mys.max() - mys.min()) + 1) if len(mxs) else 64
+                    work_reg.context_pad = dynamic_lama_context_pad(span, sfx_glow=True)
+                    work_reg.feather_px = 4
+                else:
+                    work_reg.context_pad = 0
+                    work_reg.feather_px = 2
+                verify = None if (work_reg.manual_edited or method_req == 'solid') else _make_verifier(work_reg)
                 repaired, mask, method, quality = clean_checked(
-                    cleaner, reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
+                    cleaner, work_reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
                 )
-                patch = encode_patch(reg.box, repaired, mask, method, b.id)
+                patch = encode_patch(work_reg.box, repaired, mask, method, b.id)
                 patch['quality'] = quality
             before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, b.id)
             masks[b.id] = encode_region(reg)
@@ -5093,6 +5147,8 @@ def action(key: str, n: int, action: str, d: dict):
                 reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(clean_src,item)
                 if reg is None:
                     continue
+                reg.context_pad = 0
+                reg.feather_px = 2
                 repaired, mask, method, quality = clean_checked(
                     cleaner, reg, cancel=cancel, reader=_make_verifier(reg)
                 )

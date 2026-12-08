@@ -139,6 +139,139 @@ class SfxOuterGlowCleaningTests(unittest.TestCase):
             diff_from_red = np.max(np.abs(roi - np.array(bg_rgb, dtype=np.float32)), axis=2)
             self.assertLess(float(np.percentile(diff_from_red, 98)), 20.0)
 
+    def test_white_bubble_surrounded_by_black_hair_speedlines_normal_j_mode_stays_clean_white(self):
+        """Mode J (auto_expand_glow=False) must NOT expand mask into black hair/borders or pull dark lines into a white bubble."""
+        w, h = 440, 420
+        img = Image.new('RGB', (w, h), (235, 235, 238))
+        dr = ImageDraw.Draw(img)
+        # Dense vertical black hair strands & speedlines surrounding the white speech bubble
+        for x in range(10, w - 10, 9):
+            thick = 4 if (x // 9) % 2 == 0 else 3
+            dr.line((x, 0, x, h), fill=(15, 15, 18), width=thick)
+
+        # White speech bubble with crisp dark outline centered at (110..330, 95..325)
+        bubble_bbox = (110, 95, 330, 325)
+        dr.ellipse(bubble_bbox, fill=(255, 255, 255), outline=(18, 18, 18), width=4)
+        # Black dialogue text inside the white bubble
+        dr.rectangle((188, 185, 252, 235), fill=(20, 20, 20))
+
+        # 1) Gradient edge barrier in expand_glow_halo_mask must NEVER eat dark bubble border or black hair
+        arr = np.asarray(img)
+        # Mask painted near the right bubble border (10px away from dark outline) with faint gray smudge inside
+        near_border_img = img.copy()
+        nb_arr = np.asarray(near_border_img).copy()
+        # Add subtle cyan tint inside the bubble right next to the mask, but dark border + black hair outside
+        nb_arr[190:230, 282:308] = (210, 245, 255)
+        near_border_img = Image.fromarray(nb_arr)
+        near_mask = np.zeros((h, w), dtype=np.uint8)
+        near_mask[192:228, 250:290] = 255
+        expanded_near = bc.expand_glow_halo_mask(near_border_img, near_mask, min_expand_px=6, max_expand_px=14)
+        # Identify dark border + black hair pixels outside the original mask
+        dark_art = (np.max(arr, axis=2) <= 95) & (near_mask == 0)
+        self.assertEqual(
+            int(np.count_nonzero((expanded_near > 0) & dark_art)),
+            0,
+            'expand_glow_halo_mask crossed gradient edge barrier into dark bubble border or black hair!',
+        )
+
+        # 2) UI contract: #maskAutoHalo defaults to unchecked for M/J and auto-enables only for SFX
+        root = Path(__file__).resolve().parent.parent
+        html = (root / 'web' / 'index.html').read_text(encoding='utf-8')
+        js = (root / 'web' / 'studio.js').read_text(encoding='utf-8')
+        self.assertIn('<input id="maskAutoHalo" type="checkbox">', html)
+        self.assertNotIn('id="maskAutoHalo" type="checkbox" checked', html)
+        self.assertIn("$('maskAutoHalo').checked=false;", js)
+        self.assertIn("$('maskAutoHalo').checked=true;", js)
+
+        # 3) Dynamic context pad helper: normal cleaning uses 32-64 px, SFX/auto-halo uses 96-128 px
+        self.assertEqual(bc.dynamic_lama_context_pad(30, sfx_glow=False), 32)
+        self.assertGreaterEqual(bc.dynamic_lama_context_pad(100, sfx_glow=False), 32)
+        self.assertLessEqual(bc.dynamic_lama_context_pad(100, sfx_glow=False), 64)
+        self.assertEqual(bc.dynamic_lama_context_pad(240, sfx_glow=False), 64)
+        self.assertGreaterEqual(bc.dynamic_lama_context_pad(100, sfx_glow=True), 96)
+        self.assertLessEqual(bc.dynamic_lama_context_pad(240, sfx_glow=True), 128)
+
+        # 4) Mode J (freehand paint inside white bubble with auto_expand_glow=False default):
+        #    Confirm mask is NOT expanded into hair, context_pad is 32-64 px, feather_px is 2,
+        #    and the cleaned bubble interior stays pure white with zero dark vertical lines!
+        j_mask = np.zeros((h, w), dtype=np.uint8)
+        j_mask[180:240, 182:258] = 255  # 76x60 mask inside the white bubble
+        j_reg = bc.CleanRegion(
+            box=[0, 0, w, h],
+            image=img.copy(),
+            mask=j_mask.copy(),
+            safe=np.full((h, w), 255, dtype=np.uint8),
+            boundary_found=False,
+            manual_edited=True,
+            context_pad=0,
+            feather_px=2,
+        )
+
+        # Verify exact parameters passed to LaMa via deterministic spy
+        seen_ctx = []
+        seen_masks = []
+        spy_cleaner = bc.Cleaner()
+
+        class _SpyLama(bc.LamaModel):
+            def __init__(self):
+                self.large = True
+                self.device = 'cpu'
+                self.fallback_reason = ''
+
+            def __call__(self, image, mask, context_pad=None):
+                seen_ctx.append(context_pad)
+                m_arr = np.asarray(mask) > 0
+                seen_masks.append(int(np.count_nonzero(m_arr)))
+                out = np.asarray(image.convert('RGB')).copy()
+                out[m_arr] = np.array([255, 255, 255], dtype=np.uint8)
+                return Image.fromarray(out)
+
+        spy_cleaner.lama = _SpyLama()
+        spy_patches, spy_chosen, _ = studio._clean_freehand_clusters(
+            spy_cleaner, img, j_reg, method='lama', auto_expand_glow=False
+        )
+        self.assertEqual(spy_chosen, 'lama')
+        self.assertEqual(len(seen_ctx), 1)
+        self.assertGreaterEqual(seen_ctx[0], 32)
+        self.assertLessEqual(seen_ctx[0], 64)
+        # Mask area must match user's painted J mask 1:1 (zero auto halo expansion)
+        self.assertEqual(seen_masks[0], int(np.count_nonzero(j_mask)))
+        self.assertEqual(len(spy_patches), 1)
+
+        # Also test full API route default (mask_start -> mask_stroke -> mask_apply without passing auto_expand_glow)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            img_path = Path(tmp) / 'bubble_hair.png'
+            img.save(img_path)
+            key = 'j_hair_clean'
+            studio.save(key, 'bubble_hair.png', [Page(str(img_path), [])], {})
+            studio.action(key, 0, 'mask_start', {'freehand': True, 'session_token': 1})
+            studio.action(key, 0, 'mask_stroke', {
+                'freehand': True,
+                'points': [[192, 210], [248, 210]],
+                'radius': 24,
+                'erase': False,
+            })
+            sess = studio.mask_sessions[(key, 0, studio.FREEHAND_MASK_ID)]
+            self.assertEqual(sess['region'].context_pad, 0)
+            self.assertEqual(sess['region'].feather_px, 2)
+
+            real_cleaner = bc.Cleaner()
+            lama_ready = real_cleaner.check_lama().get('ready')
+            active_cleaner = real_cleaner if lama_ready else spy_cleaner
+            with patch.object(studio, 'get_cleaner', return_value=active_cleaner):
+                res = studio.action(key, 0, 'mask_apply', {'freehand': True, 'method': 'lama'})
+            self.assertTrue(res.get('applied'))
+            pages_after, _ = studio.load(key)
+            cleaned_im = studio._page_clean_image(pages_after[0])
+            c_arr = np.asarray(cleaned_im)
+            # Interior of the cleaned white bubble [192..228, 190..250] must stay bright clean white (no dark hair streaks!)
+            center_roi = c_arr[192:228, 190:250]
+            self.assertGreater(float(np.mean(center_roi)), 240.0, f'Bubble interior darkened: mean={float(np.mean(center_roi)):.1f}')
+            self.assertGreater(int(np.min(center_roi)), 200, f'Dark hair/speedline leaked into bubble: min={int(np.min(center_roi))}')
+            # Surrounding black hair & dark bubble outline outside the painted mask must stay 100% untouched!
+            self.assertTrue(np.array_equal(c_arr[:80, :], arr[:80, :]))
+            self.assertTrue(np.array_equal(c_arr[:, :95], arr[:, :95]))
+
 
 class PsdRoundTripCropUnitTests(unittest.TestCase):
     def test_psd_crop_rect_accumulates_persists_and_undoes_cleanly(self):
