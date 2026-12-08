@@ -204,7 +204,7 @@ class SfxOuterGlowCleaningTests(unittest.TestCase):
             boundary_found=False,
             manual_edited=True,
             context_pad=0,
-            feather_px=2,
+            feather_px=0,
         )
 
         # Verify exact parameters passed to LaMa via deterministic spy
@@ -253,7 +253,7 @@ class SfxOuterGlowCleaningTests(unittest.TestCase):
             })
             sess = studio.mask_sessions[(key, 0, studio.FREEHAND_MASK_ID)]
             self.assertEqual(sess['region'].context_pad, 0)
-            self.assertEqual(sess['region'].feather_px, 2)
+            self.assertEqual(sess['region'].feather_px, 0)
 
             real_cleaner = bc.Cleaner()
             lama_ready = real_cleaner.check_lama().get('ready')
@@ -271,6 +271,94 @@ class SfxOuterGlowCleaningTests(unittest.TestCase):
             # Surrounding black hair & dark bubble outline outside the painted mask must stay 100% untouched!
             self.assertTrue(np.array_equal(c_arr[:80, :], arr[:80, :]))
             self.assertTrue(np.array_equal(c_arr[:, :95], arr[:, :95]))
+
+    def test_tight_j_mask_1_to_2px_from_black_glyph_leaves_zero_dark_ghost(self):
+        """Painting J tightly (1-2px) around a black glyph like 'ㅓ' must replace 100% inside the mask with ZERO dark ghost."""
+        w, h = 280, 260
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        dr = ImageDraw.Draw(img)
+        # Draw a crisp black Korean 'ㅓ'-shaped glyph: vertical stem + left horizontal bar
+        dr.rectangle((144, 96, 152, 164), fill=(10, 10, 10))
+        dr.rectangle((124, 126, 144, 134), fill=(10, 10, 10))
+        arr = np.asarray(img)
+
+        # User paints a tight J mask only 1-2px beyond the black glyph edges!
+        tight_mask = np.zeros((h, w), dtype=np.uint8)
+        tight_mask[94:166, 122:154] = 255
+        glyph_pixels = (arr[:, :, 0] < 50)
+        self.assertTrue(np.all(tight_mask[glyph_pixels] > 0))
+
+        # 1) _feather_lama_output must NEVER blend original black glyph pixels back into `tight_mask` (alpha=1.0 inside mask!)
+        pure_white = np.full_like(arr, 255)
+        feathered_direct = bc._feather_lama_output(arr, pure_white, tight_mask, feather_px=5)
+        self.assertTrue(
+            np.all(feathered_direct[tight_mask > 0] == 255),
+            f'Dark ghost bled inside painted mask! min={int(feathered_direct[tight_mask > 0].min())}',
+        )
+
+        # 2) Cleaner.clean with feather_px=4 (SFX/outer-ring feather) still keeps 100% opaque LaMa output inside painted mask
+        class _WhiteLama(bc.LamaModel):
+            def __init__(self):
+                self.large = True
+                self.device = 'cpu'
+                self.fallback_reason = ''
+
+            def __call__(self, image, mask, context_pad=None):
+                out = np.asarray(image.convert('RGB')).copy()
+                out[np.asarray(mask) > 0] = 255
+                return Image.fromarray(out)
+
+        stub_cleaner = bc.Cleaner()
+        stub_cleaner.lama = _WhiteLama()
+        reg_f4 = bc.CleanRegion(
+            box=[0, 0, w, h],
+            image=img.copy(),
+            mask=tight_mask.copy(),
+            safe=np.full((h, w), 255, dtype=np.uint8),
+            boundary_found=False,
+            manual_edited=True,
+            context_pad=0,
+            feather_px=4,
+        )
+        out_f4, used_f4, chosen_f4 = stub_cleaner.clean(reg_f4, method='lama')
+        self.assertEqual(chosen_f4, 'lama')
+        out_f4_arr = np.asarray(out_f4)
+        self.assertTrue(
+            np.all(out_f4_arr[tight_mask > 0] == 255),
+            f'Dark ghost bled inside painted mask with feather_px=4! min={int(out_f4_arr[tight_mask > 0].min())}',
+        )
+        # Outer feather ring extends at most 2px beyond painted mask
+        dist_out = cv2.distanceTransform((tight_mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        self.assertEqual(int(np.count_nonzero((used_f4 > 0) & (dist_out > 2.5))), 0)
+
+        # 3) Full Mode J (_clean_freehand_clusters, auto_expand_glow=False) with real LaMa (if available) or deterministic stub
+        reg_j = bc.CleanRegion(
+            box=[0, 0, w, h],
+            image=img.copy(),
+            mask=tight_mask.copy(),
+            safe=np.full((h, w), 255, dtype=np.uint8),
+            boundary_found=False,
+            manual_edited=True,
+            context_pad=0,
+            feather_px=0,
+        )
+        real_cleaner = bc.Cleaner()
+        lama_ready = real_cleaner.check_lama().get('ready')
+        active_cleaner = real_cleaner if lama_ready else stub_cleaner
+        patches, chosen_j, _ = studio._clean_freehand_clusters(
+            active_cleaner, img, reg_j, method='lama', auto_expand_glow=False
+        )
+        self.assertEqual(chosen_j, 'lama')
+        cleaned_j = bc.compose_page(img, patches)
+        cj_arr = np.asarray(cleaned_j)
+        # Every pixel inside the tightly painted J mask (including 1-2px border on 'ㅓ') must be clean white, ZERO dark ghost!
+        masked_pixels = cj_arr[tight_mask > 0]
+        self.assertGreaterEqual(
+            int(masked_pixels.min()),
+            240 if lama_ready else 255,
+            f'Dark ghost remained on tight J edge of glyph: min={int(masked_pixels.min())}, mean={float(masked_pixels.mean()):.1f}',
+        )
+        self.assertGreater(float(masked_pixels.mean()), 250.0)
 
 
 class PsdRoundTripCropUnitTests(unittest.TestCase):

@@ -878,17 +878,28 @@ def _blend_seam(arr, result, mask, safe, chosen):
     return np.clip(np.rint(result.astype(np.float32)+seam_diff*alpha[:,:,None]),0,255).astype(np.uint8)
 
 
-def _feather_lama_output(arr, result, mask, feather_px):
-    """Softly feather the outermost `feather_px` (4-6px) strictly inside `mask > 0`."""
+def _feather_lama_output(arr, result, mask, feather_px, *, core_mask=None):
+    """Keep 100% opaque LaMa output inside the painted/core mask (`alpha = 1.0`),
+    and softly feather ONLY across an outer ring (1-2 px outside `core_mask`).
+    """
     fpx = max(0, min(16, int(round(feather_px))))
     if fpx <= 0:
         return result
-    bin_m = (mask > 0).astype(np.uint8)
-    if not np.any(bin_m):
+    core = (core_mask > 0) if core_mask is not None else (mask > 0)
+    if not np.any(core):
         return result
-    dist = cv2.distanceTransform(bin_m, cv2.DIST_L2, 5)
-    alpha = np.clip((dist - 0.5) / float(fpx), 0.0, 1.0)
-    alpha = np.where(bin_m > 0, alpha, 0.0).astype(np.float32)
+    ring_px = max(1, min(2, fpx))
+    dist_out = cv2.distanceTransform((~core).astype(np.uint8), cv2.DIST_L2, 5)
+    if core_mask is not None:
+        ring = (mask > 0) & (~core)
+        max_d = max(float(ring_px), float(dist_out[ring].max())) if np.any(ring) else float(ring_px)
+    else:
+        ring = (dist_out > 0.0) & (dist_out <= float(ring_px))
+        max_d = float(ring_px)
+    alpha = np.zeros(core.shape, dtype=np.float32)
+    alpha[core] = 1.0
+    if np.any(ring):
+        alpha[ring] = np.clip(1.0 - dist_out[ring] / (max_d + 1.0), 0.0, 1.0)
     blended = arr.astype(np.float32) * (1.0 - alpha[:, :, None]) + result.astype(np.float32) * alpha[:, :, None]
     return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
@@ -1072,7 +1083,8 @@ class Cleaner:
         if not np.any(mask):raise ValueError('ไม่มีมาสก์ตัวอักษร — อ่าน OCR ก่อนหรือระบายมาสก์ในหน้าคลีน')
         eff_ctx=int(context_pad) if context_pad is not None else int(getattr(region,'context_pad',0) or 0)
         eff_feather=int(feather_px) if feather_px is not None else int(getattr(region,'feather_px',0) or 0)
-        explicit_feather=(feather_px is not None) or (getattr(region,'feather_px',0) not in (None,0))
+        base_mask=mask
+        out_mask=mask
         sampled=None;variation=float('inf');surface=None;error=float('inf')
         trusted=background_samples(mask,region.safe)
         sample_px=int(np.count_nonzero(trusted))
@@ -1131,7 +1143,16 @@ class Cleaner:
                 status=self.check_lama()
                 if not status['ready']:raise RuntimeError(status['message'])
             if chosen!='legacy_big_lama':predictor=self.lama
-            mys,mxs=np.nonzero(mask)
+            inpaint_mask=base_mask
+            if eff_feather>0:
+                ring_px=max(1,min(2,eff_feather))
+                k_ring=2*ring_px+1
+                inpaint_mask=cv2.bitwise_and(
+                    cv2.dilate(base_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k_ring,k_ring))),
+                    region.safe,
+                )
+            out_mask=inpaint_mask
+            mys,mxs=np.nonzero(inpaint_mask)
             mask_span=max(int(mys.max()-mys.min())+1,int(mxs.max()-mxs.min())+1)
             pad_est=eff_ctx if eff_ctx>0 else dynamic_lama_context_pad(mask_span,sfx_glow=False)
             active_span=mask_span+pad_est*2
@@ -1139,11 +1160,9 @@ class Cleaner:
             if check_span>2048 and not getattr(predictor,'large',False):
                 raise ValueError('LaMa รองรับกรอบด้านยาวไม่เกิน 2048 px ในรุ่นนี้ กรุณาเลือกกรอบเล็กลง')
             if isinstance(predictor,LamaModel):
-                result=np.asarray(predictor(region.image,Image.fromarray(mask),context_pad=eff_ctx or None).convert('RGB'))
-                if not explicit_feather:
-                    eff_feather=2
+                result=np.asarray(predictor(region.image,Image.fromarray(inpaint_mask),context_pad=eff_ctx or None).convert('RGB'))
             else:
-                result=np.asarray(predictor(region.image,Image.fromarray(mask)).convert('RGB'))
+                result=np.asarray(predictor(region.image,Image.fromarray(inpaint_mask)).convert('RGB'))
             self.last_diagnostics['lama_device']=str(getattr(predictor,'device','unknown'))
             self.last_diagnostics['lama_fallback']=getattr(predictor,'fallback_reason','')
             if arr.shape[0]<=result.shape[0]<=arr.shape[0]+7 and arr.shape[1]<=result.shape[1]<=arr.shape[1]+7:
@@ -1153,11 +1172,11 @@ class Cleaner:
             raise ValueError('โหมดคลีนไม่ถูกต้อง')
         if cancel and cancel.is_set():raise InterruptedError('หยุดคลีนแล้ว')
         if chosen in ('lama','legacy_big_lama') and eff_feather>0:
-            result=_feather_lama_output(arr,result,mask,eff_feather)
+            result=_feather_lama_output(arr,result,out_mask,eff_feather,core_mask=base_mask)
         else:
-            result=_blend_seam(arr,result,mask,region.safe,chosen)
-        output=arr.copy();output[mask>0]=result[mask>0]
-        return Image.fromarray(output),mask,chosen
+            result=_blend_seam(arr,result,out_mask,region.safe,chosen)
+        output=arr.copy();output[out_mask>0]=result[out_mask>0]
+        return Image.fromarray(output),out_mask,chosen
 
 
 def encode_region(region):

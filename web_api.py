@@ -2588,7 +2588,7 @@ def _paint_on_freehand_region(sess, points, radius, erase=False):
             boundary_found=False,
             manual_edited=True,
             context_pad=0,
-            feather_px=2,
+            feather_px=0,
         )
         sess['region'] = reg
         sess['has_strokes'] = True
@@ -3720,7 +3720,7 @@ def batch_action(key: str, action: str, d: dict):
                     if reg is None:
                         continue
                     reg.context_pad = 0
-                    reg.feather_px = 2
+                    reg.feather_px = 0
                     repaired, mask, method, quality = clean_checked(
                         cleaner, reg, cancel=cancel, reader=_make_verifier(reg)
                     )
@@ -3820,8 +3820,8 @@ def _clean_freehand_clusters(
     elif do_halo:
         fpx = 4
     else:
-        reg_f = getattr(reg, 'feather_px', 2)
-        fpx = max(0, min(8, int(2 if reg_f is None else reg_f)))
+        reg_f = getattr(reg, 'feather_px', 0)
+        fpx = max(0, min(8, int(0 if reg_f is None else reg_f)))
 
     def _cluster_ctx(span):
         if explicit_ctx > 0:
@@ -4903,7 +4903,7 @@ def action(key: str, n: int, action: str, d: dict):
                 cancel=cancel,
                 auto_expand_glow=auto_glow,
                 context_pad=(128 if is_sfx_sess else None),
-                feather_px=(4 if use_sfx_params else 2),
+                feather_px=(4 if use_sfx_params else 0),
             )
             sess['preview_patches'] = patches
             sess['preview_patch'] = patches[0] if len(patches) == 1 else None
@@ -4941,7 +4941,7 @@ def action(key: str, n: int, action: str, d: dict):
                     cancel=cancel,
                     auto_expand_glow=auto_glow,
                     context_pad=(128 if is_sfx_sess else None),
-                    feather_px=(4 if use_sfx_params else 2),
+                    feather_px=(4 if use_sfx_params else 0),
                 )
             before_clean_snap_id = _save_clean_snapshot(key, n, p, masks, '')
             for pt in patches:
@@ -5036,7 +5036,7 @@ def action(key: str, n: int, action: str, d: dict):
                 work_reg.feather_px = 4
             else:
                 work_reg.context_pad = 0
-                work_reg.feather_px = 2
+                work_reg.feather_px = 0
             verify = None if (work_reg.manual_edited or method_req == 'solid') else _make_verifier(work_reg)
             repaired, mask, method, quality = clean_checked(
                 cleaner, work_reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
@@ -5074,7 +5074,7 @@ def action(key: str, n: int, action: str, d: dict):
                     work_reg.feather_px = 4
                 else:
                     work_reg.context_pad = 0
-                    work_reg.feather_px = 2
+                    work_reg.feather_px = 0
                 verify = None if (work_reg.manual_edited or method_req == 'solid') else _make_verifier(work_reg)
                 repaired, mask, method, quality = clean_checked(
                     cleaner, work_reg, method=method_req, color=d.get('color'), cancel=cancel, reader=verify
@@ -5148,7 +5148,7 @@ def action(key: str, n: int, action: str, d: dict):
                 if reg is None:
                     continue
                 reg.context_pad = 0
-                reg.feather_px = 2
+                reg.feather_px = 0
                 repaired, mask, method, quality = clean_checked(
                     cleaner, reg, cancel=cancel, reader=_make_verifier(reg)
                 )
