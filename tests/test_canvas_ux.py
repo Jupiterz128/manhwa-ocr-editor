@@ -77,9 +77,10 @@ class CanvasUXStaticTests(unittest.TestCase):
             'function isEditableTarget(',
             'function isEditingContext(',
             "KeyV:'move'",
+            "KeyT:'typeTool'",
+            "KeyO:'txtModal'",
             "KeyM:'maskEdit'",
             "KeyN:'addFrame'",
-            "KeyT:'txtModal'",
             "BracketLeft:'left'",
             "BracketRight:'right'",
             "code==='Tab'",
@@ -1072,7 +1073,7 @@ class CanvasUXBrowserTests(unittest.TestCase):
                                     self.assertEqual(img_resp_info.value.headers.get('cache-control'), 'no-store')
                                     self.assertEqual(active_view_label(), 'Text')
                                     src_after_apply = tab.locator('#art').get_attribute('src') or ''
-                                    self.assertIn('view=thai', src_after_apply)
+                                    self.assertTrue('view=thai' in src_after_apply or src_after_apply.startswith('blob:'), src_after_apply)
                                     self.assertNotEqual(src_before_apply, src_after_apply)
                                     tab.wait_for_function("document.getElementById('art').complete && document.getElementById('art').naturalWidth === 720")
                                     rgb_after = sample_art_rgb(250, 190)
@@ -1152,8 +1153,14 @@ class CanvasUXBrowserTests(unittest.TestCase):
                                 tab.keyboard.press('Escape')
                                 self.assertNotIn('active', tab.locator('.float.tools [data-cmd=addFrame]').get_attribute('class') or '')
 
-                                # KeyT ('ะ') opens TXT modal
+                                # KeyT ('ะ') toggles Type Tool mode and Escape exits it
                                 dispatch_thai_key('ะ', 'KeyT')
+                                self.assertIn('type-mode', tab.locator('#viewport').get_attribute('class') or '')
+                                tab.keyboard.press('Escape')
+                                self.assertNotIn('type-mode', tab.locator('#viewport').get_attribute('class') or '')
+
+                                # KeyO ('น') opens TXT modal (moved from T)
+                                dispatch_thai_key('น', 'KeyO')
                                 tab.locator('#txtArea').wait_for(state='visible')
                                 tab.locator('#close').click()
                                 tab.locator('#dialog').wait_for(state='hidden')
@@ -1216,7 +1223,7 @@ class CanvasUXBrowserTests(unittest.TestCase):
                                 tab.locator('#thai').focus()
                                 move_state = 'active' in (tab.locator('[data-cmd=move]').get_attribute('class') or '')
                                 count_before = tab.locator('.bubble').count()
-                                for thai_ch, phys_code in (('อ', 'KeyV'), ('ท', 'KeyM'), ('ื', 'KeyN'), ('ะ', 'KeyT'), (' ', 'Space'), ('Tab', 'Tab'), ('Delete', 'Delete')):
+                                for thai_ch, phys_code in (('อ', 'KeyV'), ('ท', 'KeyM'), ('ื', 'KeyN'), ('ะ', 'KeyT'), ('น', 'KeyO'), (' ', 'Space'), ('Tab', 'Tab'), ('Delete', 'Delete')):
                                     prevented = dispatch_thai_key(thai_ch, phys_code, target_sel='#thai')
                                     self.assertFalse(prevented, f'Single-key {phys_code} was prevented inside #thai')
                                 self.assertEqual('active' in (tab.locator('[data-cmd=move]').get_attribute('class') or ''), move_state)

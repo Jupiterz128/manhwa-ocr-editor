@@ -2968,6 +2968,7 @@ def _can_fast_update_existing_text_layer(b, d):
         or previous.get('manual_size')
         or previous.get('psd_imported')
         or previous.get('manual_effects')
+        or d.get('preserve_style')
         or ('box' in d)
         or ('wrapped' in d)
     ):
@@ -3205,6 +3206,7 @@ def text_update(im, page, b, d, font_preset=None):
             raise ValueError('ข้อความพรีวิวไม่ตรงกับคำแปล')
         old_wrapped = str(layer.get('text') or '')
         layer['text'] = wrapped
+        layer['wrapped'] = wrapped
         if layer.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
             layer['color_spans'] = remap_color_spans(layer['color_spans'], old_wrapped, wrapped)
     b.custom_size = round(size)

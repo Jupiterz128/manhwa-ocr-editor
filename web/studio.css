@@ -237,6 +237,15 @@ body.mask-editing #imageOverlays{pointer-events:none!important}
 .bubble.inline-select>.txt-fill{user-select:text;cursor:text;pointer-events:auto}
 .bubble.inline-select>.txt-fill::selection,.bubble.inline-select>.txt-fill *::selection{background:rgba(56,189,248,.38);color:inherit}
 .bubble.inline-select>.handle,.bubble.inline-select>.rot-zone{display:none!important}
+#viewport.type-mode{cursor:text}
+#viewport.type-mode #imageOverlays{pointer-events:none!important}
+#viewport.type-mode #overlay .bubble{cursor:text;pointer-events:auto}
+#viewport.type-mode #overlay .bubble:hover{border-color:#38bdf8;box-shadow:0 0 0 1px rgba(56,189,248,.65),0 0 0 3px rgba(56,189,248,.18)}
+#viewport.type-mode #overlay .bubble.type-editing{border:1.5px solid #38bdf8;background:rgba(56,189,248,.06);box-shadow:0 0 0 1px rgba(56,189,248,.85),0 0 10px rgba(56,189,248,.24);z-index:9}
+#viewport.type-mode #overlay .bubble.type-editing>.txt-fill,#viewport.type-mode #overlay .bubble.type-editing>.txt-stroke,#viewport.type-mode #overlay .bubble.type-editing>.txt-glow{visibility:hidden;pointer-events:none}
+#viewport.type-mode #overlay .bubble.type-editing>.handle,#viewport.type-mode #overlay .bubble.type-editing>.rot-zone{display:none!important}
+.type-inline-editor{grid-area:1/1;position:relative;z-index:4;width:100%;min-width:100%;margin:0;padding:0 4px;border:0;outline:0;border-radius:0;background:transparent;resize:none;overflow:hidden;white-space:pre;line-height:1.2;font-family:inherit;font-size:inherit;text-align:inherit;caret-color:#38bdf8;box-sizing:border-box;pointer-events:auto;user-select:text}
+.type-inline-editor::selection{background:rgba(56,189,248,.38);color:inherit}
 .bubble>.txt-fill,.bubble>.txt-stroke{grid-area:1/1;position:relative;width:max-content}
 .txt-cspan,.txt-lspan{line-height:1.2;vertical-align:baseline}
 .bubble>.txt-fill{z-index:2}
