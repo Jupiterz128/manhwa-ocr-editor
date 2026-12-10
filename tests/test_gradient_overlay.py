@@ -10,9 +10,10 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw
 import web_api as studio
+from bubble_cleaner import encode_patch
 from manhwa_ocr import Bubble, Page, read_mtp, write_mtp
 from text_layout import layout_text
-from text_style_sampler import effects, styled_tile
+from text_style_sampler import effects, extract_auto_gradient, sample_gradient_line, styled_tile
 
 
 class GradientOverlayUnitTests(unittest.TestCase):
@@ -130,6 +131,138 @@ class GradientOverlayUnitTests(unittest.TestCase):
             write_mtp(mtp, pages_sql, {}, threading.Event(), lambda _: None)
             pages_mtp, _, _ = read_mtp(mtp, threading.Event(), lambda _: None, root / 'unpacked')
             self.assertEqual(pages_mtp[0].bubbles[0].text_layer['gradient'], saved_g)
+
+    def _make_stroked_gradient_patch(self, w=260, h=140, axis='vertical', stops=None, noise_seed=None):
+        """Render a synthetic bubble interior: white background + thick black outline + gradient fill."""
+        stops = stops or [(240, 35, 35), (250, 210, 30), (30, 120, 245)]
+        arr = np.full((h, w, 3), 255, dtype=np.float32)
+        # Lettering block inside box with generous white perimeter + 5px dark black outline
+        x0, y0, x1, y1 = 26, 20, w - 26, h - 20
+        arr[y0 - 5:y1 + 5, x0 - 5:x1 + 5] = (12, 12, 14)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        if axis == 'vertical':
+            t = (yy - y0) / max(1.0, float(y1 - y0 - 1))
+        elif axis == 'horizontal':
+            t = (xx - x0) / max(1.0, float(x1 - x0 - 1))
+        elif axis == 'diagonal':
+            t = ((xx - x0) / max(1.0, float(x1 - x0 - 1)) + (yy - y0) / max(1.0, float(y1 - y0 - 1))) * 0.5
+        else:
+            t = np.zeros_like(xx, dtype=np.float32)
+        if len(stops) == 3:
+            c0 = np.array(stops[0], dtype=np.float32)
+            c1 = np.array(stops[1], dtype=np.float32)
+            c2 = np.array(stops[2], dtype=np.float32)
+            fill = np.where(
+                t[:, :, None] <= 0.5,
+                c0 + (t[:, :, None] * 2.0) * (c1 - c0),
+                c1 + ((t[:, :, None] - 0.5) * 2.0) * (c2 - c1),
+            )
+        else:
+            c0 = np.array(stops[0], dtype=np.float32)
+            c1 = np.array(stops[-1], dtype=np.float32)
+            fill = c0 + t[:, :, None] * (c1 - c0)
+        arr[y0:y1, x0:x1] = fill
+        if noise_seed is not None:
+            rng = np.random.default_rng(noise_seed)
+            arr += rng.normal(0.0, 4.0, arr.shape)
+        return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8), mode='RGB')
+
+    @staticmethod
+    def _hex_to_rgb(hx):
+        s = hx.lstrip('#')
+        return np.array([int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)], dtype=np.float32)
+
+    def test_auto_gradient_extraction_vertical_horizontal_diagonal_and_solid(self):
+        # 1) Vertical 3-stop (Red -> Yellow -> Blue) with black stroke on white background
+        im_v = self._make_stroked_gradient_patch(axis='vertical', stops=[(235, 30, 30), (245, 220, 25), (25, 110, 240)])
+        res_v = extract_auto_gradient(im_v, [0, 0, im_v.width, im_v.height])
+        self.assertTrue(res_v['found'], res_v)
+        gv = res_v['gradient']
+        self.assertTrue(gv['enabled'])
+        self.assertEqual(gv['angle'], -90)
+        self.assertEqual(len(gv['stops']), 3)
+        self.assertEqual([s['pos'] for s in gv['stops']], [0, 50, 100])
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(gv['stops'][0]['color']) - [235, 30, 30]), 40)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(gv['stops'][1]['color']) - [245, 220, 25]), 40)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(gv['stops'][2]['color']) - [25, 110, 240]), 40)
+
+        # 2) Horizontal 2-stop (Magenta -> Cyan) with black stroke
+        im_h = self._make_stroked_gradient_patch(axis='horizontal', stops=[(230, 30, 180), (20, 210, 235)])
+        res_h = extract_auto_gradient(im_h, [0, 0, im_h.width, im_h.height])
+        self.assertTrue(res_h['found'], res_h)
+        gh = res_h['gradient']
+        self.assertEqual(gh['angle'], 0)
+        self.assertGreaterEqual(len(gh['stops']), 2)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(gh['stops'][0]['color']) - [230, 30, 180]), 40)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(gh['stops'][-1]['color']) - [20, 210, 235]), 40)
+
+        # 3) Diagonal gradient (top-left -> bottom-right, angle ~ -45 deg)
+        im_d = self._make_stroked_gradient_patch(w=220, h=220, axis='diagonal', stops=[(240, 50, 40), (30, 210, 90)])
+        res_d = extract_auto_gradient(im_d, [0, 0, im_d.width, im_d.height])
+        self.assertTrue(res_d['found'], res_d)
+        self.assertAlmostEqual(res_d['gradient']['angle'], -45, delta=8)
+
+        # 4) Solid color with black outline -> must NOT falsely detect gradient
+        im_s = self._make_stroked_gradient_patch(axis='solid', stops=[(220, 45, 45), (220, 45, 45)])
+        res_s = extract_auto_gradient(im_s, [0, 0, im_s.width, im_s.height])
+        self.assertFalse(res_s['found'])
+        self.assertTrue(res_s.get('is_solid'))
+        self.assertLess(np.linalg.norm(np.array(res_s['solid_color'], dtype=np.float32) - [220, 45, 45]), 15)
+
+    def test_line_sampling_filters_bg_and_dark_stroke_and_computes_angle(self):
+        # Vertical 3-stop gradient with JPEG-like noise + black outline + white BG at both ends
+        im = self._make_stroked_gradient_patch(
+            w=260, h=180, axis='vertical',
+            stops=[(240, 35, 35), (250, 215, 25), (30, 115, 245)],
+            noise_seed=42,
+        )
+        # Drag from white top BG (y=4) through black stroke & gradient to white bottom BG (y=175)
+        res = sample_gradient_line(im, 130, 4, 130, 175)
+        self.assertTrue(res['found'], res)
+        g = res['gradient']
+        self.assertTrue(g['enabled'])
+        self.assertEqual(g['angle'], -90)
+        self.assertEqual([s['pos'] for s in g['stops']], [0, 50, 100])
+        # Verify white BG & black stroke were filtered out -> stops match Red, Gold, Blue!
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(g['stops'][0]['color']) - [240, 35, 35]), 45)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(g['stops'][1]['color']) - [250, 215, 25]), 45)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(g['stops'][2]['color']) - [30, 115, 245]), 45)
+        self.assertLess(res['kept_samples'], res['total_samples'])
+
+        # Bottom-to-top drag reverses stops & yields angle +90 deg
+        res_up = sample_gradient_line(im, 130, 175, 130, 4)
+        self.assertTrue(res_up['found'])
+        self.assertEqual(res_up['gradient']['angle'], 90)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(res_up['gradient']['stops'][0]['color']) - [30, 115, 245]), 45)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(res_up['gradient']['stops'][2]['color']) - [240, 35, 35]), 45)
+
+        # Diagonal left->right down drag yields -45 deg
+        res_diag = sample_gradient_line(im, 40, 30, 140, 130)
+        self.assertTrue(res_diag['found'])
+        self.assertEqual(res_diag['gradient']['angle'], -45)
+
+        # Too-short drag is rejected safely
+        res_short = sample_gradient_line(im, 50, 50, 51, 51)
+        self.assertFalse(res_short['found'])
+        self.assertEqual(res_short['reason'], 'line_too_short')
+
+        # Style library persistence roundtrip with extracted 3-stop gradient
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, 'STYLE_LIBRARY_PATH', Path(tmp) / 'style_library.json'):
+            created = studio.api_save_library_style({
+                'name': 'Auto Extracted Grad',
+                'include_fx': True,
+                'gradient': g,
+            })
+            lib = studio.load_style_library()
+            saved_st = next(s for s in lib['styles'] if s['id'] == created['style']['id'])
+            self.assertEqual(saved_st['gradient']['stops'], g['stops'])
+            self.assertEqual(saved_st['gradient']['angle'], g['angle'])
+
+        # Verify JSX PSD GrFl builder contract for extracted multi-stop gradient
+        jsx = (Path(__file__).resolve().parents[1] / 'text_layer_fx.jsx').read_text(encoding='utf-8')
+        self.assertIn('c("GrFl")', jsx)
+        self.assertIn('c("Clrs")', jsx)
+        self.assertIn('c("Angl")', jsx)
 
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium and Photopea')
@@ -347,6 +480,327 @@ class GradientOverlayBrowserTests(unittest.TestCase):
                 finally:
                     server.should_exit = True
                     thread.join(10)
+
+    def test_auto_and_drag_gradient_eyedropper_e2e_responsive_undo_and_psd_grfl(self):
+        import uvicorn
+        from playwright.sync_api import sync_playwright
+        from psd_tools import PSDImage
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'ROOT', Path(tmp) / 'studio'), \
+             patch.object(studio, 'STYLE_LIBRARY_PATH', Path(tmp) / 'style_library.json'):
+            im = Image.new('RGB', (720, 620), '#f8fafc')
+            dr = ImageDraw.Draw(im)
+
+            # Bubble 1: original artwork has vertical Red -> Gold -> Blue gradient with thick black outline
+            b1_box = [60, 40, 420, 220]
+            dr.rounded_rectangle(b1_box, radius=18, fill='#FFFFFF', outline='#111111', width=3)
+            arr = np.asarray(im, dtype=np.uint8).copy()
+            # Paint stroked gradient block inside b1_box
+            arr[68:192, 96:384] = (10, 10, 12)
+            for yy in range(74, 186):
+                t = (yy - 74) / float(185 - 74)
+                if t <= 0.5:
+                    u = t * 2.0
+                    col = (240 + (250 - 240) * u, 30 + (215 - 30) * u, 30 + (25 - 30) * u)
+                else:
+                    u = (t - 0.5) * 2.0
+                    col = (250 + (25 - 250) * u, 215 + (115 - 215) * u, 25 + (245 - 25) * u)
+                arr[yy, 102:378] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+
+            # Bubble 2: solid crimson lettering with black outline (Auto should report solid, no gradient)
+            b2_box = [60, 260, 420, 400]
+            arr[260:400, 60:420] = (255, 255, 255)
+            arr[284:376, 100:380] = (10, 10, 12)
+            arr[290:370, 106:374] = (220, 40, 50)
+
+            # Bubble 3: horizontal Magenta -> Cyan gradient with black outline (for drag-pick test)
+            b3_box = [60, 430, 420, 580]
+            arr[430:580, 60:420] = (255, 255, 255)
+            arr[456:554, 96:384] = (10, 10, 12)
+            for xx in range(102, 378):
+                t = (xx - 102) / float(377 - 102)
+                col = (230 + (20 - 230) * t, 30 + (210 - 30) * t, 180 + (235 - 180) * t)
+                arr[462:548, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+
+            orig_im = Image.fromarray(arr, mode='RGB')
+            path = Path(tmp) / 'grad_extract_page.png'
+            orig_im.save(path)
+
+            b1 = Bubble(box=b1_box, text='FIRE', translation='พลังเปลวเพลิง!', score=0.99)
+            b1.text_layer = layout_text(orig_im, b1)
+            b2 = Bubble(box=b2_box, text='FLAT', translation='ข้อความสีเดียว', score=0.98)
+            b2.text_layer = layout_text(orig_im, b2)
+            b3 = Bubble(box=b3_box, text='CYBER', translation='คลื่นพลังไซเบอร์', score=0.98)
+            b3.text_layer = layout_text(orig_im, b3)
+
+            page_obj = Page(str(path), [b1, b2, b3])
+            # Clean all 3 bubbles to pure white so original lettering is ONLY visible when #artOrig is shown!
+            patches = []
+            for bb in (b1, b2, b3):
+                x0, y0, x1, y1 = bb.box
+                clean_patch = Image.new('RGB', (x1 - x0, y1 - y0), '#FFFFFF')
+                mask = np.full((y1 - y0, x1 - x0), 255, dtype=np.uint8)
+                patches.append(encode_patch(bb.box, clean_patch, mask, method='solid', bubble_id=bb.id))
+            page_obj.clean_patches = patches
+
+            key = 'gradauto'
+            studio.save(key, 'grad_extract_page.png', [page_obj], {})
+
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                server = uvicorn.Server(uvicorn.Config(studio.app, log_level='warning'))
+                thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]})
+                thread.start()
+                try:
+                    for _ in range(300):
+                        if server.started:
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(server.started)
+
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch()
+                        ctx = browser.new_context(viewport={'width': 1920, 'height': 1080}, device_scale_factor=1)
+                        tab = ctx.new_page()
+                        page_errors = []
+                        console_errors = []
+                        tab.on('pageerror', lambda err: page_errors.append(str(err)))
+                        tab.on('console', lambda msg: console_errors.append(msg.text) if msg.type == 'error' else None)
+                        tab.add_init_script(f"localStorage.setItem('studio-project','{key}')")
+                        tab.goto(f'http://127.0.0.1:{sock.getsockname()[1]}')
+                        tab.locator('#bid').wait_for()
+                        tab.wait_for_function("document.getElementById('art').complete && document.getElementById('art').naturalWidth === 720")
+
+                        # 1) Verify UI placement & responsive safety across 1920x1080, 1366x768, 1280x720
+                        # Zero gradient-picker buttons in header, topBar, bottom float tools, or floating textBar
+                        leaked = tab.evaluate("""() => ({
+                          header: document.querySelectorAll('header #gradAutoBtn, header #gradDragPickBtn').length,
+                          topBar: document.querySelectorAll('#topBar #gradAutoBtn, #topBar #gradDragPickBtn').length,
+                          tools: document.querySelectorAll('.float.tools #gradAutoBtn, .float.tools #gradDragPickBtn').length,
+                          textBar: document.querySelectorAll('#textBar #gradAutoBtn, #textBar #gradDragPickBtn').length,
+                          inRightFx: !!document.querySelector('#right .fx-grad-block #gradAutoBtn') && !!document.querySelector('#right .fx-grad-block #gradDragPickBtn'),
+                        })""")
+                        self.assertEqual(leaked['header'], 0)
+                        self.assertEqual(leaked['topBar'], 0)
+                        self.assertEqual(leaked['tools'], 0)
+                        self.assertEqual(leaked['textBar'], 0)
+                        self.assertTrue(leaked['inRightFx'])
+
+                        for vw, vh in ((1920, 1080), (1366, 768), (1280, 720)):
+                            tab.set_viewport_size({'width': vw, 'height': vh})
+                            tab.wait_for_timeout(80)
+                            geom = tab.evaluate("""() => {
+                              const r = document.getElementById('right').getBoundingClientRect();
+                              const a = document.getElementById('gradAutoBtn').getBoundingClientRect();
+                              const d = document.getElementById('gradDragPickBtn').getBoundingClientRect();
+                              const ob = document.getElementById('openGradBtn').getBoundingClientRect();
+                              return {
+                                rLeft: r.left, rRight: r.right,
+                                a: {left: a.left, right: a.right, top: a.top, bottom: a.bottom, w: a.width, h: a.height},
+                                d: {left: d.left, right: d.right, top: d.top, bottom: d.bottom, w: d.width, h: d.height},
+                                obBottom: ob.bottom,
+                              };
+                            }""")
+                            self.assertGreaterEqual(geom['a']['left'], geom['rLeft'] - 1)
+                            self.assertLessEqual(geom['d']['right'], geom['rRight'] + 1)
+                            self.assertLessEqual(geom['a']['right'], geom['d']['left'] + 0.5)
+                            self.assertGreaterEqual(geom['a']['top'], geom['obBottom'] - 0.5)
+                            self.assertGreater(geom['a']['w'], 50)
+                            self.assertGreater(geom['d']['w'], 50)
+
+                        tab.set_viewport_size({'width': 1920, 'height': 1080})
+                        tab.wait_for_timeout(80)
+
+                        # 2) Test "✨ Auto" on Bubble 1 (cleaned bubble -> reads original image!)
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+                        live_bg = tab.locator('.bubble.selected .txt-fill').evaluate('e => e.style.backgroundImage')
+                        self.assertIn('linear-gradient(', live_bg)
+                        saved_pages, _ = studio.load(key)
+                        g1 = saved_pages[0].bubbles[0].text_layer['gradient']
+                        self.assertTrue(g1['enabled'])
+                        self.assertEqual(g1['angle'], -90)
+                        self.assertEqual(len(g1['stops']), 3)
+
+                        # Verify Undo (Ctrl+Z) & Redo (Ctrl+Y) work cleanly for Auto Gradient
+                        tab.locator('#viewport').click(position={'x': 12, 'y': 12})
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.keyboard.press('Control+z')
+                        tab.wait_for_function("document.getElementById('gradient').checked === false")
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.keyboard.press('Control+y')
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # 3) Test "✨ Auto" on Bubble 2 (solid crimson -> Toast says no gradient, gradient stays OFF)
+                        tab.locator('#layers .layer-main').nth(1).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B02'")
+                        tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('notice').textContent.includes('ไม่พบการไล่สี')")
+                        self.assertFalse(tab.locator('#gradient').is_checked())
+
+                        # 4) Test "🪄 ลากดูด" on Bubble 3 (horizontal Magenta -> Cyan gradient)
+                        tab.locator('#layers .layer-main').nth(2).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B03'")
+                        self.assertFalse(tab.locator('#gradient').is_checked())
+
+                        # Enter drag-pick mode -> crosshair cursor + original image temporarily shown above clean layer
+                        tab.locator('#gradDragPickBtn').click()
+                        tab.wait_for_function("document.getElementById('artOrig').classList.contains('grad-pick-orig')")
+                        self.assertIn('grad-drag-picking', tab.locator('#viewport').get_attribute('class') or '')
+                        self.assertEqual(tab.locator('#gradDragPickBtn').get_attribute('aria-pressed'), 'true')
+
+                        # Esc cancels cleanly and restores canvas immediately
+                        tab.keyboard.press('Escape')
+                        self.assertNotIn('grad-drag-picking', tab.locator('#viewport').get_attribute('class') or '')
+                        self.assertNotIn('grad-pick-orig', tab.locator('#artOrig').get_attribute('class') or '')
+
+                        # Right-click also cancels cleanly and restores canvas immediately
+                        tab.locator('#gradDragPickBtn').click()
+                        tab.wait_for_function("document.getElementById('artOrig').classList.contains('grad-pick-orig')")
+                        vp_bb = tab.locator('#viewport').bounding_box()
+                        tab.mouse.click(vp_bb['x'] + 100, vp_bb['y'] + 100, button='right')
+                        self.assertNotIn('grad-drag-picking', tab.locator('#viewport').get_attribute('class') or '')
+                        self.assertNotIn('grad-pick-orig', tab.locator('#artOrig').get_attribute('class') or '')
+
+                        # Re-enter drag-pick mode and drag across Bubble 3 original horizontal gradient (left BG -> right BG)
+                        tab.locator('#gradDragPickBtn').click()
+                        tab.wait_for_function("document.getElementById('artOrig').complete && document.getElementById('artOrig').naturalWidth === 720")
+
+                        def img_to_client(ix, iy):
+                            return tab.evaluate(
+                                """([ix, iy]) => {
+                                  const r = document.getElementById('stage').getBoundingClientRect();
+                                  return [r.left + (ix / 720) * r.width, r.top + (iy / 620) * r.height];
+                                }""",
+                                [ix, iy],
+                            )
+
+                        sx, sy = img_to_client(70, 505)   # Left white BG outside black stroke
+                        ex, ey = img_to_client(410, 505)  # Right white BG outside black stroke
+
+                        # Verify ZERO getBoundingClientRect() calls during pointermove + guide visible
+                        tab.evaluate("""() => {
+                          window.__gradBcrCalls = 0;
+                          const origBcr = Element.prototype.getBoundingClientRect;
+                          window.__origBcr = origBcr;
+                          Element.prototype.getBoundingClientRect = function() {
+                            if (window.__countingGradMove) window.__gradBcrCalls++;
+                            return origBcr.apply(this, arguments);
+                          };
+                        }""")
+                        tab.mouse.move(sx, sy)
+                        tab.mouse.down()
+                        tab.evaluate("() => { window.__countingGradMove = true; }")
+                        tab.mouse.move((sx + ex) * 0.5, sy, steps=8)
+                        tab.wait_for_timeout(30)
+                        guide_visible_during_drag = tab.evaluate("() => !document.getElementById('gradPickGuide').hidden")
+                        tab.mouse.move(ex, ey, steps=8)
+                        bcr_during_move = tab.evaluate("""() => {
+                          window.__countingGradMove = false;
+                          Element.prototype.getBoundingClientRect = window.__origBcr;
+                          return window.__gradBcrCalls;
+                        }""")
+                        self.assertTrue(guide_visible_during_drag, 'Guide line must be visible during drag')
+                        self.assertEqual(bcr_during_move, 0, f'Expected 0 getBoundingClientRect calls during pointermove, got {bcr_during_move}')
+
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.mouse.up()
+
+                        # Canvas must immediately restore after mouse release!
+                        self.assertNotIn('grad-drag-picking', tab.locator('#viewport').get_attribute('class') or '')
+                        self.assertNotIn('grad-pick-orig', tab.locator('#artOrig').get_attribute('class') or '')
+                        self.assertTrue(tab.evaluate("() => document.getElementById('gradPickGuide').hidden"))
+                        self.assertTrue(tab.locator('#gradient').is_checked())
+
+                        # Verify extracted 3-stop horizontal gradient saved in SQLite
+                        saved_pages2, _ = studio.load(key)
+                        g3 = saved_pages2[0].bubbles[2].text_layer['gradient']
+                        self.assertTrue(g3['enabled'])
+                        self.assertEqual(g3['angle'], 0)
+                        self.assertEqual([s['pos'] for s in g3['stops']], [0, 50, 100])
+                        self.assertLess(np.linalg.norm(GradientOverlayUnitTests._hex_to_rgb(g3['stops'][0]['color']) - [230, 30, 180]), 50)
+                        self.assertLess(np.linalg.norm(GradientOverlayUnitTests._hex_to_rgb(g3['stops'][2]['color']) - [20, 210, 235]), 50)
+
+                        # Verify Undo/Redo on drag-picked gradient
+                        tab.locator('#viewport').click(position={'x': 12, 'y': 12})
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.keyboard.press('Control+z')
+                        tab.wait_for_function("document.getElementById('gradient').checked === false")
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.keyboard.press('Control+y')
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # Verify Style Library save & reload for extracted drag gradient
+                        created_lib = studio.api_save_library_style({
+                            'name': 'Drag Extracted Grad',
+                            'include_fx': True,
+                            'gradient': g3,
+                        })
+                        lib_data = studio.load_style_library()
+                        lib_item = next(s for s in lib_data['styles'] if s['id'] == created_lib['style']['id'])
+                        self.assertEqual(lib_item['gradient']['stops'], g3['stops'])
+                        self.assertEqual(lib_item['gradient']['angle'], 0)
+
+                        # Verify MTP roundtrip of BOTH Auto (b1) and Drag-Picked (b3) gradients
+                        saved_pages3, _ = studio.load(key)
+                        mtp_out = Path(tmp) / 'grad_extracted.mtp'
+                        write_mtp(mtp_out, saved_pages3, {}, threading.Event(), lambda _: None)
+                        pages_mtp, _, _ = read_mtp(mtp_out, threading.Event(), lambda _: None, Path(tmp) / 'unpacked_e2e')
+                        self.assertEqual(pages_mtp[0].bubbles[0].text_layer['gradient'], g1)
+                        self.assertEqual(pages_mtp[0].bubbles[2].text_layer['gradient'], g3)
+
+                        self.assertEqual(page_errors, [], f'Browser page errors: {page_errors}')
+                        self.assertEqual(console_errors, [], f'Browser console errors: {console_errors}')
+                        print(
+                            f'Gradient Auto + Drag E2E verified: b1_auto={g1["angle"]}deg ({len(g1["stops"])} stops), '
+                            f'b3_drag={g3["angle"]}deg ({len(g3["stops"])} stops), bcr_during_move={bcr_during_move}, 0 errors',
+                            flush=True,
+                        )
+                        ctx.close()
+                        browser.close()
+                finally:
+                    server.should_exit = True
+                    thread.join(10)
+
+    def test_extracted_gradient_photopea_psd_grfl_export(self):
+        from psd_tools import PSDImage
+        from photopea_export import export_psd_photopea
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            im = GradientOverlayUnitTests()._make_stroked_gradient_patch(
+                w=400, h=220, axis='vertical',
+                stops=[(240, 35, 35), (250, 215, 25), (30, 115, 245)],
+            )
+            img_path = root / 'orig.png'
+            im.save(img_path)
+
+            res_auto = extract_auto_gradient(im, [0, 0, im.width, im.height])
+            res_line = sample_gradient_line(im, 200, 4, 200, 215)
+            self.assertTrue(res_auto['found'])
+            self.assertTrue(res_line['found'])
+
+            b_auto = Bubble(box=[20, 20, 380, 100], text='AUTO', translation='ออโต้ไล่สี', score=0.99)
+            b_auto.text_layer = layout_text(im, b_auto)
+            b_auto.text_layer['gradient'] = res_auto['gradient']
+
+            b_drag = Bubble(box=[20, 110, 380, 200], text='DRAG', translation='ลากดูดไล่สี', score=0.99)
+            b_drag.text_layer = layout_text(im, b_drag)
+            b_drag.text_layer['gradient'] = res_line['gradient']
+
+            psd_out = root / 'extracted_grad.psd'
+            export_psd_photopea(im, Page(str(img_path), [b_auto, b_drag]), psd_out)
+            self.assertTrue(psd_out.is_file())
+            doc = PSDImage.open(psd_out)
+            for b_obj in (b_auto, b_drag):
+                tl = next(l for l in doc.descendants() if l.kind == 'type' and b_obj.id in l.name)
+                self.assertIn('GradientOverlay', {e.name for e in tl.effects if e.enabled})
+                grfl = tl.tagged_blocks.get_data(b'lfx2')[b'GrFl']
+                clrs = grfl[b'Grad'][b'Clrs']
+                self.assertEqual(len(clrs), len(b_obj.text_layer['gradient']['stops']))
+                self.assertAlmostEqual(float(grfl[b'Angl']), float(b_obj.text_layer['gradient']['angle']), delta=1.0)
 
 
 if __name__ == '__main__':

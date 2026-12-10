@@ -911,3 +911,386 @@ def styled_tile(tile, layer, ssaa_scale=1):
         if bb:
             tile = tile.crop(bb)
     return tile
+
+
+def _wrap_ps_angle(deg):
+    a = int(round(float(deg)))
+    while a > 180:
+        a -= 360
+    while a < -180:
+        a += 360
+    return 180 if a == -180 else a
+
+
+def _rgb_list_to_lab(rgb_arr):
+    arr = np.asarray(rgb_arr, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, 1, 3)
+        return cv2.cvtColor(arr / 255.0, cv2.COLOR_RGB2LAB).reshape(3)
+    n = arr.shape[0]
+    return cv2.cvtColor(arr.reshape(n, 1, 3) / 255.0, cv2.COLOR_RGB2LAB).reshape(n, 3)
+
+
+def _median_rgb(arr):
+    if len(arr) == 0:
+        return [255, 255, 255]
+    return [int(max(0, min(255, round(v)))) for v in np.median(arr, axis=0)]
+
+
+def extract_auto_gradient(orig, box, *, max_dim=320):
+    """Extract a 2-3 stop Photoshop-compatible Gradient Overlay from original artwork inside `box`.
+
+    Steps:
+    1) Crop & optionally downsample `orig` within `box`.
+    2) Estimate background color from outer border perimeter and remove background pixels.
+    3) Filter very dark stroke/outline pixels and apply 1-2px morphological erosion for interior fill.
+    4) Reject solid-color fills (low CIE76 Delta-E spread).
+    5) Estimate dominant color-change axis (2D linear regression + canonical axes) -> angle + 2-3 stops.
+    """
+    if orig is None or not box or len(box) < 4:
+        return {'found': False, 'reason': 'invalid_input'}
+    x0, y0, x1, y1 = [int(round(float(v))) for v in box[:4]]
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    ix0 = max(0, min(orig.width, x0))
+    iy0 = max(0, min(orig.height, y0))
+    ix1 = max(0, min(orig.width, x1))
+    iy1 = max(0, min(orig.height, y1))
+    cw, ch = ix1 - ix0, iy1 - iy0
+    if cw < 6 or ch < 6:
+        return {'found': False, 'reason': 'box_too_small'}
+
+    crop = orig.crop((ix0, iy0, ix1, iy1)).convert('RGB')
+    if max_dim and max(cw, ch) > max_dim:
+        scale = float(max_dim) / float(max(cw, ch))
+        nw = max(6, int(round(cw * scale)))
+        nh = max(6, int(round(ch * scale)))
+        crop = crop.resize((nw, nh), Image.Resampling.BILINEAR)
+
+    rgb = np.asarray(crop, dtype=np.float32)
+    h, w = rgb.shape[:2]
+    lab = cv2.cvtColor(rgb / 255.0, cv2.COLOR_RGB2LAB)
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    cmax = np.max(rgb, axis=2)
+    cmin = np.min(rgb, axis=2)
+    sat = (cmax - cmin) / np.maximum(1.0, cmax)
+
+    # 1) Background estimation from outer perimeter (1-2px border ring)
+    bw = 2 if min(h, w) >= 12 else 1
+    border_lab = np.concatenate([
+        lab[:bw, :].reshape(-1, 3),
+        lab[-bw:, :].reshape(-1, 3),
+        lab[bw:-bw, :bw].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
+        lab[bw:-bw, -bw:].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
+    ], axis=0)
+    bg_lab = np.median(border_lab, axis=0)
+    bg_mad = float(np.median(np.linalg.norm(border_lab - bg_lab, axis=1)))
+    bg_thresh = max(18.0, min(32.0, 18.0 + 1.5 * bg_mad))
+    fg_mask = np.linalg.norm(lab - bg_lab, axis=2) > bg_thresh
+
+    fg_count = int(fg_mask.sum())
+    if fg_count < 16:
+        return {'found': False, 'reason': 'no_foreground'}
+
+    # 2) Filter dark outline/stroke pixels and erode 1-2px to isolate clean letter interior
+    non_dark = fg_mask & (lum >= 32.0)
+    if int(non_dark.sum()) >= max(16, int(0.12 * fg_count)):
+        fg_mask = non_dark
+        if float(np.median(sat[fg_mask])) > 0.22 and float(np.median(lum[fg_mask])) > 70.0:
+            clean_ring = fg_mask & ~((lum < 55.0) & (sat < 0.25))
+            if int(clean_ring.sum()) >= max(16, int(0.35 * int(fg_mask.sum()))):
+                fg_mask = clean_ring
+
+    core_mask = fg_mask
+    rad = 2 if min(h, w) >= 90 else 1
+    for r_try in (rad, 1) if rad == 2 else (1,):
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_try + 1, 2 * r_try + 1))
+        eroded = cv2.erode(fg_mask.astype(np.uint8), k, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        if int(eroded.sum()) >= (24 if r_try == 2 else 16):
+            core_mask = eroded
+            break
+
+    ys, xs = np.nonzero(core_mask)
+    if len(xs) < 16:
+        return {'found': False, 'reason': 'insufficient_pixels'}
+
+    core_lab = lab[core_mask]
+    core_rgb = rgb[core_mask]
+    med_lab = np.median(core_lab, axis=0)
+    med_rgb = _median_rgb(core_rgb)
+    p90_de = float(np.percentile(np.linalg.norm(core_lab - med_lab, axis=1), 90))
+    if p90_de < 9.0:
+        return {'found': False, 'is_solid': True, 'solid_color': med_rgb, 'delta_e': round(p90_de, 2)}
+
+    # 3) Dominant color-change axis via 2D linear regression + canonical axes
+    xf = xs.astype(np.float32)
+    yf = ys.astype(np.float32)
+    scale_xy = max(1.0, float(max(np.ptp(xf), np.ptp(yf))))
+    nx = (xf - float(xf.mean())) / scale_xy
+    ny = (yf - float(yf.mean())) / scale_xy
+    c_centered = core_lab - core_lab.mean(axis=0, keepdims=True)
+
+    sxx = float(np.dot(nx, nx))
+    sxy = float(np.dot(nx, ny))
+    syy = float(np.dot(ny, ny))
+    det = sxx * syy - sxy * sxy
+
+    candidates = []
+    if det > 1e-6:
+        sxc = nx @ c_centered
+        syc = ny @ c_centered
+        gx = (syy * sxc - sxy * syc) / det
+        gy = (-sxy * sxc + sxx * syc) / det
+        m00 = float(np.dot(gx, gx))
+        m01 = float(np.dot(gx, gy))
+        m11 = float(np.dot(gy, gy))
+        if m00 + m11 > 1e-6:
+            theta = 0.5 * float(np.arctan2(2.0 * m01, m00 - m11))
+            candidates.append((float(np.cos(theta)), float(np.sin(theta)), False))
+
+    inv_sq2 = float(np.sqrt(0.5))
+    canonical_axes = [
+        (0.0, 1.0, True),
+        (1.0, 0.0, True),
+        (inv_sq2, inv_sq2, True),
+        (inv_sq2, -inv_sq2, True),
+    ]
+    candidates.extend(canonical_axes)
+
+    def _eval_axis(ux, uy):
+        # Canonical orientation: vertical prefers top->bottom (uy > 0), horizontal prefers left->right (ux > 0)
+        if abs(uy) >= abs(ux):
+            if uy < 0:
+                ux, uy = -ux, -uy
+        elif ux < 0:
+            ux, uy = -ux, -uy
+        proj = xf * ux + yf * uy
+        p_lo, p_hi = np.percentile(proj, [2.0, 98.0])
+        span_p = float(p_hi - p_lo)
+        if span_p < 2.0:
+            return None
+        t = np.clip((proj - p_lo) / span_p, 0.0, 1.0)
+        m0 = t <= 0.08
+        m50 = (t >= 0.44) & (t <= 0.56)
+        m100 = t >= 0.92
+        order = np.argsort(t)
+        k_end = max(3, int(round(len(t) * 0.08)))
+        k_mid = max(3, int(round(len(t) * 0.14)))
+        mid_i0 = max(0, (len(t) - k_mid) // 2)
+        idx0 = np.nonzero(m0)[0] if int(m0.sum()) >= 5 else order[:k_end]
+        idx50 = np.nonzero(m50)[0] if int(m50.sum()) >= 5 else order[mid_i0:mid_i0 + k_mid]
+        idx100 = np.nonzero(m100)[0] if int(m100.sum()) >= 5 else order[-k_end:]
+        l0 = np.median(core_lab[idx0], axis=0)
+        l50 = np.median(core_lab[idx50], axis=0)
+        l100 = np.median(core_lab[idx100], axis=0)
+        d01 = float(np.linalg.norm(l100 - l0))
+        d0m = float(np.linalg.norm(l50 - l0))
+        dm1 = float(np.linalg.norm(l100 - l50))
+        span_max = max(d01, d0m, dm1)
+        # Piecewise-linear fit error along 0% -> 50% -> 100%
+        w_low = np.clip(t * 2.0, 0.0, 1.0)[:, None]
+        w_hi = np.clip((t - 0.5) * 2.0, 0.0, 1.0)[:, None]
+        pred = np.where((t <= 0.5)[:, None], l0 + w_low * (l50 - l0), l50 + w_hi * (l100 - l50))
+        resid = float(np.median(np.linalg.norm(core_lab - pred, axis=1)))
+        score = span_max - 1.1 * resid
+        return {
+            'ux': ux,
+            'uy': uy,
+            'score': score,
+            'span_max': span_max,
+            'idx0': idx0,
+            'idx50': idx50,
+            'idx100': idx100,
+        }
+
+    best = None
+    best_canon = None
+    for ux, uy, is_canon in candidates:
+        res = _eval_axis(ux, uy)
+        if res is None:
+            continue
+        res['is_canon'] = is_canon
+        if best is None or res['score'] > best['score']:
+            best = res
+        if is_canon and (best_canon is None or res['score'] > best_canon['score']):
+            best_canon = res
+
+    if best is None or best['span_max'] < 14.0:
+        return {
+            'found': False,
+            'is_solid': True,
+            'solid_color': med_rgb,
+            'delta_e': round(best['span_max'] if best else p90_de, 2),
+        }
+
+    # Snap within ~5 deg of canonical axis if canonical score is nearly equal
+    if not best['is_canon'] and best_canon is not None:
+        dot = abs(best['ux'] * best_canon['ux'] + best['uy'] * best_canon['uy'])
+        if dot >= np.cos(np.deg2rad(5.0)) and best_canon['score'] >= best['score'] * 0.97:
+            best = best_canon
+
+    rgb0 = _median_rgb(core_rgb[best['idx0']])
+    rgb50 = _median_rgb(core_rgb[best['idx50']])
+    rgb100 = _median_rgb(core_rgb[best['idx100']])
+    mid_lin = [(rgb0[c] + rgb100[c]) * 0.5 for c in range(3)]
+    mid_de = float(np.linalg.norm(_rgb_list_to_lab(rgb50) - _rgb_list_to_lab(mid_lin)))
+    if mid_de >= 7.0:
+        stops = [
+            {'pos': 0, 'color': _rgb_to_hex(rgb0)},
+            {'pos': 50, 'color': _rgb_to_hex(rgb50)},
+            {'pos': 100, 'color': _rgb_to_hex(rgb100)},
+        ]
+    else:
+        stops = [
+            {'pos': 0, 'color': _rgb_to_hex(rgb0)},
+            {'pos': 100, 'color': _rgb_to_hex(rgb100)},
+        ]
+
+    ps_angle = _wrap_ps_angle(np.rad2deg(np.arctan2(-best['uy'], best['ux'])))
+    grad = effects({
+        'gradient': {
+            'enabled': True,
+            'stops': stops,
+            'angle': ps_angle,
+            'scale': 100,
+            'opacity': 100,
+            'reverse': False,
+            'style': 'linear',
+            'blend_mode': 'normal',
+            'align_with_layer': True,
+        }
+    })['gradient']
+    return {
+        'found': True,
+        'gradient': grad,
+        'delta_e': round(best['span_max'], 2),
+        'pixel_count': int(len(xs)),
+    }
+
+
+def sample_gradient_line(orig, x0, y0, x1, y1, *, samples=None):
+    """Sample a drag line (x0, y0) -> (x1, y1) on `orig` using 3x3 averaging + BG/stroke filtering.
+
+    Returns a Photoshop-compatible 3-stop (0%, 50%, 100%) Gradient Overlay config with angle from (dx, dy).
+    """
+    if orig is None:
+        return {'found': False, 'reason': 'invalid_input'}
+    fx0, fy0, fx1, fy1 = float(x0), float(y0), float(x1), float(y1)
+    dx = fx1 - fx0
+    dy = fy1 - fy0
+    dist = float(np.hypot(dx, dy))
+    if dist < 4.0:
+        return {'found': False, 'reason': 'line_too_short'}
+
+    w_im, h_im = orig.width, orig.height
+    if w_im <= 0 or h_im <= 0:
+        return {'found': False, 'reason': 'invalid_input'}
+
+    bx0 = max(0, min(w_im - 1, int(np.floor(min(fx0, fx1))) - 2))
+    by0 = max(0, min(h_im - 1, int(np.floor(min(fy0, fy1))) - 2))
+    bx1 = max(bx0 + 1, min(w_im, int(np.ceil(max(fx0, fx1))) + 3))
+    by1 = max(by0 + 1, min(h_im, int(np.ceil(max(fy0, fy1))) + 3))
+    crop = orig.crop((bx0, by0, bx1, by1)).convert('RGB')
+    arr = np.asarray(crop, dtype=np.float32)
+    ch, cw = arr.shape[:2]
+
+    n_samples = max(24, min(96, int(round(dist)))) if samples is None else max(12, min(128, int(samples)))
+    ts = np.linspace(0.0, 1.0, n_samples, dtype=np.float32)
+    rgbs = np.empty((n_samples, 3), dtype=np.float32)
+    for i, t in enumerate(ts):
+        cx = int(round(fx0 + dx * float(t))) - bx0
+        cy = int(round(fy0 + dy * float(t))) - by0
+        cx = max(0, min(cw - 1, cx))
+        cy = max(0, min(ch - 1, cy))
+        rx0, rx1 = max(0, cx - 1), min(cw, cx + 2)
+        ry0, ry1 = max(0, cy - 1), min(ch, cy + 2)
+        rgbs[i] = arr[ry0:ry1, rx0:rx1].reshape(-1, 3).mean(axis=0)
+
+    labs = _rgb_list_to_lab(rgbs)
+    lums = 0.2126 * rgbs[:, 0] + 0.7152 * rgbs[:, 1] + 0.0722 * rgbs[:, 2]
+    cmax = np.max(rgbs, axis=1)
+    cmin = np.min(rgbs, axis=1)
+    sats = (cmax - cmin) / np.maximum(1.0, cmax)
+
+    # Filter out low-saturation background matching endpoints + low-luminance dark strokes
+    chroma_mask = (sats >= 0.20) & (lums >= 32.0)
+    has_chroma = int(chroma_mask.sum()) >= max(4, int(0.15 * n_samples))
+
+    bg_mask = np.zeros(n_samples, dtype=bool)
+    ep_start_lab, ep_end_lab = labs[0], labs[-1]
+    ep_start_sat, ep_end_sat = float(sats[0]), float(sats[-1])
+    ep_same = float(np.linalg.norm(ep_start_lab - ep_end_lab)) < 12.0
+
+    if ep_start_sat < 0.16 and (has_chroma or (ep_same and ep_end_sat < 0.16)):
+        bg_mask |= (np.linalg.norm(labs - ep_start_lab, axis=1) < 16.0) & (sats < 0.20)
+    if ep_end_sat < 0.16 and (has_chroma or (ep_same and ep_start_sat < 0.16)):
+        bg_mask |= (np.linalg.norm(labs - ep_end_lab, axis=1) < 16.0) & (sats < 0.20)
+    if not bg_mask.any() and ep_same and ep_start_sat < 0.22:
+        mid_de = float(np.max(np.linalg.norm(labs - ep_start_lab, axis=1)))
+        if mid_de > 22.0:
+            bg_mask |= np.linalg.norm(labs - ep_start_lab, axis=1) < 14.0
+
+    dark_mask = lums < 36.0
+    if has_chroma and float(np.median(lums[chroma_mask])) > 75.0:
+        dark_mask |= (lums < 52.0) & (sats < 0.22)
+
+    keep = (~bg_mask) & (~dark_mask)
+    if int(keep.sum()) < 3:
+        keep = ~dark_mask
+    if int(keep.sum()) < 3:
+        keep = np.ones(n_samples, dtype=bool)
+
+    kept_idx = np.nonzero(keep)[0]
+    # Trim 1 boundary sample adjacent to filtered BG/stroke to eliminate 3x3 edge bleed
+    if len(kept_idx) >= 10:
+        if kept_idx[0] > 0:
+            kept_idx = kept_idx[1:]
+        if len(kept_idx) >= 9 and kept_idx[-1] < n_samples - 1:
+            kept_idx = kept_idx[:-1]
+    kept_t = ts[kept_idx]
+    kept_rgb = rgbs[kept_idx]
+
+    t_min, t_max = float(kept_t[0]), float(kept_t[-1])
+    if t_max > t_min:
+        u = (kept_t - t_min) / (t_max - t_min)
+    else:
+        u = np.linspace(0.0, 1.0, len(kept_t), dtype=np.float32)
+
+    m0 = u <= 0.09
+    m50 = (u >= 0.44) & (u <= 0.56)
+    m100 = u >= 0.91
+    k_end = max(1, int(np.ceil(len(kept_rgb) * 0.09)))
+    k_mid = max(1, int(np.ceil(len(kept_rgb) * 0.14)))
+    mid_i0 = max(0, (len(kept_rgb) - k_mid) // 2)
+
+    rgb0 = _median_rgb(kept_rgb[m0] if m0.any() else kept_rgb[:k_end])
+    rgb50 = _median_rgb(kept_rgb[m50] if m50.any() else kept_rgb[mid_i0:mid_i0 + k_mid])
+    rgb100 = _median_rgb(kept_rgb[m100] if m100.any() else kept_rgb[-k_end:])
+
+    ps_angle = _wrap_ps_angle(np.rad2deg(np.arctan2(-dy, dx)))
+    stops = [
+        {'pos': 0, 'color': _rgb_to_hex(rgb0)},
+        {'pos': 50, 'color': _rgb_to_hex(rgb50)},
+        {'pos': 100, 'color': _rgb_to_hex(rgb100)},
+    ]
+    grad = effects({
+        'gradient': {
+            'enabled': True,
+            'stops': stops,
+            'angle': ps_angle,
+            'scale': 100,
+            'opacity': 100,
+            'reverse': False,
+            'style': 'linear',
+            'blend_mode': 'normal',
+            'align_with_layer': True,
+        }
+    })['gradient']
+    return {
+        'found': True,
+        'gradient': grad,
+        'kept_samples': int(len(kept_idx)),
+        'total_samples': int(n_samples),
+    }

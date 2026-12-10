@@ -471,6 +471,7 @@ function isTextTransform(b){
 }
 async function project(k,title){
  cancelEyedropper();
+ exitGradDragPicker(false);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
@@ -641,6 +642,7 @@ $('files').onchange=()=>run(async()=>{
 });
 async function selectPage(i){
  cancelEyedropper();
+ exitGradDragPicker(false);
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
@@ -1032,6 +1034,26 @@ function preloadOriginalImage(){
  if(!origEl)return;
  origEl.src='/api/'+key+'/image/'+n+'?v=orig'+origVersion+'&view=original';
  origEl.decode?.().catch(()=>{});
+}
+function ensureOriginalImageLoaded(){
+ if(!page()||!key)return Promise.reject(new Error('ไม่มีหน้าภาพ'));
+ const origEl=$('artOrig');
+ if(!origEl)return Promise.reject(new Error('ไม่พบภาพต้นฉบับ'));
+ const origKey=key+':'+n+':'+origVersion;
+ const targetSrc='/api/'+key+'/image/'+n+'?v=orig'+origVersion+'&view=original';
+ if(origImgKey===origKey&&origEl.complete&&origEl.naturalWidth>0){
+  return Promise.resolve(origEl);
+ }
+ origImgKey=origKey;
+ return new Promise((resolve,reject)=>{
+  const onLoad=()=>{cleanup();resolve(origEl)};
+  const onErr=()=>{cleanup();origImgKey='';reject(new Error('โหลดภาพต้นฉบับไม่สำเร็จ'))};
+  const cleanup=()=>{origEl.removeEventListener('load',onLoad);origEl.removeEventListener('error',onErr)};
+  origEl.addEventListener('load',onLoad,{once:true});
+  origEl.addEventListener('error',onErr,{once:true});
+  origEl.src=targetSrc;
+  if(origEl.complete&&origEl.naturalWidth>0){cleanup();resolve(origEl)}
+ });
 }
 function syncCompareButton(){
  const b=$('compareBtn');
@@ -2585,6 +2607,7 @@ function positionCropBar(){
 async function startCropMode(){
  if(!page()){info('เปิดภาพก่อนใช้เครื่องมือ Crop','','error');return}
  cancelEyedropper();
+ exitGradDragPicker(false);
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(gradModalOpen)closeGradModal(false);
@@ -2756,6 +2779,7 @@ function startBrushMode(){
  if(brushMode){exitBrushMode(true,false);return}
  closeSfxMenu();
  cancelEyedropper();
+ exitGradDragPicker(false);
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(cropMode)cancelCropMode(true);
@@ -4870,6 +4894,8 @@ function mountInspectorOnce(){
  };
  $('openStrokeBtn').onclick=()=>openStrokeModal();
  $('openGradBtn').onclick=()=>openGradModal();
+ $('gradAutoBtn').onclick=()=>runAutoGradientExtract();
+ $('gradDragPickBtn').onclick=()=>toggleGradDragPicker();
  $('openColorOverlayBtn').onclick=()=>openColorOverlayModal();
  $('openOuterGlowBtn').onclick=()=>openOuterGlowModal();
 }
@@ -4925,6 +4951,7 @@ function inspect(){
  syncInspectorStrokeUi(s);
  $('gradient').checked=!!g.enabled;
  syncInspectorGradSwatch(g);
+ syncGradDragPickUi();
  $('colorOverlay').checked=!!co.enabled;
  syncInspectorColorOverlayUi(co);
  $('outerGlow').checked=!!og.enabled;
@@ -5081,6 +5108,7 @@ function openGradModal(){
  const b=bubble();
  if(!b||maskEdit)return;
  if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Gradient Overlay');return}
+ exitGradDragPicker(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
@@ -5999,6 +6027,7 @@ function scheduleLoupeUpdate(){
 function toggleButtonEyedropper(target){
  if(busy||maskEdit||!page()||!bubble())return;
  if(target==='gradient'&&!gradModalOpen)return;
+ exitGradDragPicker(false);
  if(target==='text'||target==='stroke'||target==='color_overlay'||target==='outer_glow')lastColorTarget=target;
  if(eyedropMode==='button'&&eyedropTarget===target){
   cancelEyedropper();
@@ -6047,6 +6076,563 @@ function releaseAltEyedropper(){
 }
 $('art')?.addEventListener('load',()=>{if(isEyedropperActive())scheduleLoupeUpdate()});
 $('artOrig')?.addEventListener('load',()=>{if(isEyedropperActive())scheduleLoupeUpdate()});
+
+// === Gradient Overlay Extractor: ✨ Auto & 🪄 ลากดูด (Original ImageData + 60fps Drag Guide) ===
+const SRGB_TO_LIN_LUT=new Float32Array(256);
+for(let i=0;i<256;i++){const c=i/255;SRGB_TO_LIN_LUT[i]=c>0.04045?Math.pow((c+0.055)/1.055,2.4):c/12.92}
+let _gradScratchCanvas=null, _gradScratchCtx=null;
+function getGradScratchCanvas(w,h){
+ if(!_gradScratchCanvas){
+  _gradScratchCanvas=document.createElement('canvas');
+  _gradScratchCtx=_gradScratchCanvas.getContext('2d',{willReadFrequently:true});
+ }
+ if(_gradScratchCanvas.width!==w||_gradScratchCanvas.height!==h){
+  _gradScratchCanvas.width=w;_gradScratchCanvas.height=h;
+ }
+ return {canvas:_gradScratchCanvas,ctx:_gradScratchCtx};
+}
+function rgbToLabArr(r,g,b){
+ const sr=SRGB_TO_LIN_LUT[Math.max(0,Math.min(255,Math.round(r)))];
+ const sg=SRGB_TO_LIN_LUT[Math.max(0,Math.min(255,Math.round(g)))];
+ const sb=SRGB_TO_LIN_LUT[Math.max(0,Math.min(255,Math.round(b)))];
+ const x=(sr*0.4124564+sg*0.3575761+sb*0.1804375)/0.95047;
+ const y=(sr*0.2126729+sg*0.7151522+sb*0.0721750);
+ const z=(sr*0.0193339+sg*0.1191920+sb*0.9503041)/1.08883;
+ const fx=x>0.008856?Math.cbrt(x):(7.787*x+16/116);
+ const fy=y>0.008856?Math.cbrt(y):(7.787*y+16/116);
+ const fz=z>0.008856?Math.cbrt(z):(7.787*z+16/116);
+ return [116*fy-16,500*(fx-fy),200*(fy-fz)];
+}
+function deltaELab3(a,b){
+ const d0=a[0]-b[0], d1=a[1]-b[1], d2=a[2]-b[2];
+ return Math.sqrt(d0*d0+d1*d1+d2*d2);
+}
+function wrapPsAngle(deg){
+ let a=Math.round(Number(deg)||0);
+ while(a>180)a-=360;while(a<-180)a+=360;
+ return a===-180?180:a;
+}
+function percentileSorted(sorted,p){
+ if(!sorted.length)return 0;
+ const idx=(sorted.length-1)*Math.max(0,Math.min(1,p));
+ const lo=Math.floor(idx), hi=Math.ceil(idx);
+ if(lo===hi)return sorted[lo];
+ return sorted[lo]+(sorted[hi]-sorted[lo])*(idx-lo);
+}
+function medianTriplets(arr){
+ if(!arr.length)return [255,255,255];
+ const nLen=arr.length;
+ const c0=new Float32Array(nLen), c1=new Float32Array(nLen), c2=new Float32Array(nLen);
+ for(let i=0;i<nLen;i++){c0[i]=arr[i][0];c1[i]=arr[i][1];c2[i]=arr[i][2]}
+ c0.sort();c1.sort();c2.sort();
+ return [percentileSorted(c0,0.5),percentileSorted(c1,0.5),percentileSorted(c2,0.5)];
+}
+function medianRgbTriplets(arr){
+ const m=medianTriplets(arr);
+ return [Math.max(0,Math.min(255,Math.round(m[0]))),Math.max(0,Math.min(255,Math.round(m[1]))),Math.max(0,Math.min(255,Math.round(m[2])))];
+}
+function erodeMaskBinary(mask,w,h,r){
+ const out=new Uint8Array(w*h);
+ const offsets=[];
+ const r2=r*r;
+ for(let dy=-r;dy<=r;dy++){
+  for(let dx=-r;dx<=r;dx++){
+   if(dx*dx+dy*dy<=r2)offsets.push([dx,dy]);
+  }
+ }
+ let count=0;
+ for(let y=r;y<h-r;y++){
+  const rowOff=y*w;
+  for(let x=r;x<w-r;x++){
+   if(!mask[rowOff+x])continue;
+   let ok=true;
+   for(let k=0;k<offsets.length;k++){
+    if(!mask[(y+offsets[k][1])*w+(x+offsets[k][0])]){ok=false;break}
+   }
+   if(ok){out[rowOff+x]=1;count++}
+  }
+ }
+ return {mask:out,count};
+}
+function extractAutoGradientFromImage(origEl,box,maxDim=320){
+ if(!origEl||!origEl.complete||!origEl.naturalWidth||!box||box.length<4)return {found:false,reason:'invalid_input'};
+ const iw=origEl.naturalWidth, ih=origEl.naturalHeight;
+ let x0=Math.round(Number(box[0])||0), y0=Math.round(Number(box[1])||0);
+ let x1=Math.round(Number(box[2])||0), y1=Math.round(Number(box[3])||0);
+ if(x0>x1)[x0,x1]=[x1,x0];
+ if(y0>y1)[y0,y1]=[y1,y0];
+ x0=Math.max(0,Math.min(iw,x0));y0=Math.max(0,Math.min(ih,y0));
+ x1=Math.max(0,Math.min(iw,x1));y1=Math.max(0,Math.min(ih,y1));
+ const sw=x1-x0, sh=y1-y0;
+ if(sw<6||sh<6)return {found:false,reason:'box_too_small'};
+ let cw=sw, ch=sh;
+ if(maxDim&&Math.max(sw,sh)>maxDim){
+  const sc=maxDim/Math.max(sw,sh);
+  cw=Math.max(6,Math.round(sw*sc));ch=Math.max(6,Math.round(sh*sc));
+ }
+ const {ctx}=getGradScratchCanvas(cw,ch);
+ ctx.clearRect(0,0,cw,ch);
+ ctx.drawImage(origEl,x0,y0,sw,sh,0,0,cw,ch);
+ const data=ctx.getImageData(0,0,cw,ch).data;
+ const total=cw*ch;
+ const labL=new Float32Array(total), labA=new Float32Array(total), labB=new Float32Array(total);
+ const lum=new Float32Array(total), sat=new Float32Array(total);
+ for(let i=0;i<total;i++){
+  const o=i*4;
+  const r=data[o], g=data[o+1], b=data[o+2];
+  const lb=rgbToLabArr(r,g,b);
+  labL[i]=lb[0];labA[i]=lb[1];labB[i]=lb[2];
+  lum[i]=0.2126*r+0.7152*g+0.0722*b;
+  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+  sat[i]=mx>0?(mx-mn)/mx:0;
+ }
+ // 1) Background estimation from outer 1-2px perimeter
+ const bw=Math.min(cw,ch)>=12?2:1;
+ const borderLabs=[];
+ for(let y=0;y<ch;y++){
+  for(let x=0;x<cw;x++){
+   if(y<bw||y>=ch-bw||x<bw||x>=cw-bw){
+    const idx=y*cw+x;
+    borderLabs.push([labL[idx],labA[idx],labB[idx]]);
+   }
+  }
+ }
+ const bgLab=medianTriplets(borderLabs);
+ const borderDes=new Float32Array(borderLabs.length);
+ for(let i=0;i<borderLabs.length;i++)borderDes[i]=deltaELab3(borderLabs[i],bgLab);
+ borderDes.sort();
+ const bgMad=percentileSorted(borderDes,0.5);
+ const bgThresh=Math.max(18,Math.min(32,18+1.5*bgMad));
+ const fgMask=new Uint8Array(total);
+ let fgCount=0;
+ for(let i=0;i<total;i++){
+  const d0=labL[i]-bgLab[0], d1=labA[i]-bgLab[1], d2=labB[i]-bgLab[2];
+  if(Math.sqrt(d0*d0+d1*d1+d2*d2)>bgThresh){fgMask[i]=1;fgCount++}
+ }
+ if(fgCount<16)return {found:false,reason:'no_foreground'};
+ // 2) Filter dark outline/stroke pixels + 1-2px morphological erode
+ let nonDarkCount=0;
+ for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]>=32)nonDarkCount++;
+ if(nonDarkCount>=Math.max(16,Math.floor(0.12*fgCount))){
+  for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]<32)fgMask[i]=0;
+  fgCount=nonDarkCount;
+  const sArr=new Float32Array(fgCount), lArr=new Float32Array(fgCount);
+  let k=0;
+  for(let i=0;i<total;i++){if(fgMask[i]){sArr[k]=sat[i];lArr[k]=lum[i];k++}}
+  sArr.sort();lArr.sort();
+  if(percentileSorted(sArr,0.5)>0.22&&percentileSorted(lArr,0.5)>70){
+   let cleanCnt=0;
+   for(let i=0;i<total;i++)if(fgMask[i]&&!(lum[i]<55&&sat[i]<0.25))cleanCnt++;
+   if(cleanCnt>=Math.max(16,Math.floor(0.35*fgCount))){
+    for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]<55&&sat[i]<0.25)fgMask[i]=0;
+    fgCount=cleanCnt;
+   }
+  }
+ }
+ let coreMask=fgMask, coreCount=fgCount;
+ const rad=Math.min(cw,ch)>=90?2:1;
+ const tries=rad===2?[2,1]:[1];
+ for(const rTry of tries){
+  const er=erodeMaskBinary(fgMask,cw,ch,rTry);
+  if(er.count>=(rTry===2?24:16)){coreMask=er.mask;coreCount=er.count;break}
+ }
+ if(coreCount<16)return {found:false,reason:'insufficient_pixels'};
+ const xs=new Float32Array(coreCount), ys=new Float32Array(coreCount);
+ const cLabL=new Float32Array(coreCount), cLabA=new Float32Array(coreCount), cLabB=new Float32Array(coreCount);
+ const cR=new Uint8Array(coreCount), cG=new Uint8Array(coreCount), cB=new Uint8Array(coreCount);
+ let k=0, sumX=0, sumY=0, minX=cw, maxX=0, minY=ch, maxY=0;
+ const coreLabList=[], coreRgbList=[];
+ for(let y=0;y<ch;y++){
+  for(let x=0;x<cw;x++){
+   const idx=y*cw+x;
+   if(!coreMask[idx])continue;
+   xs[k]=x;ys[k]=y;sumX+=x;sumY+=y;
+   if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;
+   cLabL[k]=labL[idx];cLabA[k]=labA[idx];cLabB[k]=labB[idx];
+   const o=idx*4;
+   cR[k]=data[o];cG[k]=data[o+1];cB[k]=data[o+2];
+   coreLabList.push([labL[idx],labA[idx],labB[idx]]);
+   coreRgbList.push([data[o],data[o+1],data[o+2]]);
+   k++;
+  }
+ }
+ const medLab=medianTriplets(coreLabList);
+ const medRgb=medianRgbTriplets(coreRgbList);
+ const des=new Float32Array(coreCount);
+ for(let i=0;i<coreCount;i++){
+  const d0=cLabL[i]-medLab[0], d1=cLabA[i]-medLab[1], d2=cLabB[i]-medLab[2];
+  des[i]=Math.sqrt(d0*d0+d1*d1+d2*d2);
+ }
+ des.sort();
+ const p90De=percentileSorted(des,0.9);
+ if(p90De<9.0)return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round(p90De*100)/100};
+ // 3) 2D Linear Regression + 4 canonical axes
+ const meanX=sumX/coreCount, meanY=sumY/coreCount;
+ const scaleXY=Math.max(1,maxX-minX,maxY-minY);
+ let meanL=0, meanA=0, meanB=0;
+ for(let i=0;i<coreCount;i++){meanL+=cLabL[i];meanA+=cLabA[i];meanB+=cLabB[i]}
+ meanL/=coreCount;meanA/=coreCount;meanB/=coreCount;
+ let sxx=0, sxy=0, syy=0;
+ const sxc=[0,0,0], syc=[0,0,0];
+ for(let i=0;i<coreCount;i++){
+  const nx=(xs[i]-meanX)/scaleXY, ny=(ys[i]-meanY)/scaleXY;
+  sxx+=nx*nx;sxy+=nx*ny;syy+=ny*ny;
+  const dL=cLabL[i]-meanL, dA=cLabA[i]-meanA, dB=cLabB[i]-meanB;
+  sxc[0]+=nx*dL;sxc[1]+=nx*dA;sxc[2]+=nx*dB;
+  syc[0]+=ny*dL;syc[1]+=ny*dA;syc[2]+=ny*dB;
+ }
+ const det=sxx*syy-sxy*sxy;
+ const candidates=[];
+ if(det>1e-6){
+  const gx=[0,1,2].map(c=>(syy*sxc[c]-sxy*syc[c])/det);
+  const gy=[0,1,2].map(c=>(-sxy*sxc[c]+sxx*syc[c])/det);
+  const m00=gx[0]*gx[0]+gx[1]*gx[1]+gx[2]*gx[2];
+  const m01=gx[0]*gy[0]+gx[1]*gy[1]+gx[2]*gy[2];
+  const m11=gy[0]*gy[0]+gy[1]*gy[1]+gy[2]*gy[2];
+  if(m00+m11>1e-6){
+   const theta=0.5*Math.atan2(2*m01,m00-m11);
+   candidates.push({ux:Math.cos(theta),uy:Math.sin(theta),canon:false});
+  }
+ }
+ const invSq2=Math.SQRT1_2;
+ candidates.push(
+  {ux:0,uy:1,canon:true},
+  {ux:1,uy:0,canon:true},
+  {ux:invSq2,uy:invSq2,canon:true},
+  {ux:invSq2,uy:-invSq2,canon:true}
+ );
+ const evalAxis=cand=>{
+  let ux=cand.ux, uy=cand.uy;
+  if(Math.abs(uy)>=Math.abs(ux)){if(uy<0){ux=-ux;uy=-uy}}
+  else if(ux<0){ux=-ux;uy=-uy}
+  const proj=new Float32Array(coreCount);
+  for(let i=0;i<coreCount;i++)proj[i]=xs[i]*ux+ys[i]*uy;
+  const pSorted=Float32Array.from(proj).sort();
+  const pLo=percentileSorted(pSorted,0.02), pHi=percentileSorted(pSorted,0.98);
+  const spanP=pHi-pLo;
+  if(spanP<2)return null;
+  const ts=new Float32Array(coreCount);
+  const idx0=[], idx50=[], idx100=[];
+  for(let i=0;i<coreCount;i++){
+   const t=Math.max(0,Math.min(1,(proj[i]-pLo)/spanP));
+   ts[i]=t;
+   if(t<=0.08)idx0.push(i);
+   if(t>=0.44&&t<=0.56)idx50.push(i);
+   if(t>=0.92)idx100.push(i);
+  }
+  let use0=idx0, use50=idx50, use100=idx100;
+  if(use0.length<5||use50.length<5||use100.length<5){
+   const ord=Array.from({length:coreCount},(_,i)=>i).sort((a,b)=>ts[a]-ts[b]);
+   const kEnd=Math.max(3,Math.round(coreCount*0.08));
+   const kMid=Math.max(3,Math.round(coreCount*0.14));
+   const mid0=Math.max(0,Math.floor((coreCount-kMid)/2));
+   if(use0.length<5)use0=ord.slice(0,kEnd);
+   if(use50.length<5)use50=ord.slice(mid0,mid0+kMid);
+   if(use100.length<5)use100=ord.slice(coreCount-kEnd);
+  }
+  const l0=medianTriplets(use0.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
+  const l50=medianTriplets(use50.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
+  const l100=medianTriplets(use100.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
+  const spanMax=Math.max(deltaELab3(l100,l0),deltaELab3(l50,l0),deltaELab3(l100,l50));
+  const resids=new Float32Array(coreCount);
+  for(let i=0;i<coreCount;i++){
+   const t=ts[i];
+   let pL,pA,pB;
+   if(t<=0.5){const w=t*2;pL=l0[0]+w*(l50[0]-l0[0]);pA=l0[1]+w*(l50[1]-l0[1]);pB=l0[2]+w*(l50[2]-l0[2])}
+   else{const w=(t-0.5)*2;pL=l50[0]+w*(l100[0]-l50[0]);pA=l50[1]+w*(l100[1]-l50[1]);pB=l50[2]+w*(l100[2]-l50[2])}
+   const d0=cLabL[i]-pL, d1=cLabA[i]-pA, d2=cLabB[i]-pB;
+   resids[i]=Math.sqrt(d0*d0+d1*d1+d2*d2);
+  }
+  resids.sort();
+  const medResid=percentileSorted(resids,0.5);
+  return {ux,uy,canon:cand.canon,score:spanMax-1.1*medResid,spanMax,use0,use50,use100};
+ };
+ let best=null, bestCanon=null;
+ for(const cand of candidates){
+  const res=evalAxis(cand);
+  if(!res)continue;
+  if(!best||res.score>best.score)best=res;
+  if(res.canon&&(!bestCanon||res.score>bestCanon.score))bestCanon=res;
+ }
+ if(!best||best.spanMax<14.0){
+  return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round((best?best.spanMax:p90De)*100)/100};
+ }
+ if(!best.canon&&bestCanon){
+  const dot=Math.abs(best.ux*bestCanon.ux+best.uy*bestCanon.uy);
+  if(dot>=Math.cos(5*Math.PI/180)&&bestCanon.score>=best.score*0.97)best=bestCanon;
+ }
+ const rgb0=medianRgbTriplets(best.use0.map(i=>[cR[i],cG[i],cB[i]]));
+ const rgb50=medianRgbTriplets(best.use50.map(i=>[cR[i],cG[i],cB[i]]));
+ const rgb100=medianRgbTriplets(best.use100.map(i=>[cR[i],cG[i],cB[i]]));
+ const midLin=[(rgb0[0]+rgb100[0])*0.5,(rgb0[1]+rgb100[1])*0.5,(rgb0[2]+rgb100[2])*0.5];
+ const midDe=deltaELab3(rgbToLabArr(rgb50[0],rgb50[1],rgb50[2]),rgbToLabArr(midLin[0],midLin[1],midLin[2]));
+ const stops=midDe>=7.0
+  ? [{pos:0,color:rgbToHexUpper(rgb0)},{pos:50,color:rgbToHexUpper(rgb50)},{pos:100,color:rgbToHexUpper(rgb100)}]
+  : [{pos:0,color:rgbToHexUpper(rgb0)},{pos:100,color:rgbToHexUpper(rgb100)}];
+ const angle=wrapPsAngle(Math.atan2(-best.uy,best.ux)*180/Math.PI);
+ return {
+  found:true,
+  gradient:cloneGradient({enabled:true,stops,angle,scale:100,opacity:100,reverse:false,style:'linear',blend_mode:'normal',align_with_layer:true}),
+  deltaE:Math.round(best.spanMax*100)/100
+ };
+}
+function sampleGradientLineFromImage(origEl,x0,y0,x1,y1){
+ if(!origEl||!origEl.complete||!origEl.naturalWidth)return {found:false,reason:'invalid_input'};
+ const dx=x1-x0, dy=y1-y0, dist=Math.hypot(dx,dy);
+ if(dist<4)return {found:false,reason:'line_too_short'};
+ const iw=origEl.naturalWidth, ih=origEl.naturalHeight;
+ const bx0=Math.max(0,Math.min(iw-1,Math.floor(Math.min(x0,x1))-2));
+ const by0=Math.max(0,Math.min(ih-1,Math.floor(Math.min(y0,y1))-2));
+ const bx1=Math.max(bx0+1,Math.min(iw,Math.ceil(Math.max(x0,x1))+3));
+ const by1=Math.max(by0+1,Math.min(ih,Math.ceil(Math.max(y0,y1))+3));
+ const sw=bx1-bx0, sh=by1-by0;
+ let cw=sw, ch=sh, sc=1;
+ if(Math.max(sw,sh)>1024){
+  sc=1024/Math.max(sw,sh);
+  cw=Math.max(2,Math.round(sw*sc));ch=Math.max(2,Math.round(sh*sc));
+ }
+ const {ctx}=getGradScratchCanvas(cw,ch);
+ ctx.clearRect(0,0,cw,ch);
+ ctx.drawImage(origEl,bx0,by0,sw,sh,0,0,cw,ch);
+ const data=ctx.getImageData(0,0,cw,ch).data;
+ const nSamples=Math.max(24,Math.min(96,Math.round(dist)));
+ const samples=[];
+ for(let i=0;i<nSamples;i++){
+  const t=nSamples>1?i/(nSamples-1):0;
+  const cx=Math.max(0,Math.min(cw-1,Math.round((x0+dx*t-bx0)*sc)));
+  const cy=Math.max(0,Math.min(ch-1,Math.round((y0+dy*t-by0)*sc)));
+  let sr=0, sg=0, sb=0, cnt=0;
+  for(let oy=-1;oy<=1;oy++){
+   const py=cy+oy;if(py<0||py>=ch)continue;
+   for(let ox=-1;ox<=1;ox++){
+    const px=cx+ox;if(px<0||px>=cw)continue;
+    const o=(py*cw+px)*4;
+    sr+=data[o];sg+=data[o+1];sb+=data[o+2];cnt++;
+   }
+  }
+  const r=sr/cnt, g=sg/cnt, b=sb/cnt;
+  const lum=0.2126*r+0.7152*g+0.0722*b;
+  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+  const sat=mx>0?(mx-mn)/mx:0;
+  samples.push({t,rgb:[r,g,b],lab:rgbToLabArr(r,g,b),lum,sat});
+ }
+ const chroma=samples.filter(s=>s.sat>=0.20&&s.lum>=32);
+ const hasChroma=chroma.length>=Math.max(4,Math.floor(0.15*nSamples));
+ const epStart=samples[0], epEnd=samples[samples.length-1];
+ const epSame=deltaELab3(epStart.lab,epEnd.lab)<12;
+ const isBg=new Uint8Array(nSamples);
+ if(epStart.sat<0.16&&(hasChroma||(epSame&&epEnd.sat<0.16))){
+  for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epStart.lab)<16&&samples[i].sat<0.20)isBg[i]=1;
+ }
+ if(epEnd.sat<0.16&&(hasChroma||(epSame&&epStart.sat<0.16))){
+  for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epEnd.lab)<16&&samples[i].sat<0.20)isBg[i]=1;
+ }
+ if(!isBg.some(Boolean)&&epSame&&epStart.sat<0.22){
+  let maxMidDe=0;
+  for(let i=0;i<nSamples;i++){const d=deltaELab3(samples[i].lab,epStart.lab);if(d>maxMidDe)maxMidDe=d}
+  if(maxMidDe>22){
+   for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epStart.lab)<14)isBg[i]=1;
+  }
+ }
+ let medChromaLum=0;
+ if(hasChroma){
+  const cl=Float32Array.from(chroma.map(s=>s.lum)).sort();
+  medChromaLum=percentileSorted(cl,0.5);
+ }
+ const isDark=new Uint8Array(nSamples);
+ for(let i=0;i<nSamples;i++){
+  if(samples[i].lum<36||(hasChroma&&medChromaLum>75&&samples[i].lum<52&&samples[i].sat<0.22))isDark[i]=1;
+ }
+ let keptIdx=[];
+ for(let i=0;i<nSamples;i++)if(!isBg[i]&&!isDark[i])keptIdx.push(i);
+ if(keptIdx.length<3){keptIdx=[];for(let i=0;i<nSamples;i++)if(!isDark[i])keptIdx.push(i)}
+ if(keptIdx.length<3){keptIdx=[];for(let i=0;i<nSamples;i++)keptIdx.push(i)}
+ if(keptIdx.length>=10){
+  if(keptIdx[0]>0)keptIdx=keptIdx.slice(1);
+  if(keptIdx.length>=9&&keptIdx[keptIdx.length-1]<nSamples-1)keptIdx=keptIdx.slice(0,-1);
+ }
+ const kept=keptIdx.map(i=>samples[i]);
+ const tMin=kept[0].t, tMax=kept[kept.length-1].t;
+ const b0=[], b50=[], b100=[];
+ for(let i=0;i<kept.length;i++){
+  const u=tMax>tMin?(kept[i].t-tMin)/(tMax-tMin):(kept.length>1?i/(kept.length-1):0.5);
+  if(u<=0.09)b0.push(kept[i].rgb);
+  if(u>=0.44&&u<=0.56)b50.push(kept[i].rgb);
+  if(u>=0.91)b100.push(kept[i].rgb);
+ }
+ const kEnd=Math.max(1,Math.ceil(kept.length*0.09));
+ const kMid=Math.max(1,Math.ceil(kept.length*0.14));
+ const mid0=Math.max(0,Math.floor((kept.length-kMid)/2));
+ const rgb0=medianRgbTriplets(b0.length?b0:kept.slice(0,kEnd).map(s=>s.rgb));
+ const rgb50=medianRgbTriplets(b50.length?b50:kept.slice(mid0,mid0+kMid).map(s=>s.rgb));
+ const rgb100=medianRgbTriplets(b100.length?b100:kept.slice(kept.length-kEnd).map(s=>s.rgb));
+ const angle=wrapPsAngle(Math.atan2(-dy,dx)*180/Math.PI);
+ const stops=[
+  {pos:0,color:rgbToHexUpper(rgb0)},
+  {pos:50,color:rgbToHexUpper(rgb50)},
+  {pos:100,color:rgbToHexUpper(rgb100)}
+ ];
+ return {
+  found:true,
+  gradient:cloneGradient({enabled:true,stops,angle,scale:100,opacity:100,reverse:false,style:'linear',blend_mode:'normal',align_with_layer:true}),
+  keptSamples:kept.length,
+  totalSamples:nSamples
+ };
+}
+function commitExtractedGradient(gradCfg,historyLabel,toastMsg){
+ const b=bubble();if(!b)return;
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const gradient=cloneGradient({...gradCfg,enabled:true});
+ saveLastFxGradient(gradient);
+ if($('gradient'))$('gradient').checked=true;
+ syncInspectorGradSwatch(gradient);
+ if(list.length>1){
+  const before=captureGroupProps(list);
+  const items=list.map(item=>{
+   const il=item.text_layer||(item.text_layer={});
+   const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow)};
+   Object.assign(il,st);
+   return {id:item.id,style:st};
+  });
+  pushHistoryEntry(before,captureGroupProps(list),historyLabel+' ('+list.length+' กรอบ)');
+  queueBatchEdit(items);run(flush);
+  if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){view='thai';image();draw();bars()}
+  else applyLiveBubblesStyle(list);
+ }else{
+  const l=b.text_layer||(b.text_layer={});
+  const before=captureStyle(b);
+  const style={stroke:cloneStroke(l.stroke),gradient,color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow)};
+  Object.assign(l,style);
+  pushStyleHistory(before,captureStyle(b),historyLabel);
+  queueEdit({style});run(flush);
+  if(view!=='thai'&&!compareOriginal&&b.translation?.trim()){view='thai';image();draw();bars()}
+  else applyLiveBubbleStyle();
+ }
+ updateSidebarBubbleRows(list);
+ if(toastMsg)info(toastMsg,'','success');
+}
+async function runAutoGradientExtract(){
+ if(busy||maskEdit||!page())return;
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนดูด Gradient','','error');return}
+ if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Gradient Overlay');return}
+ exitGradDragPicker(false);
+ if(gradModalOpen)closeGradModal(false);
+ try{
+  const origEl=await ensureOriginalImageLoaded();
+  const res=extractAutoGradientFromImage(origEl,b.box);
+  if(!res.found){
+   if(res.isSolid&&res.solidColor){
+    info('ไม่พบการไล่สีในกรอบนี้ (พบสีเดียว '+rgbToHexUpper(res.solidColor)+')');
+   }else{
+    info('ไม่พบการไล่สีในกรอบบับเบิลนี้');
+   }
+   return;
+  }
+  const g=res.gradient;
+  const stopTxt=g.stops.map(s=>s.color).join(' → ');
+  commitExtractedGradient(g,'ดูด Gradient อัตโนมัติ','ดูด Gradient อัตโนมัติแล้ว (มุม '+g.angle+'° · '+stopTxt+')');
+ }catch(err){
+  info(err?.message||'ไม่สามารถอ่านภาพต้นฉบับได้','','error');
+ }
+}
+const gradPickGuide=$('gradPickGuide'), gradPickLine=$('gradPickLine'), gradPickStart=$('gradPickStart'), gradPickEnd=$('gradPickEnd');
+let gradDragPickMode=false, gradDragSession=null, gradPickRafId=0, gradPickPendingEnd=null;
+function syncGradDragPickUi(){
+ const btn=$('gradDragPickBtn');
+ if(btn){
+  btn.classList.toggle('active',gradDragPickMode);
+  btn.setAttribute('aria-pressed',gradDragPickMode?'true':'false');
+ }
+ $('viewport')?.classList.toggle('grad-drag-picking',gradDragPickMode);
+ $('overlay')?.classList.toggle('grad-drag-picking',gradDragPickMode);
+ $('artOrig')?.classList.toggle('grad-pick-orig',gradDragPickMode);
+}
+function hideGradPickGuide(){
+ if(gradPickRafId){cancelAnimationFrame(gradPickRafId);gradPickRafId=0}
+ gradPickPendingEnd=null;
+ if(gradPickGuide)gradPickGuide.hidden=true;
+}
+function renderGradPickGuideFrame(){
+ gradPickRafId=0;
+ if(!gradDragSession||!gradPickGuide||!gradPickLine)return;
+ const endPt=gradPickPendingEnd||[gradDragSession.sx1,gradDragSession.sy1];
+ gradDragSession.sx1=endPt[0];gradDragSession.sy1=endPt[1];
+ const sx0=gradDragSession.sx0, sy0=gradDragSession.sy0;
+ const dx=endPt[0]-sx0, dy=endPt[1]-sy0;
+ const len=Math.max(1,Math.hypot(dx,dy));
+ const rad=Math.atan2(dy,dx);
+ gradPickLine.style.transform='translate3d('+sx0.toFixed(1)+'px,'+sy0.toFixed(1)+'px,0) rotate('+rad.toFixed(4)+'rad) scaleX('+len.toFixed(1)+')';
+ if(gradPickStart)gradPickStart.style.transform='translate3d('+sx0.toFixed(1)+'px,'+sy0.toFixed(1)+'px,0)';
+ if(gradPickEnd)gradPickEnd.style.transform='translate3d('+endPt[0].toFixed(1)+'px,'+endPt[1].toFixed(1)+'px,0)';
+ gradPickGuide.hidden=false;
+}
+function scheduleGradPickGuide(sx,sy){
+ gradPickPendingEnd=[sx,sy];
+ if(!gradPickRafId)gradPickRafId=requestAnimationFrame(renderGradPickGuideFrame);
+}
+async function startGradDragPicker(){
+ if(busy||maskEdit||!page())return;
+ const b=bubble();
+ if(!b){info('กรุณาเลือกบับเบิลก่อนลากดูด Gradient','','error');return}
+ if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Gradient Overlay');return}
+ cancelEyedropper();
+ releaseAltEyedropper();
+ if(cropMode)cancelCropMode(true);
+ if(brushMode)exitBrushMode(false,true);
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ drawFrame=false;
+ gradDragPickMode=true;
+ gradDragSession=null;
+ hideGradPickGuide();
+ syncGradDragPickUi();
+ info('โหมดลากดูด Gradient — ลากเส้นผ่านตัวอักษรต้นฉบับ (Esc หรือคลิกขวาเพื่อยกเลิก)');
+ try{
+  await ensureOriginalImageLoaded();
+ }catch(err){
+  exitGradDragPicker(false);
+  info(err?.message||'โหลดภาพต้นฉบับไม่สำเร็จ','','error');
+ }
+}
+function exitGradDragPicker(showCancelToast=false){
+ const wasActive=gradDragPickMode||!!gradDragSession;
+ gradDragPickMode=false;
+ gradDragSession=null;
+ hideGradPickGuide();
+ syncGradDragPickUi();
+ syncCompareButton();
+ if(wasActive&&showCancelToast)info('ยกเลิกการลากดูด Gradient แล้ว');
+}
+function toggleGradDragPicker(){
+ if(gradDragPickMode){exitGradDragPicker(true);return}
+ startGradDragPicker();
+}
+function finishGradDragPick(clientX,clientY){
+ const sess=gradDragSession;
+ if(!sess){exitGradDragPicker(false);return}
+ const sx1=clientX-sess.stageLeft, sy1=clientY-sess.stageTop;
+ const x0=sess.sx0*sess.invZoom, y0=sess.sy0*sess.invZoom;
+ const x1=sx1*sess.invZoom, y1=sy1*sess.invZoom;
+ // Restore Canvas immediately before applying extracted gradient!
+ exitGradDragPicker(false);
+ const origEl=$('artOrig');
+ if(!origEl||!origEl.complete||!origEl.naturalWidth){
+  info('ภาพต้นฉบับยังโหลดไม่เสร็จ','','error');
+  return;
+ }
+ const res=sampleGradientLineFromImage(origEl,x0,y0,x1,y1);
+ if(!res.found){
+  info('ลากเส้นให้ยาวกว่านี้เพื่อดูดการไล่สี');
+  return;
+ }
+ const g=res.gradient;
+ const stopTxt=g.stops.map(s=>s.color).join(' → ');
+ commitExtractedGradient(g,'ดูด Gradient (ลากเส้น)','ดูด Gradient แล้ว (มุม '+g.angle+'° · '+stopTxt+')');
+}
 
 async function withBusy(fn,msg='กำลังประมวลผล…'){
  if(!page()||busy)return;
@@ -6137,6 +6723,7 @@ function buildMaskPayload(isFreehand,bid,extra={}){
 }
 function enterMaskModeInstant(freehand=false){
  cancelEyedropper();
+ exitGradDragPicker(false);
  releaseAltEyedropper();
  releaseAltDuplicate();
  if(cropMode)cancelCropMode(true);
@@ -7442,6 +8029,19 @@ $('viewport').onpointerdown=e=>{
   $('viewport').setPointerCapture(e.pointerId);
   return;
  }
+ if(gradDragPickMode){
+  if(e.button===2){e.preventDefault();e.stopPropagation();exitGradDragPicker(true);return}
+  if(e.button===0){
+   e.preventDefault();e.stopPropagation();
+   const stRect=$('stage').getBoundingClientRect();
+   const sx0=e.clientX-stRect.left, sy0=e.clientY-stRect.top;
+   gradDragSession={pointerId:e.pointerId,stageLeft:stRect.left,stageTop:stRect.top,invZoom:1/zoom,sx0,sy0,sx1:sx0,sy1:sy0};
+   scheduleGradPickGuide(sx0,sy0);
+   try{$('viewport').setPointerCapture(e.pointerId)}catch{}
+   return;
+  }
+  return;
+ }
  if(e.altKey&&!altHeld&&canUseAltEyedropper(e.target)){
   altHeld=true;altPicked=false;altPickedTarget=null;altLastHex='';
   syncEyedropperUi();
@@ -7729,6 +8329,10 @@ $('viewport').onpointermove=e=>{
   if(pendingPoints.length)scheduleMaskPaintFrame();
   return;
  }
+ if(gradDragSession&&gradDragSession.pointerId===e.pointerId){
+  scheduleGradPickGuide(e.clientX-gradDragSession.stageLeft,e.clientY-gradDragSession.stageTop);
+  return;
+ }
  if(eyedropDrag&&eyedropDrag.pointerId===e.pointerId){
   lastPointer={x:e.clientX,y:e.clientY};
   const sample=sampleCanvasAt(e.clientX,e.clientY,true);
@@ -7747,6 +8351,7 @@ $('viewport').onpointermove=e=>{
   v.scrollTop=drag.sy+drag.p[1]-e.clientY;
   return;
  }
+ if(gradDragPickMode)return;
  if(isSmartMoveDrag(drag)){
   scheduleMoveDragFrame(e.clientX,e.clientY,e.ctrlKey);
   return;
@@ -7929,6 +8534,10 @@ $('viewport').onpointermove=e=>{
  let rect=[x,y,r,bt];layer().editor_box=rect;layer().box=rect;if(k.length===1)layer().text=reflow(bubble(),r-x,bt-y);applyLiveBubbleStyle()
 };
 $('viewport').onpointerup=e=>{
+ if(gradDragSession&&(e.pointerId===undefined||gradDragSession.pointerId===e.pointerId)){
+  finishGradDragPick(e.clientX,e.clientY);
+  return;
+ }
  if(eyedropDrag&&(e.pointerId===undefined||eyedropDrag.pointerId===e.pointerId)){
   const d=eyedropDrag;eyedropDrag=null;
   if(d.mode==='button'){
@@ -8118,6 +8727,7 @@ $('viewport').onpointercancel=()=>{
  cancelMoveDragRaf();
  commitDragTranslate(drag);
  hideSmartGuides();
+ if(gradDragSession){exitGradDragPicker(false);return}
  if(eyedropDrag){eyedropDrag=null;syncEyedropperUi();return}
  if(drag?.kind==='crop'){
   drag=null;
@@ -9466,6 +10076,9 @@ document.onkeydown=e=>{
  if(code==='Escape'&&sfxMenuOpen){
   e.preventDefault();closeSfxMenu();return;
  }
+ if(code==='Escape'&&gradDragPickMode){
+  e.preventDefault();exitGradDragPicker(true);return;
+ }
  if(code==='Escape'&&(eyedropMode==='button'||eyedropDrag)){
   e.preventDefault();cancelEyedropper();return;
  }
@@ -10622,6 +11235,7 @@ document.addEventListener('pointermove',e=>{
  if(isEyedropperActive())scheduleLoupeUpdate();
 },{passive:true});
 document.addEventListener('contextmenu',e=>{
+ if(gradDragPickMode){e.preventDefault();exitGradDragPicker(true);return}
  if(eyedropMode==='button'||eyedropDrag){e.preventDefault();cancelEyedropper()}
 });
 function isTypingField(node){
@@ -10700,4 +11314,4 @@ document.addEventListener('keyup',e=>{
   releaseHand(true);
  }
 });
-window.addEventListener('blur',()=>{cancelMoveDragRaf();hideSmartGuides();stopTbSizeHold(true);releaseHand(false);releaseAltEyedropper();releaseAltDuplicate();if(eyedropDrag){eyedropDrag=null;syncEyedropperUi()}});
+window.addEventListener('blur',()=>{cancelMoveDragRaf();hideSmartGuides();stopTbSizeHold(true);releaseHand(false);releaseAltEyedropper();releaseAltDuplicate();if(gradDragSession)exitGradDragPicker(false);if(eyedropDrag){eyedropDrag=null;syncEyedropperUi()}});
