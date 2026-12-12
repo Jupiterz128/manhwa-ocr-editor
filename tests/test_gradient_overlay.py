@@ -264,6 +264,194 @@ class GradientOverlayUnitTests(unittest.TestCase):
         self.assertIn('c("Clrs")', jsx)
         self.assertIn('c("Angl")', jsx)
 
+    @staticmethod
+    def _make_vivid_speedline_bg(w, h):
+        bg = np.zeros((h, w, 3), dtype=np.uint8)
+        bg[:, :w // 2] = (20, 110, 245)   # vivid blue
+        bg[:, w // 2:] = (230, 35, 45)    # vivid red
+        for k in range(0, w + h, 18):
+            for t in range(3):
+                yy = np.arange(h)
+                xx = k - yy + t
+                m = (xx >= 0) & (xx < w)
+                bg[yy[m], xx[m]] = (250, 235, 60)  # vivid yellow speedlines
+        return bg
+
+    @staticmethod
+    def _paint_3stop_rect(arr, x0, y0, x1, y1, stops, axis='vertical', stroke_px=6, stroke_col=(10, 10, 14)):
+        if stroke_px > 0:
+            arr[max(0, y0 - stroke_px):min(arr.shape[0], y1 + stroke_px),
+                max(0, x0 - stroke_px):min(arr.shape[1], x1 + stroke_px)] = stroke_col
+        c0, c1, c2 = [np.array(c, dtype=np.float32) for c in stops]
+        if axis == 'vertical':
+            for yy in range(y0, y1):
+                t = (yy - y0) / max(1.0, float(y1 - y0 - 1))
+                col = (c0 * (1.0 - t * 2.0) + c1 * (t * 2.0)) if t <= 0.5 else (c1 * (1.0 - (t - 0.5) * 2.0) + c2 * ((t - 0.5) * 2.0))
+                arr[yy, x0:x1] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+        else:
+            for xx in range(x0, x1):
+                t = (xx - x0) / max(1.0, float(x1 - x0 - 1))
+                col = (c0 * (1.0 - t * 2.0) + c1 * (t * 2.0)) if t <= 0.5 else (c1 * (1.0 - (t - 0.5) * 2.0) + c2 * ((t - 0.5) * 2.0))
+                arr[y0:y1, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+
+    def test_sfx_on_vivid_multicolor_speedline_bg_with_and_without_clean_diff(self):
+        w, h = 300, 180
+        bg = self._make_vivid_speedline_bg(w, h)
+        orig = bg.copy()
+        target_stops = [(220, 30, 190), (250, 190, 30), (20, 215, 220)]
+        self._paint_3stop_rect(orig, 44, 28, w - 44, h - 28, target_stops, axis='vertical', stroke_px=6, stroke_col=(10, 10, 14))
+        im_orig = Image.fromarray(orig, mode='RGB')
+        im_clean = Image.fromarray(bg, mode='RGB')
+
+        # 1) With clean/inpaint diff mask
+        auto_diff = extract_auto_gradient(im_orig, [0, 0, w, h], cleaned=im_clean)
+        self.assertTrue(auto_diff['found'], auto_diff)
+        self.assertTrue(auto_diff['used_diff_mask'])
+        self.assertEqual(auto_diff['gradient']['angle'], -90)
+        self.assertEqual(len(auto_diff['gradient']['stops']), 3)
+        for st, exp in zip(auto_diff['gradient']['stops'], target_stops):
+            self.assertLess(np.linalg.norm(self._hex_to_rgb(st['color']) - exp), 25)
+
+        drag_diff = sample_gradient_line(im_orig, 150, 4, 150, h - 5, cleaned=im_clean)
+        self.assertTrue(drag_diff['found'], drag_diff)
+        self.assertTrue(drag_diff['used_diff_mask'])
+        self.assertEqual(drag_diff['gradient']['angle'], -90)
+        for st, exp in zip(drag_diff['gradient']['stops'], target_stops):
+            self.assertLess(np.linalg.norm(self._hex_to_rgb(st['color']) - exp), 25)
+
+        # 2) Without clean/inpaint diff (Fallback multi-bin border/endpoint filter, saturation-agnostic)
+        auto_fb = extract_auto_gradient(im_orig, [0, 0, w, h])
+        self.assertTrue(auto_fb['found'], auto_fb)
+        self.assertFalse(auto_fb['used_diff_mask'])
+        self.assertEqual(auto_fb['gradient']['angle'], -90)
+        self.assertEqual(len(auto_fb['gradient']['stops']), 3)
+        for st, exp in zip(auto_fb['gradient']['stops'], target_stops):
+            self.assertLess(np.linalg.norm(self._hex_to_rgb(st['color']) - exp), 35)
+
+        drag_fb = sample_gradient_line(im_orig, 150, 4, 150, h - 5)
+        self.assertTrue(drag_fb['found'], drag_fb)
+        self.assertFalse(drag_fb['used_diff_mask'])
+        self.assertEqual(drag_fb['gradient']['angle'], -90)
+        for st, exp in zip(drag_fb['gradient']['stops'], target_stops):
+            self.assertLess(np.linalg.norm(self._hex_to_rgb(st['color']) - exp), 35)
+
+    def test_thick_white_stroke_on_dark_bg_and_thick_black_stroke_on_bright_bg(self):
+        w, h = 300, 180
+        # A) Thick 7px WHITE stroke on DARK background
+        bg_dark = np.full((h, w, 3), (18, 18, 28), dtype=np.uint8)
+        orig_w = bg_dark.copy()
+        stops_a = [(245, 130, 25), (235, 45, 120), (120, 40, 220)]
+        self._paint_3stop_rect(orig_w, 44, 28, w - 44, h - 28, stops_a, axis='vertical', stroke_px=7, stroke_col=(252, 252, 255))
+        im_ow, im_cw = Image.fromarray(orig_w), Image.fromarray(bg_dark)
+
+        for label, res in (
+            ('auto_diff', extract_auto_gradient(im_ow, [0, 0, w, h], cleaned=im_cw)),
+            ('auto_fb', extract_auto_gradient(im_ow, [0, 0, w, h])),
+            ('drag_diff', sample_gradient_line(im_ow, 150, 4, 150, h - 5, cleaned=im_cw)),
+            ('drag_fb', sample_gradient_line(im_ow, 150, 4, 150, h - 5)),
+        ):
+            self.assertTrue(res['found'], f'{label}: {res}')
+            g = res['gradient']
+            self.assertEqual(g['angle'], -90, label)
+            self.assertEqual(len(g['stops']), 3, label)
+            for st, exp in zip(g['stops'], stops_a):
+                rgb = self._hex_to_rgb(st['color'])
+                self.assertLess(np.linalg.norm(rgb - exp), 25, f'{label}: got {rgb}, exp {exp}')
+                self.assertGreater(np.linalg.norm(rgb - [252, 252, 255]), 80, f'{label}: white stroke leaked into {st}')
+                self.assertGreater(np.linalg.norm(rgb - [18, 18, 28]), 80, f'{label}: dark bg leaked into {st}')
+
+        # B) Thick 7px BLACK stroke on BRIGHT background
+        bg_bright = np.full((h, w, 3), (245, 247, 250), dtype=np.uint8)
+        orig_b = bg_bright.copy()
+        stops_b = [(25, 210, 240), (120, 235, 65), (245, 130, 25)]
+        self._paint_3stop_rect(orig_b, 44, 28, w - 44, h - 28, stops_b, axis='horizontal', stroke_px=7, stroke_col=(10, 10, 12))
+        im_ob, im_cb = Image.fromarray(orig_b), Image.fromarray(bg_bright)
+
+        for label, res in (
+            ('auto_diff', extract_auto_gradient(im_ob, [0, 0, w, h], cleaned=im_cb)),
+            ('auto_fb', extract_auto_gradient(im_ob, [0, 0, w, h])),
+            ('drag_diff', sample_gradient_line(im_ob, 6, 90, w - 7, 90, cleaned=im_cb)),
+            ('drag_fb', sample_gradient_line(im_ob, 6, 90, w - 7, 90)),
+        ):
+            self.assertTrue(res['found'], f'{label}: {res}')
+            g = res['gradient']
+            self.assertEqual(g['angle'], 0, label)
+            self.assertEqual(len(g['stops']), 3, label)
+            for st, exp in zip(g['stops'], stops_b):
+                rgb = self._hex_to_rgb(st['color'])
+                self.assertLess(np.linalg.norm(rgb - exp), 25, f'{label}: got {rgb}, exp {exp}')
+                self.assertGreater(np.linalg.norm(rgb - [10, 10, 12]), 80, f'{label}: black stroke leaked into {st}')
+                self.assertGreater(np.linalg.norm(rgb - [245, 247, 250]), 70, f'{label}: bright bg leaked into {st}')
+
+        # C) Genuine White -> Blue gradient with 5px black stroke must preserve White start stop
+        bg_gray = np.full((h, w, 3), (180, 180, 185), dtype=np.uint8)
+        orig_wb = bg_gray.copy()
+        self._paint_3stop_rect(orig_wb, 44, 28, w - 44, h - 28, [(250, 250, 252), (135, 170, 246), (20, 90, 240)], axis='vertical', stroke_px=5, stroke_col=(10, 10, 12))
+        res_wb = extract_auto_gradient(Image.fromarray(orig_wb), [0, 0, w, h])
+        self.assertTrue(res_wb['found'])
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(res_wb['gradient']['stops'][0]['color']) - [250, 250, 252]), 25)
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(res_wb['gradient']['stops'][-1]['color']) - [20, 90, 240]), 25)
+
+    def test_drag_across_multiple_letters_with_vivid_bg_gaps_and_tall_page_perf(self):
+        # 1) 3 bold letters separated by 24px vivid cyan/magenta BG gaps + 6px white stroke
+        w3, h3 = 380, 140
+        bg3 = np.full((h3, w3, 3), (15, 200, 245), dtype=np.uint8)
+        bg3[:, w3 // 2:] = (210, 35, 210)
+        orig3 = bg3.copy()
+        stops3 = [(240, 35, 35), (245, 215, 25), (35, 95, 240)]
+        c0, c1, c2 = [np.array(c, dtype=np.float32) for c in stops3]
+        for lx0, lx1 in ((40, 120), (150, 230), (260, 340)):
+            orig3[26:114, lx0 - 6:lx1 + 6] = (250, 250, 252)
+            for xx in range(lx0, lx1):
+                t = (xx - 40) / float(339 - 40)
+                col = (c0 * (1.0 - t * 2.0) + c1 * (t * 2.0)) if t <= 0.5 else (c1 * (1.0 - (t - 0.5) * 2.0) + c2 * ((t - 0.5) * 2.0))
+                orig3[32:108, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+        im_o3, im_c3 = Image.fromarray(orig3), Image.fromarray(bg3)
+
+        for label, res in (
+            ('multi_diff', sample_gradient_line(im_o3, 10, 70, 370, 70, cleaned=im_c3)),
+            ('multi_fb', sample_gradient_line(im_o3, 10, 70, 370, 70)),
+        ):
+            self.assertTrue(res['found'], f'{label}: {res}')
+            g = res['gradient']
+            self.assertEqual(g['angle'], 0, label)
+            for st, exp in zip(g['stops'], stops3):
+                rgb = self._hex_to_rgb(st['color'])
+                self.assertLess(np.linalg.norm(rgb - exp), 30, f'{label}: got {rgb}, exp {exp}')
+                self.assertGreater(np.linalg.norm(rgb - [15, 200, 245]), 80, f'{label}: cyan bg leaked into {st}')
+                self.assertGreater(np.linalg.norm(rgb - [250, 250, 252]), 80, f'{label}: white stroke leaked into {st}')
+
+        # 2) 2 bold letters with a wide vivid cyan gap right at t = 0.50
+        w2, h2 = 320, 140
+        bg2 = np.full((h2, w2, 3), (15, 200, 245), dtype=np.uint8)
+        orig2 = bg2.copy()
+        for lx0, lx1 in ((40, 125), (195, 280)):
+            orig2[26:114, lx0 - 5:lx1 + 5] = (10, 10, 12)
+            for xx in range(lx0, lx1):
+                t = (xx - 40) / float(279 - 40)
+                col = np.array([240, 35, 35], dtype=np.float32) * (1.0 - t) + np.array([245, 215, 25], dtype=np.float32) * t
+                orig2[31:109, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+        res_gap50 = sample_gradient_line(Image.fromarray(orig2), 10, 70, 310, 70, cleaned=Image.fromarray(bg2))
+        self.assertTrue(res_gap50['found'])
+        self.assertLess(np.linalg.norm(self._hex_to_rgb(res_gap50['gradient']['stops'][1]['color']) - [242, 125, 30]), 25)
+        self.assertGreater(np.linalg.norm(self._hex_to_rgb(res_gap50['gradient']['stops'][1]['color']) - [15, 200, 245]), 120)
+
+        # 3) Tall 720x12000 webtoon performance: strictly local crop (no full-page diff)
+        tall_clean = Image.new('RGB', (720, 12000), (20, 110, 245))
+        tall_orig = tall_clean.copy()
+        patch_arr = np.asarray(im_o3, dtype=np.uint8)
+        tall_orig.paste(Image.fromarray(patch_arr), (100, 6000))
+        tall_clean.paste(im_c3, (100, 6000))
+        t0 = time.perf_counter()
+        r_auto = extract_auto_gradient(tall_orig, [100, 6000, 100 + w3, 6000 + h3], cleaned=tall_clean)
+        r_line = sample_gradient_line(tall_orig, 110, 6070, 470, 6070, cleaned=tall_clean)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertTrue(r_auto['found'])
+        self.assertTrue(r_line['found'])
+        self.assertTrue(r_auto['used_diff_mask'])
+        self.assertTrue(r_line['used_diff_mask'])
+        self.assertLess(elapsed_ms, 250.0, f'Tall page local crop took {elapsed_ms:.1f}ms (should not process full 720x12000)')
+
 
 @unittest.skipUnless(os.getenv('TEST_STUDIO_BROWSER') == '1', 'requires Chromium and Photopea')
 class GradientOverlayBrowserTests(unittest.TestCase):
@@ -801,6 +989,290 @@ class GradientOverlayBrowserTests(unittest.TestCase):
                 clrs = grfl[b'Grad'][b'Clrs']
                 self.assertEqual(len(clrs), len(b_obj.text_layer['gradient']['stops']))
                 self.assertAlmostEqual(float(grfl[b'Angl']), float(b_obj.text_layer['gradient']['angle']), delta=1.0)
+
+    def test_hard_cases_diff_mask_fallback_thick_strokes_gaps_and_60fps_e2e(self):
+        import uvicorn
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'ROOT', Path(tmp) / 'studio'):
+            root = Path(tmp)
+            W, H = 720, 660
+
+            # Build Page 0 (WITH clean/inpaint layer -> Diff Mask active)
+            clean0 = np.full((H, W, 3), (240, 244, 248), dtype=np.uint8)
+            # B1 region: vivid multi-color Blue/Red + Yellow speedlines background
+            b1_box = [40, 20, 400, 200]
+            bg1 = GradientOverlayUnitTests._make_vivid_speedline_bg(b1_box[2] - b1_box[0], b1_box[3] - b1_box[1])
+            clean0[b1_box[1]:b1_box[3], b1_box[0]:b1_box[2]] = bg1
+            orig0 = clean0.copy()
+            stops_b1 = [(220, 30, 190), (250, 190, 30), (20, 215, 220)]
+            GradientOverlayUnitTests._paint_3stop_rect(
+                orig0, b1_box[0] + 44, b1_box[1] + 28, b1_box[2] - 44, b1_box[3] - 28,
+                stops_b1, axis='vertical', stroke_px=6, stroke_col=(10, 10, 14),
+            )
+
+            # B2 region: DARK background + thick 7px WHITE stroke + Orange->Pink->Purple
+            b2_box = [40, 230, 400, 410]
+            clean0[b2_box[1]:b2_box[3], b2_box[0]:b2_box[2]] = (18, 18, 28)
+            orig0[b2_box[1]:b2_box[3], b2_box[0]:b2_box[2]] = (18, 18, 28)
+            stops_b2 = [(245, 130, 25), (235, 45, 120), (120, 40, 220)]
+            GradientOverlayUnitTests._paint_3stop_rect(
+                orig0, b2_box[0] + 44, b2_box[1] + 28, b2_box[2] - 44, b2_box[3] - 28,
+                stops_b2, axis='vertical', stroke_px=7, stroke_col=(252, 252, 255),
+            )
+
+            # B3 region: 3 letters with vivid Cyan/Magenta BG gaps + 6px WHITE stroke + Red->Gold->Blue
+            b3_box = [40, 440, 460, 620]
+            bw3 = b3_box[2] - b3_box[0]
+            clean0[b3_box[1]:b3_box[3], b3_box[0]:b3_box[0] + bw3 // 2] = (15, 200, 245)
+            clean0[b3_box[1]:b3_box[3], b3_box[0] + bw3 // 2:b3_box[2]] = (210, 35, 210)
+            orig0[b3_box[1]:b3_box[3], b3_box[0]:b3_box[2]] = clean0[b3_box[1]:b3_box[3], b3_box[0]:b3_box[2]]
+            stops_b3 = [(240, 35, 35), (245, 215, 25), (35, 95, 240)]
+            c0, c1, c2 = [np.array(c, dtype=np.float32) for c in stops_b3]
+            for lx0, lx1 in ((84, 168), (200, 284), (316, 400)):
+                orig0[474:586, lx0 - 6:lx1 + 6] = (250, 250, 252)
+                for xx in range(lx0, lx1):
+                    t = (xx - 84) / float(399 - 84)
+                    col = (c0 * (1.0 - t * 2.0) + c1 * (t * 2.0)) if t <= 0.5 else (c1 * (1.0 - (t - 0.5) * 2.0) + c2 * ((t - 0.5) * 2.0))
+                    orig0[480:580, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+
+            orig0_im = Image.fromarray(orig0, mode='RGB')
+            clean0_im = Image.fromarray(clean0, mode='RGB')
+            p0_path = root / 'hard_p0_orig.png'
+            orig0_im.save(p0_path)
+            p0_clean_path = root / 'hard_p0_clean.png'
+            clean0_im.save(p0_clean_path)
+
+            b1 = Bubble(box=b1_box, text='SPEED', translation='สปีดไลน์!', score=0.99)
+            b1.text_layer = layout_text(orig0_im, b1)
+            b2 = Bubble(box=b2_box, text='GLOW', translation='ขอบขาวหนา!', score=0.99)
+            b2.text_layer = layout_text(orig0_im, b2)
+            b3 = Bubble(box=b3_box, text='GAPS', translation='ช่องว่างสีสด!', score=0.99)
+            b3.text_layer = layout_text(orig0_im, b3)
+            page0 = Page(str(p0_path), [b1, b2, b3])
+            page0.clean_path = str(p0_clean_path)
+
+            # Build Page 1 (NO clean layer -> tests Fallback algorithms in JS!)
+            orig1 = orig0.copy()
+            # For B6 on uncleaned page, use thick 6px black stroke on vivid cyan BG gaps
+            orig1[b3_box[1]:b3_box[3], b3_box[0]:b3_box[2]] = (15, 200, 245)
+            for lx0, lx1 in ((84, 168), (200, 284), (316, 400)):
+                orig1[474:586, lx0 - 6:lx1 + 6] = (10, 10, 12)
+                for xx in range(lx0, lx1):
+                    t = (xx - 84) / float(399 - 84)
+                    col = (c0 * (1.0 - t * 2.0) + c1 * (t * 2.0)) if t <= 0.5 else (c1 * (1.0 - (t - 0.5) * 2.0) + c2 * ((t - 0.5) * 2.0))
+                    orig1[480:580, xx] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+            orig1_im = Image.fromarray(orig1, mode='RGB')
+            p1_path = root / 'hard_p1_uncleaned.png'
+            orig1_im.save(p1_path)
+
+            b4 = Bubble(box=b1_box, text='FB1', translation='ฉากสีสด!', score=0.99)
+            b4.text_layer = layout_text(orig1_im, b4)
+            b5 = Bubble(box=b2_box, text='FB2', translation='ขอบขาวไม่คลีน!', score=0.99)
+            b5.text_layer = layout_text(orig1_im, b5)
+            b6 = Bubble(box=b3_box, text='FB3', translation='ลากข้ามช่องว่าง!', score=0.99)
+            b6.text_layer = layout_text(orig1_im, b6)
+            page1 = Page(str(p1_path), [b4, b5, b6])
+
+            key = 'gradhard'
+            studio.save(key, 'hard_p0_orig.png', [page0, page1], {})
+
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                server = uvicorn.Server(uvicorn.Config(studio.app, log_level='warning'))
+                thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]})
+                thread.start()
+                try:
+                    for _ in range(300):
+                        if server.started:
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(server.started)
+
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch()
+                        ctx = browser.new_context(viewport={'width': 1920, 'height': 1080}, device_scale_factor=1)
+                        tab = ctx.new_page()
+                        page_errors = []
+                        console_errors = []
+                        tab.on('pageerror', lambda err: page_errors.append(str(err)))
+                        tab.on('console', lambda msg: console_errors.append(msg.text) if msg.type == 'error' else None)
+                        tab.add_init_script(f"localStorage.setItem('studio-project','{key}')")
+                        tab.goto(f'http://127.0.0.1:{sock.getsockname()[1]}')
+                        tab.locator('#bid').wait_for()
+                        tab.wait_for_function("document.getElementById('art').complete && document.getElementById('art').naturalWidth === 720")
+
+                        def img_to_client(ix, iy):
+                            return tab.evaluate(
+                                """([ix, iy]) => {
+                                  const r = document.getElementById('stage').getBoundingClientRect();
+                                  return [r.left + (ix / 720) * r.width, r.top + (iy / 660) * r.height];
+                                }""",
+                                [ix, iy],
+                            )
+
+                        # === PAGE 0 (Cleaned -> Diff Mask Active) ===
+                        # Verify JS uses Diff Mask when clean image exists
+                        diff_probe = tab.evaluate("""async () => {
+                          const origEl = await ensureOriginalImageLoaded();
+                          const cleanSrc = await ensureCleanImageSource();
+                          const rAuto = extractAutoGradientFromImage(origEl, page().bubbles[0].box, 320, cleanSrc);
+                          const rDrag = sampleGradientLineFromImage(origEl, 50, 530, 450, 530, cleanSrc);
+                          return {autoDiff: !!rAuto.usedDiffMask, dragDiff: !!rDrag.usedDiffMask};
+                        }""")
+                        self.assertTrue(diff_probe['autoDiff'], diff_probe)
+                        self.assertTrue(diff_probe['dragDiff'], diff_probe)
+
+                        # B1: Auto on vivid multi-color + speedlines BG
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # B2: Auto on thick 7px WHITE stroke + DARK BG
+                        tab.locator('#layers .layer-main').nth(1).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B02'")
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # B3: Drag-Pick across 3 letters + vivid Cyan/Magenta BG gaps + 6px WHITE stroke
+                        # Measure 60fps + ZERO getBoundingClientRect() during pointermove!
+                        tab.locator('#layers .layer-main').nth(2).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B03'")
+                        tab.locator('#gradDragPickBtn').click()
+                        tab.wait_for_function("document.getElementById('artOrig').classList.contains('grad-pick-orig')")
+                        tab.wait_for_function("document.getElementById('artOrig').complete && document.getElementById('artOrig').naturalWidth === 720")
+
+                        sx, sy = img_to_client(50, 530)
+                        ex, ey = img_to_client(450, 530)
+                        perf = tab.evaluate("""([sx, sy, ex, ey]) => new Promise(resolve => {
+                          let bcrCalls = 0;
+                          const origBcr = Element.prototype.getBoundingClientRect;
+                          const vp = document.getElementById('viewport');
+                          vp.dispatchEvent(new PointerEvent('pointerdown', {
+                            bubbles: true, cancelable: true, pointerId: 33, button: 0, buttons: 1, clientX: sx, clientY: sy
+                          }));
+                          Element.prototype.getBoundingClientRect = function() {
+                            bcrCalls++;
+                            return origBcr.apply(this, arguments);
+                          };
+                          let first = 0, frames = 0, totalWorkMs = 0;
+                          const totalFrames = 30;
+                          function step(t) {
+                            first ||= t;
+                            const u = frames / totalFrames;
+                            const cx = sx + (ex - sx) * u;
+                            const w0 = performance.now();
+                            vp.dispatchEvent(new PointerEvent('pointermove', {
+                              bubbles: true, pointerId: 33, buttons: 1, clientX: cx, clientY: sy
+                            }));
+                            totalWorkMs += (performance.now() - w0);
+                            if (++frames >= totalFrames) {
+                              const elapsed = t - first;
+                              Element.prototype.getBoundingClientRect = origBcr;
+                              resolve({
+                                bcrCalls,
+                                avgFrameMs: elapsed / Math.max(1, frames - 1),
+                                avgWorkMs: totalWorkMs / totalFrames,
+                                guideVisible: !document.getElementById('gradPickGuide').hidden,
+                              });
+                            } else {
+                              requestAnimationFrame(step);
+                            }
+                          }
+                          requestAnimationFrame(step);
+                        })""", [sx, sy, ex, ey])
+                        self.assertTrue(perf['guideVisible'], perf)
+                        self.assertEqual(perf['bcrCalls'], 0, f'Expected 0 getBoundingClientRect in pointermove, got {perf}')
+                        self.assertLess(perf['avgWorkMs'], 16.6, f'Drag pointermove work too slow: {perf}')
+                        self.assertLess(perf['avgFrameMs'], 20.0, f'Drag guide rAF frame too slow: {perf}')
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.evaluate("""([ex, ey]) => {
+                              document.getElementById('viewport').dispatchEvent(new PointerEvent('pointerup', {
+                                bubbles: true, pointerId: 33, button: 0, clientX: ex, clientY: ey
+                              }));
+                            }""", [ex, ey])
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # === PAGE 1 (Uncleaned -> Pure Fallback Active) ===
+                        tab.locator('#pages button').nth(1).click()
+                        tab.wait_for_function("n === 1 && document.getElementById('art').complete && document.getElementById('art').naturalWidth === 720")
+
+                        fb_probe = tab.evaluate("""async () => {
+                          const origEl = await ensureOriginalImageLoaded();
+                          const cleanSrc = await ensureCleanImageSource();
+                          const rAuto = extractAutoGradientFromImage(origEl, page().bubbles[0].box, 320, cleanSrc);
+                          return {cleanNull: cleanSrc === null, autoDiff: !!rAuto.usedDiffMask};
+                        }""")
+                        self.assertTrue(fb_probe['cleanNull'], fb_probe)
+                        self.assertFalse(fb_probe['autoDiff'], fb_probe)
+
+                        # B4: Fallback Auto on vivid multi-color + speedlines BG
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # B5: Fallback Auto on thick 7px WHITE stroke + DARK BG
+                        tab.locator('#layers .layer-main').nth(1).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B02'")
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.locator('#gradAutoBtn').click()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # B6: Fallback Drag-Pick across 3 letters + vivid Cyan BG gaps + 6px BLACK stroke
+                        tab.locator('#layers .layer-main').nth(2).click()
+                        tab.wait_for_function("document.getElementById('bid').textContent === 'B03'")
+                        tab.locator('#gradDragPickBtn').click()
+                        tab.wait_for_function("document.getElementById('artOrig').classList.contains('grad-pick-orig')")
+                        tab.wait_for_function("document.getElementById('artOrig').complete && document.getElementById('artOrig').naturalWidth === 720")
+                        sx2, sy2 = img_to_client(50, 530)
+                        ex2, ey2 = img_to_client(450, 530)
+                        tab.mouse.move(sx2, sy2)
+                        tab.mouse.down()
+                        tab.mouse.move(ex2, ey2, steps=10)
+                        with tab.expect_response(lambda r: '/edit' in r.url and r.ok):
+                            tab.mouse.up()
+                        tab.wait_for_function("document.getElementById('gradient').checked === true")
+
+                        # Verify ALL 6 extracted gradients persisted in SQLite!
+                        saved_pages, _ = studio.load(key)
+                        g_b1 = saved_pages[0].bubbles[0].text_layer['gradient']
+                        g_b2 = saved_pages[0].bubbles[1].text_layer['gradient']
+                        g_b3 = saved_pages[0].bubbles[2].text_layer['gradient']
+                        g_b4 = saved_pages[1].bubbles[0].text_layer['gradient']
+                        g_b5 = saved_pages[1].bubbles[1].text_layer['gradient']
+                        g_b6 = saved_pages[1].bubbles[2].text_layer['gradient']
+
+                        for label, g, exp_angle, exp_stops, bad_colors in (
+                            ('P0-B1 Auto+Diff speedlines', g_b1, -90, stops_b1, [(20, 110, 245), (230, 35, 45), (10, 10, 14)]),
+                            ('P0-B2 Auto+Diff thick white stroke', g_b2, -90, stops_b2, [(252, 252, 255), (18, 18, 28)]),
+                            ('P0-B3 Drag+Diff 3-letter gaps', g_b3, 0, stops_b3, [(15, 200, 245), (250, 250, 252)]),
+                            ('P1-B4 Auto+FB speedlines', g_b4, -90, stops_b1, [(20, 110, 245), (230, 35, 45), (10, 10, 14)]),
+                            ('P1-B5 Auto+FB thick white stroke', g_b5, -90, stops_b2, [(252, 252, 255), (18, 18, 28)]),
+                            ('P1-B6 Drag+FB 3-letter gaps', g_b6, 0, stops_b3, [(15, 200, 245), (10, 10, 12)]),
+                        ):
+                            self.assertTrue(g['enabled'], label)
+                            self.assertEqual(g['angle'], exp_angle, label)
+                            self.assertEqual(len(g['stops']), 3, f'{label}: {g}')
+                            for st, exp in zip(g['stops'], exp_stops):
+                                rgb = GradientOverlayUnitTests._hex_to_rgb(st['color'])
+                                self.assertLess(np.linalg.norm(rgb - exp), 35, f'{label}: got {rgb}, exp {exp}')
+                                for bad in bad_colors:
+                                    self.assertGreater(np.linalg.norm(rgb - bad), 65, f'{label}: contaminated by {bad} -> {st}')
+
+                        self.assertEqual(page_errors, [], f'Browser page errors: {page_errors}')
+                        self.assertEqual(console_errors, [], f'Browser console errors: {console_errors}')
+                        print(
+                            f'Hard-case Diff+Fallback E2E passed: bcrCalls={perf["bcrCalls"]}, '
+                            f'avgFrame={perf["avgFrameMs"]:.2f}ms, 6/6 hard SFX cases verified, 0 errors',
+                            flush=True,
+                        )
+                        ctx.close()
+                        browser.close()
+                finally:
+                    server.should_exit = True
+                    thread.join(10)
 
 
 if __name__ == '__main__':

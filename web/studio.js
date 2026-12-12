@@ -6729,32 +6729,482 @@ function medianRgbTriplets(arr){
  const m=medianTriplets(arr);
  return [Math.max(0,Math.min(255,Math.round(m[0]))),Math.max(0,Math.min(255,Math.round(m[1]))),Math.max(0,Math.min(255,Math.round(m[2])))];
 }
-function erodeMaskBinary(mask,w,h,r){
- const out=new Uint8Array(w*h);
- const offsets=[];
- const r2=r*r;
- for(let dy=-r;dy<=r;dy++){
-  for(let dx=-r;dx<=r;dx++){
-   if(dx*dx+dy*dy<=r2)offsets.push([dx,dy]);
-  }
+function getDrawableImageSize(el){
+ if(!el)return null;
+ if(typeof HTMLImageElement!=='undefined'&&el instanceof HTMLImageElement){
+  return (el.complete&&el.naturalWidth>0&&el.naturalHeight>0)?{w:el.naturalWidth,h:el.naturalHeight}:null;
  }
- let count=0;
- for(let y=r;y<h-r;y++){
-  const rowOff=y*w;
-  for(let x=r;x<w-r;x++){
-   if(!mask[rowOff+x])continue;
-   let ok=true;
-   for(let k=0;k<offsets.length;k++){
-    if(!mask[(y+offsets[k][1])*w+(x+offsets[k][0])]){ok=false;break}
-   }
-   if(ok){out[rowOff+x]=1;count++}
-  }
+ if(el.naturalWidth>0&&el.naturalHeight>0&&(el.complete===undefined||el.complete)){
+  return {w:el.naturalWidth,h:el.naturalHeight};
  }
- return {mask:out,count};
+ if(el.width>0&&el.height>0){
+  return {w:el.width,h:el.height};
+ }
+ return null;
 }
-function extractAutoGradientFromImage(origEl,box,maxDim=320){
- if(!origEl||!origEl.complete||!origEl.naturalWidth||!box||box.length<4)return {found:false,reason:'invalid_input'};
- const iw=origEl.naturalWidth, ih=origEl.naturalHeight;
+function getCachedCleanImageSource(){
+ const p=page();
+ if(!p||!key||!pageSupportsOriginalRestore(p))return null;
+ const cleanKey=key+':'+n+':'+revision+':clean';
+ const hit=bitmapCache.get(cleanKey);
+ if(hit?.bitmap&&getDrawableImageSize(hit.bitmap))return hit.bitmap;
+ const artEl=$('art');
+ if(lastArtCacheKey===cleanKey&&getDrawableImageSize(artEl))return artEl;
+ return null;
+}
+async function ensureCleanImageSource(){
+ const p=page();
+ if(!p||!key||!pageSupportsOriginalRestore(p))return null;
+ const cached=getCachedCleanImageSource();
+ if(cached)return cached;
+ const cleanKey=key+':'+n+':'+revision+':clean';
+ const cleanUrl='/api/'+key+'/image/'+n+'?v='+revision+'&view=clean';
+ try{
+  const entry=await fetchCachedMedia(cleanKey,cleanUrl,true);
+  if(entry?.bitmap&&getDrawableImageSize(entry.bitmap))return entry.bitmap;
+ }catch{}
+ return getCachedCleanImageSource();
+}
+function trimmedMeanVec3(arr,trim=0.20){
+ const nLen=arr.length;
+ if(!nLen)return [255,255,255];
+ const c0=new Float32Array(nLen), c1=new Float32Array(nLen), c2=new Float32Array(nLen);
+ for(let i=0;i<nLen;i++){c0[i]=arr[i][0];c1[i]=arr[i][1];c2[i]=arr[i][2]}
+ c0.sort();c1.sort();c2.sort();
+ if(nLen<5)return [percentileSorted(c0,0.5),percentileSorted(c1,0.5),percentileSorted(c2,0.5)];
+ const k=Math.floor(nLen*trim);
+ if(k<=0||2*k>=nLen)return [percentileSorted(c0,0.5),percentileSorted(c1,0.5),percentileSorted(c2,0.5)];
+ let s0=0, s1=0, s2=0;
+ const cnt=nLen-2*k;
+ for(let i=k;i<nLen-k;i++){s0+=c0[i];s1+=c1[i];s2+=c2[i]}
+ return [s0/cnt,s1/cnt,s2/cnt];
+}
+function trimmedMeanRgb3(arr,trim=0.20){
+ const m=trimmedMeanVec3(arr,trim);
+ return [Math.max(0,Math.min(255,Math.round(m[0]))),Math.max(0,Math.min(255,Math.round(m[1]))),Math.max(0,Math.min(255,Math.round(m[2])))];
+}
+function edt1dGrad(f,nLen,d,v,z){
+ let k=0;
+ v[0]=0;
+ z[0]=-1e20;
+ z[1]=1e20;
+ for(let q=1;q<nLen;q++){
+  let s=((f[q]+q*q)-(f[v[k]]+v[k]*v[k]))/(2*q-2*v[k]);
+  while(s<=z[k]){
+   k--;
+   s=((f[q]+q*q)-(f[v[k]]+v[k]*v[k]))/(2*q-2*v[k]);
+  }
+  k++;
+  v[k]=q;
+  z[k]=s;
+  z[k+1]=1e20;
+ }
+ k=0;
+ for(let q=0;q<nLen;q++){
+  while(z[k+1]<q)k++;
+  const dq=q-v[k];
+  d[q]=dq*dq+f[v[k]];
+ }
+}
+function computeEdt2d(mask,w,h){
+ const total=w*h;
+ const dist=new Float32Array(total);
+ let hasZero=false, hasOne=false;
+ for(let i=0;i<total;i++){
+  if(mask[i])hasOne=true;
+  else hasZero=true;
+ }
+ if(!hasOne)return dist;
+ if(!hasZero){dist.fill(1e6);return dist}
+ const INF=1e12;
+ const tmp=new Float32Array(total);
+ const maxDim=Math.max(w,h);
+ const f=new Float32Array(maxDim), d=new Float32Array(maxDim);
+ const v=new Int32Array(maxDim), z=new Float32Array(maxDim+1);
+ for(let x=0;x<w;x++){
+  for(let y=0;y<h;y++)f[y]=mask[y*w+x]?INF:0;
+  edt1dGrad(f,h,d,v,z);
+  for(let y=0;y<h;y++)tmp[y*w+x]=d[y];
+ }
+ for(let y=0;y<h;y++){
+  const rowOff=y*w;
+  for(let x=0;x<w;x++)f[x]=tmp[rowOff+x];
+  edt1dGrad(f,w,d,v,z);
+  for(let x=0;x<w;x++)dist[rowOff+x]=Math.sqrt(Math.max(0,d[x]));
+ }
+ return dist;
+}
+function computeLabGrad2d(labL,labA,labB,w,h){
+ const grad=new Float32Array(w*h);
+ for(let y=0;y<h;y++){
+  const row=y*w;
+  const ym=y>0?(y-1)*w:row, yp=y<h-1?(y+1)*w:row;
+  for(let x=0;x<w;x++){
+   const i=row+x;
+   let gx=0, gy=0, maxStep=0;
+   if(x>0&&x<w-1){
+    const dL=labL[i+1]-labL[i-1], dA=labA[i+1]-labA[i-1], dB=labB[i+1]-labB[i-1];
+    gx=0.5*Math.sqrt(dL*dL+dA*dA+dB*dB);
+   }
+   if(y>0&&y<h-1){
+    const dL=labL[yp+x]-labL[ym+x], dA=labA[yp+x]-labA[ym+x], dB=labB[yp+x]-labB[ym+x];
+    gy=0.5*Math.sqrt(dL*dL+dA*dA+dB*dB);
+   }
+   if(x<w-1){
+    const dL=labL[i+1]-labL[i], dA=labA[i+1]-labA[i], dB=labB[i+1]-labB[i];
+    const s=0.55*Math.sqrt(dL*dL+dA*dA+dB*dB);
+    if(s>maxStep)maxStep=s;
+   }
+   if(x>0){
+    const dL=labL[i]-labL[i-1], dA=labA[i]-labA[i-1], dB=labB[i]-labB[i-1];
+    const s=0.55*Math.sqrt(dL*dL+dA*dA+dB*dB);
+    if(s>maxStep)maxStep=s;
+   }
+   if(y<h-1){
+    const dL=labL[yp+x]-labL[i], dA=labA[yp+x]-labA[i], dB=labB[yp+x]-labB[i];
+    const s=0.55*Math.sqrt(dL*dL+dA*dA+dB*dB);
+    if(s>maxStep)maxStep=s;
+   }
+   if(y>0){
+    const dL=labL[i]-labL[ym+x], dA=labA[i]-labA[ym+x], dB=labB[i]-labB[ym+x];
+    const s=0.55*Math.sqrt(dL*dL+dA*dA+dB*dB);
+    if(s>maxStep)maxStep=s;
+   }
+   grad[i]=Math.max(Math.hypot(gx,gy),maxStep);
+  }
+ }
+ return grad;
+}
+function extractBgClustersLab(labs,maxK=6,minShare=0.04){
+ const total=labs.length;
+ if(!total)return [];
+ const bins=new Map();
+ for(let i=0;i<total;i++){
+  const p=labs[i];
+  const bk=Math.round(p[0]/10)+','+Math.round(p[1]/10)+','+Math.round(p[2]/10);
+  const e=bins.get(bk);
+  if(e){e.count++;e.s0+=p[0];e.s1+=p[1];e.s2+=p[2]}
+  else bins.set(bk,{count:1,s0:p[0],s1:p[1],s2:p[2]});
+ }
+ const ranked=[...bins.values()].sort((a,b)=>b.count-a.count).slice(0,32);
+ const clusters=[];
+ for(const e of ranked){
+  const cent=[e.s0/e.count,e.s1/e.count,e.s2/e.count];
+  let merged=false;
+  for(const cl of clusters){
+   if(deltaELab3(cent,cl.lab)<14.0){
+    const nc=cl.count+e.count;
+    cl.lab=[
+     (cl.lab[0]*cl.count+cent[0]*e.count)/nc,
+     (cl.lab[1]*cl.count+cent[1]*e.count)/nc,
+     (cl.lab[2]*cl.count+cent[2]*e.count)/nc
+    ];
+    cl.count=nc;
+    merged=true;
+    break;
+   }
+  }
+  if(!merged&&clusters.length<maxK*2)clusters.push({count:e.count,lab:cent});
+ }
+ clusters.sort((a,b)=>b.count-a.count);
+ const kept=[];
+ for(let idx=0;idx<clusters.length;idx++){
+  const cl=clusters[idx];
+  const share=cl.count/total;
+  if(idx>0&&share<minShare)continue;
+  const near=[];
+  for(let i=0;i<total;i++)if(deltaELab3(labs[i],cl.lab)<22.0)near.push(labs[i]);
+  let med=cl.lab, mad=0;
+  if(near.length){
+   med=medianTriplets(near);
+   const ds=new Float32Array(near.length);
+   for(let i=0;i<near.length;i++)ds[i]=deltaELab3(near[i],med);
+   ds.sort();
+   mad=percentileSorted(ds,0.5);
+  }
+  const thresh=Math.max(16.0,Math.min(28.0,16.0+1.4*mad));
+  kept.push({lab:med,thresh,share});
+  if(kept.length>=maxK)break;
+ }
+ return kept;
+}
+function isolateCoreFill2d(labL,labA,labB,lum,sat,fgMask,gradMag,w,h,opts={}){
+ const total=w*h;
+ const minCore=opts.minCore??16;
+ const centerRow=opts.centerRow??-1;
+ const minCenter=opts.minCenter??5;
+ const diffDe=opts.diffDe||null;
+ const countMask=m=>{
+  let c=0, cr=0;
+  const rStart=centerRow>=0?centerRow*w:-1, rEnd=centerRow>=0?(centerRow+1)*w:-1;
+  for(let i=0;i<total;i++){
+   if(m[i]){c++;if(i>=rStart&&i<rEnd)cr++}
+  }
+  return {c,cr,ok:c>=minCore&&(centerRow<0||cr>=minCenter)};
+ };
+ const mask=Uint8Array.from(fgMask);
+ let info0=countMask(mask);
+ if(!info0.ok)return {mask,count:info0.c,hadStroke:false};
+ if(info0.c===total){
+  const sm=new Uint8Array(total);
+  for(let i=0;i<total;i++)if(gradMag[i]<=16.0)sm[i]=1;
+  const smInfo=countMask(sm);
+  return smInfo.ok?{mask:sm,count:smInfo.c,hadStroke:false}:{mask,count:info0.c,hadStroke:false};
+ }
+ let dist=computeEdt2d(mask,w,h);
+ // Peel faint outer glow fringe on Diff Mask so stroke edges are crisp
+ if(diffDe){
+  const dVals=new Float32Array(info0.c);
+  let k=0;
+  for(let i=0;i<total;i++)if(mask[i])dVals[k++]=diffDe[i];
+  dVals.sort();
+  const p75=percentileSorted(dVals,0.75);
+  if(p75>=35.0){
+   const cut=Math.min(28.0,0.35*p75);
+   const peeled=new Uint8Array(total);
+   let pCnt=0;
+   for(let i=0;i<total;i++){
+    if(mask[i]&&!(dist[i]<=2.5&&diffDe[i]<cut)){peeled[i]=1;pCnt++}
+   }
+   const pInfo=countMask(peeled);
+   if(pInfo.ok&&pCnt<info0.c){
+    mask.set(peeled);
+    info0=pInfo;
+    dist=computeEdt2d(mask,w,h);
+   }
+  }
+ }
+ const fgCount=info0.c;
+ let maxDist=0;
+ for(let i=0;i<total;i++)if(mask[i]&&dist[i]>maxDist)maxDist=dist[i];
+ const maxS=Math.min(14,Math.floor(maxDist*0.55));
+ let bestScore=0.40, bestS=0, bestRingLab=null;
+ const rStart=centerRow>=0?centerRow*w:-1, rEnd=centerRow>=0?(centerRow+1)*w:-1;
+ for(let s=1;s<=maxS;s++){
+  const thr=s+0.5;
+  let inCnt=0, inCenter=0, ringCnt=0, evalCnt=0;
+  for(let i=0;i<total;i++){
+   if(!mask[i])continue;
+   if(dist[i]>thr){inCnt++;if(i>=rStart&&i<rEnd)inCenter++}
+   else{ringCnt++;if(s<2||dist[i]>1.0)evalCnt++}
+  }
+  if(inCnt<Math.max(minCore,Math.floor(0.08*fgCount))||ringCnt<12)break;
+  if(centerRow>=0&&inCenter<minCenter)break;
+  const useEval=evalCnt>=8;
+  const rLabs=[], iLabs=[];
+  for(let i=0;i<total;i++){
+   if(!mask[i])continue;
+   if(dist[i]>thr)iLabs.push([labL[i],labA[i],labB[i]]);
+   else if(!useEval||s<2||dist[i]>1.0)rLabs.push([labL[i],labA[i],labB[i]]);
+  }
+  const ringLab=medianTriplets(rLabs);
+  const inLab=medianTriplets(iLabs);
+  if(deltaELab3(ringLab,inLab)<=18.0)continue;
+  let rSame=0, iSame=0;
+  for(let i=0;i<total;i++){
+   if(!mask[i])continue;
+   const d0=labL[i]-ringLab[0], d1=labA[i]-ringLab[1], d2=labB[i]-ringLab[2];
+   const isSame=(d0*d0+d1*d1+d2*d2)<196.0;
+   if(dist[i]>thr){if(isSame)iSame++}
+   else if(!useEval||s<2||dist[i]>1.0){if(isSame)rSame++}
+  }
+  const coverage=rSame/Math.max(1,rLabs.length);
+  const inLeak=iSame/Math.max(1,inCnt);
+  const score=coverage-inLeak;
+  if(coverage>=0.55&&score>bestScore){
+   bestScore=score;bestS=s;bestRingLab=ringLab;
+  }
+ }
+ let core=Uint8Array.from(mask);
+ let coreInfo=info0;
+ if(bestS>0){
+  for(const rTry of [bestS+1.5,bestS+0.8,bestS+0.3]){
+   const cand=new Uint8Array(total);
+   for(let i=0;i<total;i++)if(mask[i]&&dist[i]>rTry)cand[i]=1;
+   const ci=countMask(cand);
+   if(ci.ok){core=cand;coreInfo=ci;break}
+  }
+  if(bestRingLab){
+   const cl=new Uint8Array(total);
+   const nearLim=bestS+3.5;
+   for(let i=0;i<total;i++){
+    if(!core[i])continue;
+    if(dist[i]<=nearLim){
+     const d0=labL[i]-bestRingLab[0], d1=labA[i]-bestRingLab[1], d2=labB[i]-bestRingLab[2];
+     if(d0*d0+d1*d1+d2*d2<225.0)continue;
+    }
+    cl[i]=1;
+   }
+   const ci=countMask(cl);
+   if(ci.ok){core=cl;coreInfo=ci}
+  }
+ }else{
+  const baseR=centerRow<0?Math.max(1.5,Math.min(3.0,maxDist*0.20)):1.5;
+  for(const rTry of [baseR,1.5,1.0,maxDist*0.45]){
+   if(rTry<=0)continue;
+   const cand=new Uint8Array(total);
+   for(let i=0;i<total;i++)if(mask[i]&&dist[i]>rTry)cand[i]=1;
+   const ci=countMask(cand);
+   if(ci.ok){core=cand;coreInfo=ci;break}
+  }
+ }
+ // Remove high local color-gradient / edge-transition pixels
+ const gVals=new Float32Array(coreInfo.c);
+ let gk=0;
+ for(let i=0;i<total;i++)if(core[i])gVals[gk++]=gradMag[i];
+ gVals.sort();
+ const medG=percentileSorted(gVals,0.5);
+ const gThresh=Math.max(12.0,Math.min(22.0,medG*3.0+6.0));
+ const smCore=new Uint8Array(total);
+ for(let i=0;i<total;i++)if(core[i]&&gradMag[i]<=gThresh)smCore[i]=1;
+ const smInfo=countMask(smCore);
+ if(smInfo.ok){core=smCore;coreInfo=smInfo}
+ // Guard against residual thin dark/white outline fragments strictly on outer shell
+ if(coreInfo.c>=8){
+  const cDists=new Float32Array(coreInfo.c);
+  let dk=0, minD=1e9;
+  for(let i=0;i<total;i++){if(core[i]){cDists[dk++]=dist[i];if(dist[i]<minD)minD=dist[i]}}
+  cDists.sort();
+  const medD=percentileSorted(cDists,0.5);
+  const dLums=[], dSats=[];
+  for(let i=0;i<total;i++)if(core[i]&&dist[i]>=medD){dLums.push(lum[i]);dSats.push(sat[i])}
+  if(dLums.length>=8){
+   const dlArr=Float32Array.from(dLums).sort(), dsArr=Float32Array.from(dSats).sort();
+   const deepLum=percentileSorted(dlArr,0.5), deepSat=percentileSorted(dsArr,0.5);
+   const shellLim=minD+2.5;
+   if(deepLum>70.0){
+    const cd=new Uint8Array(total);
+    for(let i=0;i<total;i++)if(core[i]&&!(dist[i]<=shellLim&&lum[i]<38.0&&sat[i]<0.25))cd[i]=1;
+    const ci=countMask(cd);
+    if(ci.ok){core=cd;coreInfo=ci}
+   }
+   if(deepLum<215.0&&deepSat>0.18){
+    const cw2=new Uint8Array(total);
+    for(let i=0;i<total;i++)if(core[i]&&!(dist[i]<=shellLim&&lum[i]>232.0&&sat[i]<0.14))cw2[i]=1;
+    const ci=countMask(cw2);
+    if(ci.ok){core=cw2;coreInfo=ci}
+   }
+  }
+ }
+ return {mask:core,count:coreInfo.c,hadStroke:bestS>0};
+}
+function sampleTrimmedStops(uArr,rgbArr,minBand=2){
+ const nLen=uArr.length;
+ if(!nLen)return [[255,255,255],[255,255,255],[255,255,255]];
+ const ord=Array.from({length:nLen},(_,i)=>i).sort((a,b)=>uArr[a]-uArr[b]);
+ const uS=new Float32Array(nLen);
+ const rgbS=new Array(nLen);
+ for(let i=0;i<nLen;i++){uS[i]=uArr[ord[i]];rgbS[i]=rgbArr[ord[i]]}
+ const pickBand=(lo,hi,expLo,expHi,side)=>{
+  const b1=[];
+  for(let i=0;i<nLen;i++)if(uS[i]>=lo&&uS[i]<=hi)b1.push(i);
+  if(b1.length>=minBand)return b1;
+  const b2=[];
+  for(let i=0;i<nLen;i++)if(uS[i]>=expLo&&uS[i]<=expHi)b2.push(i);
+  if(b2.length>=minBand)return b2;
+  if(nLen>=8){
+   const skip=Math.max(1,Math.round(nLen*0.06));
+   const k=Math.max(minBand,Math.round(nLen*0.08));
+   const out=[];
+   if(side==='start'){for(let i=skip;i<Math.min(nLen,skip+k);i++)out.push(i)}
+   else{for(let i=Math.max(0,nLen-skip-k);i<Math.max(1,nLen-skip);i++)out.push(i)}
+   return out;
+  }
+  if(nLen>=4){
+   const out=[];
+   if(side==='start'){for(let i=1;i<Math.max(2,Math.floor(nLen/3));i++)out.push(i)}
+   else{for(let i=Math.min(nLen-2,nLen-Math.max(2,Math.floor(nLen/3)));i<nLen-1;i++)out.push(i)}
+   return out;
+  }
+  return [side==='start'?0:nLen-1];
+ };
+ const medU=idxs=>{
+  const a=new Float32Array(idxs.length);
+  for(let i=0;i<idxs.length;i++)a[i]=uS[idxs[i]];
+  a.sort();
+  return percentileSorted(a,0.5);
+ };
+ const idx0=pickBand(0.07,0.13,0.05,0.16,'start');
+ const idx100=pickBand(0.87,0.93,0.84,0.95,'end');
+ const cLo=trimmedMeanVec3(idx0.map(i=>rgbS[i]));
+ const tLo=medU(idx0);
+ const cHi=trimmedMeanVec3(idx100.map(i=>rgbS[i]));
+ const tHi=medU(idx100);
+ const m50=[];
+ for(let i=0;i<nLen;i++)if(uS[i]>=0.44&&uS[i]<=0.56)m50.push(i);
+ let cMid, tMid;
+ if(m50.length>=minBand){
+  cMid=trimmedMeanVec3(m50.map(i=>rgbS[i]));
+  tMid=medU(m50);
+ }else{
+  const below=[], above=[];
+  for(let i=0;i<nLen;i++){if(uS[i]<0.50)below.push(i);else if(uS[i]>0.50)above.push(i)}
+  if(below.length&&above.length){
+   const bIdx=below.slice(-Math.min(3,below.length));
+   const aIdx=above.slice(0,Math.min(3,above.length));
+   const uL=medU(bIdx), cL=trimmedMeanVec3(bIdx.map(i=>rgbS[i]));
+   const uR=medU(aIdx), cR=trimmedMeanVec3(aIdx.map(i=>rgbS[i]));
+   const wM=Math.max(0,Math.min(1,(0.50-uL)/Math.max(1e-5,uR-uL)));
+   cMid=[cL[0]+wM*(cR[0]-cL[0]),cL[1]+wM*(cR[1]-cL[1]),cL[2]+wM*(cR[2]-cL[2])];
+   tMid=0.50;
+  }else{
+   const kMid=Math.max(1,Math.round(nLen*0.14));
+   const m0=Math.max(0,Math.floor((nLen-kMid)/2));
+   const idxs=[];
+   for(let i=m0;i<Math.min(nLen,m0+kMid);i++)idxs.push(i);
+   cMid=trimmedMeanVec3(idxs.map(i=>rgbS[i]));
+   tMid=medU(idxs);
+  }
+ }
+ const c0=[cLo[0],cLo[1],cLo[2]];
+ if(tLo>=0.03&&tLo<=0.18&&(tMid-tLo)>=0.22){
+  const sMid=[0,1,2].map(c=>(cMid[c]-cLo[c])/(tMid-tLo));
+  const mq1=[];
+  for(let i=0;i<nLen;i++)if(uS[i]>=0.20&&uS[i]<=0.34)mq1.push(i);
+  if(mq1.length>=minBand){
+   const tQ1=medU(mq1);
+   if(tQ1-tLo>=0.07){
+    const cQ1=trimmedMeanVec3(mq1.map(i=>rgbS[i]));
+    for(let ch=0;ch<3;ch++){
+     const sQ1=(cQ1[ch]-cLo[ch])/(tQ1-tLo);
+     if(sQ1*sMid[ch]>0){
+      const sCh=Math.sign(sMid[ch])*Math.min(Math.abs(sQ1),Math.abs(sMid[ch]));
+      c0[ch]=cLo[ch]-tLo*sCh;
+     }
+    }
+   }
+  }else{
+   for(let ch=0;ch<3;ch++)c0[ch]=cLo[ch]-0.55*tLo*sMid[ch];
+  }
+ }
+ const c100=[cHi[0],cHi[1],cHi[2]];
+ if(tHi>=0.82&&tHi<=0.97&&(tHi-tMid)>=0.22){
+  const sMid=[0,1,2].map(c=>(cHi[c]-cMid[c])/(tHi-tMid));
+  const mq3=[];
+  for(let i=0;i<nLen;i++)if(uS[i]>=0.66&&uS[i]<=0.80)mq3.push(i);
+  if(mq3.length>=minBand){
+   const tQ3=medU(mq3);
+   if(tHi-tQ3>=0.07){
+    const cQ3=trimmedMeanVec3(mq3.map(i=>rgbS[i]));
+    for(let ch=0;ch<3;ch++){
+     const sQ3=(cHi[ch]-cQ3[ch])/(tHi-tQ3);
+     if(sQ3*sMid[ch]>0){
+      const sCh=Math.sign(sMid[ch])*Math.min(Math.abs(sQ3),Math.abs(sMid[ch]));
+      c100[ch]=cHi[ch]+(1-tHi)*sCh;
+     }
+    }
+   }
+  }else{
+   for(let ch=0;ch<3;ch++)c100[ch]=cHi[ch]+0.55*(1-tHi)*sMid[ch];
+  }
+ }
+ const clampRgb=v=>[Math.max(0,Math.min(255,Math.round(v[0]))),Math.max(0,Math.min(255,Math.round(v[1]))),Math.max(0,Math.min(255,Math.round(v[2])))];
+ return [clampRgb(c0),clampRgb(cMid),clampRgb(c100)];
+}
+function extractAutoGradientFromImage(origEl,box,maxDim=320,cleanEl=null){
+ const origDims=getDrawableImageSize(origEl);
+ if(!origDims||!box||box.length<4)return {found:false,reason:'invalid_input'};
+ const iw=origDims.w, ih=origDims.h;
  let x0=Math.round(Number(box[0])||0), y0=Math.round(Number(box[1])||0);
  let x1=Math.round(Number(box[2])||0), y1=Math.round(Number(box[3])||0);
  if(x0>x1)[x0,x1]=[x1,x0];
@@ -6784,60 +7234,78 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
   const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
   sat[i]=mx>0?(mx-mn)/mx:0;
  }
- // 1) Background estimation from outer 1-2px perimeter
- const bw=Math.min(cw,ch)>=12?2:1;
- const borderLabs=[];
- for(let y=0;y<ch;y++){
-  for(let x=0;x<cw;x++){
-   if(y<bw||y>=ch-bw||x<bw||x>=cw-bw){
-    const idx=y*cw+x;
-    borderLabs.push([labL[idx],labA[idx],labB[idx]]);
+ const gradMag=computeLabGrad2d(labL,labA,labB,cw,ch);
+ // 1) Primary Filter: Diff Mask |Original - Clean| strictly inside bubble.box
+ let fgMask=null, fgCount=0, diffDe=null, usedDiffMask=false;
+ const cleanDims=(cleanEl&&cleanEl!==origEl)?getDrawableImageSize(cleanEl):null;
+ if(cleanDims){
+  try{
+   const sx=cleanDims.w/iw, sy=cleanDims.h/ih;
+   ctx.clearRect(0,0,cw,ch);
+   ctx.drawImage(cleanEl,x0*sx,y0*sy,sw*sx,sh*sy,0,0,cw,ch);
+   const cData=ctx.getImageData(0,0,cw,ch).data;
+   const dMask=new Uint8Array(total);
+   const dDe=new Float32Array(total);
+   let dCnt=0;
+   for(let i=0;i<total;i++){
+    const o=i*4;
+    const cr=cData[o], cg=cData[o+1], cb=cData[o+2];
+    const clb=rgbToLabArr(cr,cg,cb);
+    const d0=labL[i]-clb[0], d1=labA[i]-clb[1], d2=labB[i]-clb[2];
+    const de=Math.sqrt(d0*d0+d1*d1+d2*d2);
+    dDe[i]=de;
+    const dr=data[o]-cr, dg=data[o+1]-cg, db=data[o+2]-cb;
+    const drgb=Math.sqrt(dr*dr+dg*dg+db*db);
+    if(de>12.0||drgb>28.0){dMask[i]=1;dCnt++}
+   }
+   if(dCnt>=24&&dCnt<=Math.floor(0.92*total)){
+    fgMask=dMask;fgCount=dCnt;diffDe=dDe;usedDiffMask=true;
+   }
+  }catch{}
+ }
+ // 2) Fallback Filter: saturation-agnostic multi-bin / top-K border background removal
+ if(!fgMask){
+  const bw=Math.min(cw,ch)>=24?3:(Math.min(cw,ch)>=12?2:1);
+  const borderLabs=[];
+  for(let y=0;y<ch;y++){
+   for(let x=0;x<cw;x++){
+    if(y<bw||y>=ch-bw||x<bw||x>=cw-bw){
+     const idx=y*cw+x;
+     borderLabs.push([labL[idx],labA[idx],labB[idx]]);
+    }
    }
   }
- }
- const bgLab=medianTriplets(borderLabs);
- const borderDes=new Float32Array(borderLabs.length);
- for(let i=0;i<borderLabs.length;i++)borderDes[i]=deltaELab3(borderLabs[i],bgLab);
- borderDes.sort();
- const bgMad=percentileSorted(borderDes,0.5);
- const bgThresh=Math.max(18,Math.min(32,18+1.5*bgMad));
- const fgMask=new Uint8Array(total);
- let fgCount=0;
- for(let i=0;i<total;i++){
-  const d0=labL[i]-bgLab[0], d1=labA[i]-bgLab[1], d2=labB[i]-bgLab[2];
-  if(Math.sqrt(d0*d0+d1*d1+d2*d2)>bgThresh){fgMask[i]=1;fgCount++}
+  const clusters=extractBgClustersLab(borderLabs,6,0.04);
+  fgMask=new Uint8Array(total);
+  fgCount=0;
+  for(let i=0;i<total;i++){
+   let isBg=false;
+   for(let j=0;j<clusters.length;j++){
+    const cl=clusters[j];
+    const d0=labL[i]-cl.lab[0], d1=labA[i]-cl.lab[1], d2=labB[i]-cl.lab[2];
+    if(d0*d0+d1*d1+d2*d2<=cl.thresh*cl.thresh){isBg=true;break}
+   }
+   if(!isBg){fgMask[i]=1;fgCount++}
+  }
+  if(fgCount<16&&clusters.length){
+   const cl=clusters[0];
+   fgMask.fill(0);fgCount=0;
+   for(let i=0;i<total;i++){
+    const d0=labL[i]-cl.lab[0], d1=labA[i]-cl.lab[1], d2=labB[i]-cl.lab[2];
+    if(d0*d0+d1*d1+d2*d2>cl.thresh*cl.thresh){fgMask[i]=1;fgCount++}
+   }
+  }
  }
  if(fgCount<16)return {found:false,reason:'no_foreground'};
- // 2) Filter dark outline/stroke pixels + 1-2px morphological erode
- let nonDarkCount=0;
- for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]>=32)nonDarkCount++;
- if(nonDarkCount>=Math.max(16,Math.floor(0.12*fgCount))){
-  for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]<32)fgMask[i]=0;
-  fgCount=nonDarkCount;
-  const sArr=new Float32Array(fgCount), lArr=new Float32Array(fgCount);
-  let k=0;
-  for(let i=0;i<total;i++){if(fgMask[i]){sArr[k]=sat[i];lArr[k]=lum[i];k++}}
-  sArr.sort();lArr.sort();
-  if(percentileSorted(sArr,0.5)>0.22&&percentileSorted(lArr,0.5)>70){
-   let cleanCnt=0;
-   for(let i=0;i<total;i++)if(fgMask[i]&&!(lum[i]<55&&sat[i]<0.25))cleanCnt++;
-   if(cleanCnt>=Math.max(16,Math.floor(0.35*fgCount))){
-    for(let i=0;i<total;i++)if(fgMask[i]&&lum[i]<55&&sat[i]<0.25)fgMask[i]=0;
-    fgCount=cleanCnt;
-   }
-  }
- }
- let coreMask=fgMask, coreCount=fgCount;
- const rad=Math.min(cw,ch)>=90?2:1;
- const tries=rad===2?[2,1]:[1];
- for(const rTry of tries){
-  const er=erodeMaskBinary(fgMask,cw,ch,rTry);
-  if(er.count>=(rTry===2?24:16)){coreMask=er.mask;coreCount=er.count;break}
- }
+ // 3) Core Fill Isolation: Distance Transform + Uniform Stroke Ring Stripping + Edge Jump Filter
+ const iso=isolateCoreFill2d(labL,labA,labB,lum,sat,fgMask,gradMag,cw,ch,{
+  diffDe:usedDiffMask?diffDe:null,
+  minCore:16
+ });
+ const coreMask=iso.mask, coreCount=iso.count;
  if(coreCount<16)return {found:false,reason:'insufficient_pixels'};
  const xs=new Float32Array(coreCount), ys=new Float32Array(coreCount);
  const cLabL=new Float32Array(coreCount), cLabA=new Float32Array(coreCount), cLabB=new Float32Array(coreCount);
- const cR=new Uint8Array(coreCount), cG=new Uint8Array(coreCount), cB=new Uint8Array(coreCount);
  let k=0, sumX=0, sumY=0, minX=cw, maxX=0, minY=ch, maxY=0;
  const coreLabList=[], coreRgbList=[];
  for(let y=0;y<ch;y++){
@@ -6848,14 +7316,13 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
    if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;
    cLabL[k]=labL[idx];cLabA[k]=labA[idx];cLabB[k]=labB[idx];
    const o=idx*4;
-   cR[k]=data[o];cG[k]=data[o+1];cB[k]=data[o+2];
    coreLabList.push([labL[idx],labA[idx],labB[idx]]);
    coreRgbList.push([data[o],data[o+1],data[o+2]]);
    k++;
   }
  }
  const medLab=medianTriplets(coreLabList);
- const medRgb=medianRgbTriplets(coreRgbList);
+ const medRgb=trimmedMeanRgb3(coreRgbList);
  const des=new Float32Array(coreCount);
  for(let i=0;i<coreCount;i++){
   const d0=cLabL[i]-medLab[0], d1=cLabA[i]-medLab[1], d2=cLabB[i]-medLab[2];
@@ -6863,8 +7330,8 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
  }
  des.sort();
  const p90De=percentileSorted(des,0.9);
- if(p90De<9.0)return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round(p90De*100)/100};
- // 3) 2D Linear Regression + 4 canonical axes
+ if(p90De<9.0)return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round(p90De*100)/100,usedDiffMask};
+ // 4) 2D Linear Regression + 4 canonical axes evaluated on trimmed bands
  const meanX=sumX/coreCount, meanY=sumY/coreCount;
  const scaleXY=Math.max(1,maxX-minX,maxY-minY);
  let meanL=0, meanA=0, meanB=0;
@@ -6904,9 +7371,12 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
   if(Math.abs(uy)>=Math.abs(ux)){if(uy<0){ux=-ux;uy=-uy}}
   else if(ux<0){ux=-ux;uy=-uy}
   const proj=new Float32Array(coreCount);
-  for(let i=0;i<coreCount;i++)proj[i]=xs[i]*ux+ys[i]*uy;
-  const pSorted=Float32Array.from(proj).sort();
-  const pLo=percentileSorted(pSorted,0.02), pHi=percentileSorted(pSorted,0.98);
+  let pLo=1e9, pHi=-1e9;
+  for(let i=0;i<coreCount;i++){
+   const pv=xs[i]*ux+ys[i]*uy;
+   proj[i]=pv;
+   if(pv<pLo)pLo=pv;if(pv>pHi)pHi=pv;
+  }
   const spanP=pHi-pLo;
   if(spanP<2)return null;
   const ts=new Float32Array(coreCount);
@@ -6914,36 +7384,39 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
   for(let i=0;i<coreCount;i++){
    const t=Math.max(0,Math.min(1,(proj[i]-pLo)/spanP));
    ts[i]=t;
-   if(t<=0.08)idx0.push(i);
+   if(t>=0.07&&t<=0.13)idx0.push(i);
    if(t>=0.44&&t<=0.56)idx50.push(i);
-   if(t>=0.92)idx100.push(i);
+   if(t>=0.87&&t<=0.93)idx100.push(i);
   }
   let use0=idx0, use50=idx50, use100=idx100;
   if(use0.length<5||use50.length<5||use100.length<5){
    const ord=Array.from({length:coreCount},(_,i)=>i).sort((a,b)=>ts[a]-ts[b]);
+   const skip=Math.max(1,Math.round(coreCount*0.06));
    const kEnd=Math.max(3,Math.round(coreCount*0.08));
    const kMid=Math.max(3,Math.round(coreCount*0.14));
    const mid0=Math.max(0,Math.floor((coreCount-kMid)/2));
-   if(use0.length<5)use0=ord.slice(0,kEnd);
+   if(use0.length<5)use0=ord.slice(skip,Math.min(coreCount,skip+kEnd));
    if(use50.length<5)use50=ord.slice(mid0,mid0+kMid);
-   if(use100.length<5)use100=ord.slice(coreCount-kEnd);
+   if(use100.length<5)use100=ord.slice(Math.max(0,coreCount-skip-kEnd),Math.max(1,coreCount-skip));
   }
   const l0=medianTriplets(use0.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
   const l50=medianTriplets(use50.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
   const l100=medianTriplets(use100.map(i=>[cLabL[i],cLabA[i],cLabB[i]]));
   const spanMax=Math.max(deltaELab3(l100,l0),deltaELab3(l50,l0),deltaELab3(l100,l50));
-  const resids=new Float32Array(coreCount);
+  const resids=[];
   for(let i=0;i<coreCount;i++){
    const t=ts[i];
+   if(coreCount>=24&&(t<0.07||t>0.93))continue;
+   const uIn=Math.max(0,Math.min(1,(t-0.10)/0.80));
    let pL,pA,pB;
-   if(t<=0.5){const w=t*2;pL=l0[0]+w*(l50[0]-l0[0]);pA=l0[1]+w*(l50[1]-l0[1]);pB=l0[2]+w*(l50[2]-l0[2])}
-   else{const w=(t-0.5)*2;pL=l50[0]+w*(l100[0]-l50[0]);pA=l50[1]+w*(l100[1]-l50[1]);pB=l50[2]+w*(l100[2]-l50[2])}
+   if(uIn<=0.5){const w=uIn*2;pL=l0[0]+w*(l50[0]-l0[0]);pA=l0[1]+w*(l50[1]-l0[1]);pB=l0[2]+w*(l50[2]-l0[2])}
+   else{const w=(uIn-0.5)*2;pL=l50[0]+w*(l100[0]-l50[0]);pA=l50[1]+w*(l100[1]-l50[1]);pB=l50[2]+w*(l100[2]-l50[2])}
    const d0=cLabL[i]-pL, d1=cLabA[i]-pA, d2=cLabB[i]-pB;
-   resids[i]=Math.sqrt(d0*d0+d1*d1+d2*d2);
+   resids.push(Math.sqrt(d0*d0+d1*d1+d2*d2));
   }
-  resids.sort();
-  const medResid=percentileSorted(resids,0.5);
-  return {ux,uy,canon:cand.canon,score:spanMax-1.1*medResid,spanMax,use0,use50,use100};
+  const rArr=Float32Array.from(resids).sort();
+  const medResid=percentileSorted(rArr,0.5);
+  return {ux,uy,canon:cand.canon,score:spanMax-1.1*medResid,spanMax,ts};
  };
  let best=null, bestCanon=null;
  for(const cand of candidates){
@@ -6952,16 +7425,14 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
   if(!best||res.score>best.score)best=res;
   if(res.canon&&(!bestCanon||res.score>bestCanon.score))bestCanon=res;
  }
- if(!best||best.spanMax<14.0){
-  return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round((best?best.spanMax:p90De)*100)/100};
+ if(!best||best.spanMax<13.0){
+  return {found:false,isSolid:true,solidColor:medRgb,deltaE:Math.round((best?best.spanMax:p90De)*100)/100,usedDiffMask};
  }
  if(!best.canon&&bestCanon){
   const dot=Math.abs(best.ux*bestCanon.ux+best.uy*bestCanon.uy);
   if(dot>=Math.cos(5*Math.PI/180)&&bestCanon.score>=best.score*0.97)best=bestCanon;
  }
- const rgb0=medianRgbTriplets(best.use0.map(i=>[cR[i],cG[i],cB[i]]));
- const rgb50=medianRgbTriplets(best.use50.map(i=>[cR[i],cG[i],cB[i]]));
- const rgb100=medianRgbTriplets(best.use100.map(i=>[cR[i],cG[i],cB[i]]));
+ const [rgb0,rgb50,rgb100]=sampleTrimmedStops(best.ts,coreRgbList,3);
  const midLin=[(rgb0[0]+rgb100[0])*0.5,(rgb0[1]+rgb100[1])*0.5,(rgb0[2]+rgb100[2])*0.5];
  const midDe=deltaELab3(rgbToLabArr(rgb50[0],rgb50[1],rgb50[2]),rgbToLabArr(midLin[0],midLin[1],midLin[2]));
  const stops=midDe>=7.0
@@ -6971,99 +7442,216 @@ function extractAutoGradientFromImage(origEl,box,maxDim=320){
  return {
   found:true,
   gradient:cloneGradient({enabled:true,stops,angle,scale:100,opacity:100,reverse:false,style:'linear',blend_mode:'normal',align_with_layer:true}),
-  deltaE:Math.round(best.spanMax*100)/100
+  deltaE:Math.round(best.spanMax*100)/100,
+  usedDiffMask
  };
 }
-function sampleGradientLineFromImage(origEl,x0,y0,x1,y1){
- if(!origEl||!origEl.complete||!origEl.naturalWidth)return {found:false,reason:'invalid_input'};
+function sampleGradientLineFromImage(origEl,x0,y0,x1,y1,cleanEl=null){
+ const origDims=getDrawableImageSize(origEl);
+ if(!origDims)return {found:false,reason:'invalid_input'};
  const dx=x1-x0, dy=y1-y0, dist=Math.hypot(dx,dy);
  if(dist<4)return {found:false,reason:'line_too_short'};
- const iw=origEl.naturalWidth, ih=origEl.naturalHeight;
- const bx0=Math.max(0,Math.min(iw-1,Math.floor(Math.min(x0,x1))-2));
- const by0=Math.max(0,Math.min(ih-1,Math.floor(Math.min(y0,y1))-2));
- const bx1=Math.max(bx0+1,Math.min(iw,Math.ceil(Math.max(x0,x1))+3));
- const by1=Math.max(by0+1,Math.min(ih,Math.ceil(Math.max(y0,y1))+3));
+ const iw=origDims.w, ih=origDims.h;
+ const ux=dx/dist, uy=dy/dist;
+ const px=-uy, py=ux;
+ const nSamples=Math.max(25,Math.min(180,Math.round(dist)+1));
+ const pitch=dist/Math.max(1,nSamples-1);
+ const halfH=12;
+ const stripH=2*halfH+1;
+ const padPx=Math.ceil(halfH*pitch)+3;
+ const bx0=Math.max(0,Math.min(iw-1,Math.floor(Math.min(x0,x1))-padPx));
+ const by0=Math.max(0,Math.min(ih-1,Math.floor(Math.min(y0,y1))-padPx));
+ const bx1=Math.max(bx0+1,Math.min(iw,Math.ceil(Math.max(x0,x1))+padPx+1));
+ const by1=Math.max(by0+1,Math.min(ih,Math.ceil(Math.max(y0,y1))+padPx+1));
  const sw=bx1-bx0, sh=by1-by0;
- let cw=sw, ch=sh, sc=1;
+ let cw=sw, ch=sh, scX=1, scY=1;
  if(Math.max(sw,sh)>1024){
-  sc=1024/Math.max(sw,sh);
+  const sc=1024/Math.max(sw,sh);
   cw=Math.max(2,Math.round(sw*sc));ch=Math.max(2,Math.round(sh*sc));
+  scX=cw/sw;scY=ch/sh;
  }
  const {ctx}=getGradScratchCanvas(cw,ch);
  ctx.clearRect(0,0,cw,ch);
  ctx.drawImage(origEl,bx0,by0,sw,sh,0,0,cw,ch);
- const data=ctx.getImageData(0,0,cw,ch).data;
- const nSamples=Math.max(24,Math.min(96,Math.round(dist)));
- const samples=[];
- for(let i=0;i<nSamples;i++){
-  const t=nSamples>1?i/(nSamples-1):0;
-  const cx=Math.max(0,Math.min(cw-1,Math.round((x0+dx*t-bx0)*sc)));
-  const cy=Math.max(0,Math.min(ch-1,Math.round((y0+dy*t-by0)*sc)));
-  let sr=0, sg=0, sb=0, cnt=0;
-  for(let oy=-1;oy<=1;oy++){
-   const py=cy+oy;if(py<0||py>=ch)continue;
-   for(let ox=-1;ox<=1;ox++){
-    const px=cx+ox;if(px<0||px>=cw)continue;
-    const o=(py*cw+px)*4;
-    sr+=data[o];sg+=data[o+1];sb+=data[o+2];cnt++;
+ const oData=ctx.getImageData(0,0,cw,ch).data;
+ const stripTotal=stripH*nSamples;
+ const sR=new Float32Array(stripTotal), sG=new Float32Array(stripTotal), sB=new Float32Array(stripTotal);
+ const sLabL=new Float32Array(stripTotal), sLabA=new Float32Array(stripTotal), sLabB=new Float32Array(stripTotal);
+ const sLum=new Float32Array(stripTotal), sSat=new Float32Array(stripTotal);
+ const mapX=new Int32Array(stripTotal), mapY=new Int32Array(stripTotal);
+ for(let r=0;r<stripH;r++){
+  const hOff=(r-halfH)*pitch;
+  const rowOff=r*nSamples;
+  for(let c=0;c<nSamples;c++){
+   const lOff=c*pitch;
+   const gx=x0+lOff*ux+hOff*px;
+   const gy=y0+lOff*uy+hOff*py;
+   const ix=Math.max(0,Math.min(cw-1,Math.round((gx-bx0)*scX)));
+   const iy=Math.max(0,Math.min(ch-1,Math.round((gy-by0)*scY)));
+   const idx=rowOff+c;
+   mapX[idx]=ix;mapY[idx]=iy;
+   const o=(iy*cw+ix)*4;
+   const rr=oData[o], gg=oData[o+1], bb=oData[o+2];
+   sR[idx]=rr;sG[idx]=gg;sB[idx]=bb;
+   const lb=rgbToLabArr(rr,gg,bb);
+   sLabL[idx]=lb[0];sLabA[idx]=lb[1];sLabB[idx]=lb[2];
+   sLum[idx]=0.2126*rr+0.7152*gg+0.0722*bb;
+   const mx=Math.max(rr,gg,bb), mn=Math.min(rr,gg,bb);
+   sSat[idx]=mx>0?(mx-mn)/mx:0;
+  }
+ }
+ const stripGrad=computeLabGrad2d(sLabL,sLabA,sLabB,nSamples,stripH);
+ const centerR=halfH;
+ // 1) Primary Filter: Diff Mask |Original - Clean| on the compact strip
+ let fgMask=null, diffDe=null, usedDiffMask=false;
+ const cleanDims=(cleanEl&&cleanEl!==origEl)?getDrawableImageSize(cleanEl):null;
+ if(cleanDims){
+  try{
+   const csx=cleanDims.w/iw, csy=cleanDims.h/ih;
+   ctx.clearRect(0,0,cw,ch);
+   ctx.drawImage(cleanEl,bx0*csx,by0*csy,sw*csx,sh*csy,0,0,cw,ch);
+   const cData=ctx.getImageData(0,0,cw,ch).data;
+   const dMask=new Uint8Array(stripTotal);
+   const dDe=new Float32Array(stripTotal);
+   let centerDiffCnt=0;
+   const cRowStart=centerR*nSamples, cRowEnd=cRowStart+nSamples;
+   for(let idx=0;idx<stripTotal;idx++){
+    const o=(mapY[idx]*cw+mapX[idx])*4;
+    const cr=cData[o], cg=cData[o+1], cb=cData[o+2];
+    const clb=rgbToLabArr(cr,cg,cb);
+    const d0=sLabL[idx]-clb[0], d1=sLabA[idx]-clb[1], d2=sLabB[idx]-clb[2];
+    const de=Math.sqrt(d0*d0+d1*d1+d2*d2);
+    dDe[idx]=de;
+    const dr=sR[idx]-cr, dg=sG[idx]-cg, db=sB[idx]-cb;
+    const drgb=Math.sqrt(dr*dr+dg*dg+db*db);
+    if(de>12.0||drgb>28.0){
+     dMask[idx]=1;
+     if(idx>=cRowStart&&idx<cRowEnd)centerDiffCnt++;
+    }
+   }
+   if(centerDiffCnt>=5){fgMask=dMask;diffDe=dDe;usedDiffMask=true}
+  }catch{}
+ }
+ // 2) Fallback Filter: saturation-agnostic multi-bin endpoint background palette
+ if(!fgMask){
+  const cSmooth=new Array(nSamples);
+  for(let c=0;c<nSamples;c++){
+   let l0=0, l1=0, l2=0, cnt=0;
+   for(let rr=centerR-1;rr<=centerR+1;rr++){
+    const ro=rr*nSamples;
+    for(let cc=Math.max(0,c-1);cc<=Math.min(nSamples-1,c+1);cc++){
+     const idx=ro+cc;
+     l0+=sLabL[idx];l1+=sLabA[idx];l2+=sLabB[idx];cnt++;
+    }
+   }
+   cSmooth[c]=[l0/cnt,l1/cnt,l2/cnt];
+  }
+  const epW=Math.max(2,Math.min(4,Math.floor(nSamples/14)));
+  const startPatch=[], endPatch=[];
+  for(let rr=centerR-2;rr<=centerR+2;rr++){
+   const ro=rr*nSamples;
+   for(let cc=0;cc<epW;cc++)startPatch.push([sLabL[ro+cc],sLabA[ro+cc],sLabB[ro+cc]]);
+   for(let cc=nSamples-epW;cc<nSamples;cc++)endPatch.push([sLabL[ro+cc],sLabA[ro+cc],sLabB[ro+cc]]);
+  }
+  const epStartLab=medianTriplets(startPatch);
+  const epEndLab=medianTriplets(endPatch);
+  const epSame=deltaELab3(epStartLab,epEndLab)<18.0;
+  let maxMidDe=0;
+  for(let c=0;c<nSamples;c++){const d=deltaELab3(cSmooth[c],epStartLab);if(d>maxMidDe)maxMidDe=d}
+  const maxWalk=Math.max(4,Math.floor(0.38*nSamples));
+  let jStart=-1;
+  for(let c=0;c<Math.min(maxWalk,nSamples-2);c++){
+   const d1=deltaELab3(cSmooth[c+1],cSmooth[c]);
+   const d2=deltaELab3(cSmooth[Math.min(nSamples-1,c+2)],cSmooth[c]);
+   if(d1>18.0||d2>22.0){jStart=c;break}
+  }
+  let jEnd=-1;
+  for(let c=nSamples-1;c>Math.max(nSamples-1-maxWalk,1);c--){
+   const d1=deltaELab3(cSmooth[c],cSmooth[c-1]);
+   const d2=deltaELab3(cSmooth[c],cSmooth[Math.max(0,c-2)]);
+   if(d1>18.0||d2>22.0){jEnd=c;break}
+  }
+  const startIsBg=(epSame&&maxMidDe>20.0)||(jStart>=0);
+  const endIsBg=(epSame&&maxMidDe>20.0)||(jEnd>=0);
+  const epLabs=[];
+  if(startIsBg){
+   const sCols=Math.max(1,Math.min(4,jStart>=0?jStart+1:epW));
+   for(let rr=0;rr<stripH;rr++){
+    const ro=rr*nSamples;
+    for(let cc=0;cc<sCols;cc++)epLabs.push([sLabL[ro+cc],sLabA[ro+cc],sLabB[ro+cc]]);
    }
   }
-  const r=sr/cnt, g=sg/cnt, b=sb/cnt;
-  const lum=0.2126*r+0.7152*g+0.0722*b;
-  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
-  const sat=mx>0?(mx-mn)/mx:0;
-  samples.push({t,rgb:[r,g,b],lab:rgbToLabArr(r,g,b),lum,sat});
- }
- const chroma=samples.filter(s=>s.sat>=0.20&&s.lum>=32);
- const hasChroma=chroma.length>=Math.max(4,Math.floor(0.15*nSamples));
- const epStart=samples[0], epEnd=samples[samples.length-1];
- const epSame=deltaELab3(epStart.lab,epEnd.lab)<12;
- const isBg=new Uint8Array(nSamples);
- if(epStart.sat<0.16&&(hasChroma||(epSame&&epEnd.sat<0.16))){
-  for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epStart.lab)<16&&samples[i].sat<0.20)isBg[i]=1;
- }
- if(epEnd.sat<0.16&&(hasChroma||(epSame&&epStart.sat<0.16))){
-  for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epEnd.lab)<16&&samples[i].sat<0.20)isBg[i]=1;
- }
- if(!isBg.some(Boolean)&&epSame&&epStart.sat<0.22){
-  let maxMidDe=0;
-  for(let i=0;i<nSamples;i++){const d=deltaELab3(samples[i].lab,epStart.lab);if(d>maxMidDe)maxMidDe=d}
-  if(maxMidDe>22){
-   for(let i=0;i<nSamples;i++)if(deltaELab3(samples[i].lab,epStart.lab)<14)isBg[i]=1;
+  if(endIsBg){
+   const eCols=Math.max(1,Math.min(4,jEnd>=0?(nSamples-jEnd):epW));
+   for(let rr=0;rr<stripH;rr++){
+    const ro=rr*nSamples;
+    for(let cc=nSamples-eCols;cc<nSamples;cc++)epLabs.push([sLabL[ro+cc],sLabA[ro+cc],sLabB[ro+cc]]);
+   }
+  }
+  fgMask=new Uint8Array(stripTotal);
+  fgMask.fill(1);
+  if(epLabs.length){
+   const clusters=extractBgClustersLab(epLabs,6,0.06);
+   let centerFg=0;
+   const cRowStart=centerR*nSamples, cRowEnd=cRowStart+nSamples;
+   for(let idx=0;idx<stripTotal;idx++){
+    let isBg=false;
+    for(let j=0;j<clusters.length;j++){
+     const cl=clusters[j];
+     const d0=sLabL[idx]-cl.lab[0], d1=sLabA[idx]-cl.lab[1], d2=sLabB[idx]-cl.lab[2];
+     if(d0*d0+d1*d1+d2*d2<=cl.thresh*cl.thresh){isBg=true;break}
+    }
+    if(isBg)fgMask[idx]=0;
+    else if(idx>=cRowStart&&idx<cRowEnd)centerFg++;
+   }
+   if(centerFg<5&&clusters.length){
+    const cl=clusters[0];
+    fgMask.fill(1);centerFg=0;
+    for(let idx=0;idx<stripTotal;idx++){
+     const d0=sLabL[idx]-cl.lab[0], d1=sLabA[idx]-cl.lab[1], d2=sLabB[idx]-cl.lab[2];
+     if(d0*d0+d1*d1+d2*d2<=cl.thresh*cl.thresh)fgMask[idx]=0;
+     else if(idx>=cRowStart&&idx<cRowEnd)centerFg++;
+    }
+   }
+   if(centerFg<5)fgMask.fill(1);
   }
  }
- let medChromaLum=0;
- if(hasChroma){
-  const cl=Float32Array.from(chroma.map(s=>s.lum)).sort();
-  medChromaLum=percentileSorted(cl,0.5);
- }
- const isDark=new Uint8Array(nSamples);
- for(let i=0;i<nSamples;i++){
-  if(samples[i].lum<36||(hasChroma&&medChromaLum>75&&samples[i].lum<52&&samples[i].sat<0.22))isDark[i]=1;
- }
+ // 3) Core Fill Isolation on the compact 2D strip
+ const iso=isolateCoreFill2d(sLabL,sLabA,sLabB,sLum,sSat,fgMask,stripGrad,nSamples,stripH,{
+  diffDe:usedDiffMask?diffDe:null,
+  minCore:Math.max(12,Math.min(24,Math.floor(nSamples/3))),
+  centerRow:centerR,
+  minCenter:5
+ });
+ const coreMask=iso.mask;
+ const cRowOff=centerR*nSamples;
  let keptIdx=[];
- for(let i=0;i<nSamples;i++)if(!isBg[i]&&!isDark[i])keptIdx.push(i);
- if(keptIdx.length<3){keptIdx=[];for(let i=0;i<nSamples;i++)if(!isDark[i])keptIdx.push(i)}
- if(keptIdx.length<3){keptIdx=[];for(let i=0;i<nSamples;i++)keptIdx.push(i)}
- if(keptIdx.length>=10){
-  if(keptIdx[0]>0)keptIdx=keptIdx.slice(1);
-  if(keptIdx.length>=9&&keptIdx[keptIdx.length-1]<nSamples-1)keptIdx=keptIdx.slice(0,-1);
+ for(let c=0;c<nSamples;c++)if(coreMask[cRowOff+c])keptIdx.push(c);
+ if(keptIdx.length<3){keptIdx=[];for(let c=0;c<nSamples;c++)if(fgMask[cRowOff+c])keptIdx.push(c)}
+ if(keptIdx.length<3){keptIdx=[];for(let c=0;c<nSamples;c++)keptIdx.push(c)}
+ // Clean 3x3 average strictly over coreMask neighbors (zero stroke/BG bleed!)
+ const keptRgb=[];
+ const keptT=new Float32Array(keptIdx.length);
+ for(let k=0;k<keptIdx.length;k++){
+  const ci=keptIdx[k];
+  keptT[k]=nSamples>1?ci/(nSamples-1):0;
+  let sr=0, sg=0, sb=0, cnt=0;
+  for(let rr=Math.max(0,centerR-1);rr<=Math.min(stripH-1,centerR+1);rr++){
+   const ro=rr*nSamples;
+   for(let cc=Math.max(0,ci-1);cc<=Math.min(nSamples-1,ci+1);cc++){
+    const idx=ro+cc;
+    if(coreMask[idx]){sr+=sR[idx];sg+=sG[idx];sb+=sB[idx];cnt++}
+   }
+  }
+  if(cnt>0)keptRgb.push([sr/cnt,sg/cnt,sb/cnt]);
+  else keptRgb.push([sR[cRowOff+ci],sG[cRowOff+ci],sB[cRowOff+ci]]);
  }
- const kept=keptIdx.map(i=>samples[i]);
- const tMin=kept[0].t, tMax=kept[kept.length-1].t;
- const b0=[], b50=[], b100=[];
- for(let i=0;i<kept.length;i++){
-  const u=tMax>tMin?(kept[i].t-tMin)/(tMax-tMin):(kept.length>1?i/(kept.length-1):0.5);
-  if(u<=0.09)b0.push(kept[i].rgb);
-  if(u>=0.44&&u<=0.56)b50.push(kept[i].rgb);
-  if(u>=0.91)b100.push(kept[i].rgb);
+ const tMin=keptT[0], tMax=keptT[keptT.length-1];
+ const uArr=new Float32Array(keptT.length);
+ for(let k=0;k<keptT.length;k++){
+  uArr[k]=tMax>tMin?(keptT[k]-tMin)/(tMax-tMin):(keptT.length>1?k/(keptT.length-1):0.5);
  }
- const kEnd=Math.max(1,Math.ceil(kept.length*0.09));
- const kMid=Math.max(1,Math.ceil(kept.length*0.14));
- const mid0=Math.max(0,Math.floor((kept.length-kMid)/2));
- const rgb0=medianRgbTriplets(b0.length?b0:kept.slice(0,kEnd).map(s=>s.rgb));
- const rgb50=medianRgbTriplets(b50.length?b50:kept.slice(mid0,mid0+kMid).map(s=>s.rgb));
- const rgb100=medianRgbTriplets(b100.length?b100:kept.slice(kept.length-kEnd).map(s=>s.rgb));
+ const [rgb0,rgb50,rgb100]=sampleTrimmedStops(uArr,keptRgb,2);
  const angle=wrapPsAngle(Math.atan2(-dy,dx)*180/Math.PI);
  const stops=[
   {pos:0,color:rgbToHexUpper(rgb0)},
@@ -7073,8 +7661,9 @@ function sampleGradientLineFromImage(origEl,x0,y0,x1,y1){
  return {
   found:true,
   gradient:cloneGradient({enabled:true,stops,angle,scale:100,opacity:100,reverse:false,style:'linear',blend_mode:'normal',align_with_layer:true}),
-  keptSamples:kept.length,
-  totalSamples:nSamples
+  keptSamples:keptIdx.length,
+  totalSamples:nSamples,
+  usedDiffMask
  };
 }
 function commitExtractedGradient(gradCfg,historyLabel,toastMsg){
@@ -7118,8 +7707,11 @@ async function runAutoGradientExtract(){
  exitGradDragPicker(false);
  if(gradModalOpen)closeGradModal(false);
  try{
-  const origEl=await ensureOriginalImageLoaded();
-  const res=extractAutoGradientFromImage(origEl,b.box);
+  const [origEl,cleanSrc]=await Promise.all([
+   ensureOriginalImageLoaded(),
+   ensureCleanImageSource().catch(()=>null)
+  ]);
+  const res=extractAutoGradientFromImage(origEl,b.box,320,cleanSrc);
   if(!res.found){
    if(res.isSolid&&res.solidColor){
     info('ไม่พบการไล่สีในกรอบนี้ (พบสีเดียว '+rgbToHexUpper(res.solidColor)+')');
@@ -7136,7 +7728,7 @@ async function runAutoGradientExtract(){
  }
 }
 const gradPickGuide=$('gradPickGuide'), gradPickLine=$('gradPickLine'), gradPickStart=$('gradPickStart'), gradPickEnd=$('gradPickEnd');
-let gradDragPickMode=false, gradDragSession=null, gradPickRafId=0, gradPickPendingEnd=null;
+let gradDragPickMode=false, gradDragSession=null, gradPickRafId=0, gradPickPendingEnd=null, gradDragCleanSource=null;
 function syncGradDragPickUi(){
  const btn=$('gradDragPickBtn');
  if(btn){
@@ -7187,11 +7779,14 @@ async function startGradDragPicker(){
  drawFrame=false;
  gradDragPickMode=true;
  gradDragSession=null;
+ gradDragCleanSource=getCachedCleanImageSource();
  hideGradPickGuide();
  syncGradDragPickUi();
  info('โหมดลากดูด Gradient — ลากเส้นผ่านตัวอักษรต้นฉบับ (Esc หรือคลิกขวาเพื่อยกเลิก)');
  try{
+  const cleanPromise=ensureCleanImageSource().then(src=>{if(gradDragPickMode)gradDragCleanSource=src}).catch(()=>{});
   await ensureOriginalImageLoaded();
+  await cleanPromise;
  }catch(err){
   exitGradDragPicker(false);
   info(err?.message||'โหลดภาพต้นฉบับไม่สำเร็จ','','error');
@@ -7201,6 +7796,7 @@ function exitGradDragPicker(showCancelToast=false){
  const wasActive=gradDragPickMode||!!gradDragSession;
  gradDragPickMode=false;
  gradDragSession=null;
+ gradDragCleanSource=null;
  hideGradPickGuide();
  syncGradDragPickUi();
  syncCompareButton();
@@ -7216,6 +7812,7 @@ function finishGradDragPick(clientX,clientY){
  const sx1=clientX-sess.stageLeft, sy1=clientY-sess.stageTop;
  const x0=sess.sx0*sess.invZoom, y0=sess.sy0*sess.invZoom;
  const x1=sx1*sess.invZoom, y1=sy1*sess.invZoom;
+ const cleanSrc=gradDragCleanSource||getCachedCleanImageSource();
  // Restore Canvas immediately before applying extracted gradient!
  exitGradDragPicker(false);
  const origEl=$('artOrig');
@@ -7223,7 +7820,7 @@ function finishGradDragPick(clientX,clientY){
   info('ภาพต้นฉบับยังโหลดไม่เสร็จ','','error');
   return;
  }
- const res=sampleGradientLineFromImage(origEl,x0,y0,x1,y1);
+ const res=sampleGradientLineFromImage(origEl,x0,y0,x1,y1,cleanSrc);
  if(!res.found){
   info('ลากเส้นให้ยาวกว่านี้เพื่อดูดการไล่สี');
   return;

@@ -937,15 +937,338 @@ def _median_rgb(arr):
     return [int(max(0, min(255, round(v)))) for v in np.median(arr, axis=0)]
 
 
-def extract_auto_gradient(orig, box, *, max_dim=320):
+def _trimmed_mean_vec(arr, trim=0.20):
+    n = len(arr)
+    if n == 0:
+        return np.zeros(3, dtype=np.float32)
+    a = np.asarray(arr, dtype=np.float32)
+    if n < 5:
+        return np.median(a, axis=0).astype(np.float32)
+    k = int(n * trim)
+    if k <= 0 or 2 * k >= n:
+        return np.median(a, axis=0).astype(np.float32)
+    s = np.sort(a, axis=0)
+    return np.mean(s[k:n - k], axis=0).astype(np.float32)
+
+
+def _trimmed_mean_rgb(arr, trim=0.20):
+    if len(arr) == 0:
+        return [255, 255, 255]
+    v = _trimmed_mean_vec(arr, trim=trim)
+    return [int(max(0, min(255, round(float(c))))) for c in v[:3]]
+
+
+def _distance_transform_fg(mask):
+    if not mask.any():
+        return np.zeros(mask.shape, dtype=np.float32)
+    if mask.all():
+        return np.full(mask.shape, 1e6, dtype=np.float32)
+    return cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+
+
+def _compute_lab_grad(lab):
+    """Compute per-pixel local Lab color-change magnitude (combines central diff + sharp 1px step)."""
+    h, w = lab.shape[:2]
+    grad = np.zeros((h, w), dtype=np.float32)
+    if w >= 3:
+        gx = np.linalg.norm(lab[:, 2:] - lab[:, :-2], axis=2) * 0.5
+        grad[:, 1:-1] = gx
+    if h >= 3:
+        gy = np.linalg.norm(lab[2:, :] - lab[:-2, :], axis=2) * 0.5
+        grad[1:-1, :] = np.hypot(grad[1:-1, :], gy)
+    if w >= 2:
+        dx = np.linalg.norm(lab[:, 1:] - lab[:, :-1], axis=2) * 0.55
+        grad[:, :-1] = np.maximum(grad[:, :-1], dx)
+        grad[:, 1:] = np.maximum(grad[:, 1:], dx)
+    if h >= 2:
+        dy = np.linalg.norm(lab[1:, :] - lab[:-1, :], axis=2) * 0.55
+        grad[:-1, :] = np.maximum(grad[:-1, :], dy)
+        grad[1:, :] = np.maximum(grad[1:, :], dy)
+    return grad
+
+
+def _extract_bg_clusters(border_lab, *, max_k=6, min_share=0.04):
+    """Cluster border/endpoint Lab pixels into top-K dominant colors (saturation-agnostic)."""
+    pts = np.asarray(border_lab, dtype=np.float32).reshape(-1, 3)
+    total = len(pts)
+    if total == 0:
+        return []
+    bins = {}
+    q = np.round(pts / 10.0).astype(np.int32)
+    for i in range(total):
+        key = (int(q[i, 0]), int(q[i, 1]), int(q[i, 2]))
+        entry = bins.get(key)
+        if entry is None:
+            bins[key] = [1, float(pts[i, 0]), float(pts[i, 1]), float(pts[i, 2])]
+        else:
+            entry[0] += 1
+            entry[1] += float(pts[i, 0])
+            entry[2] += float(pts[i, 1])
+            entry[3] += float(pts[i, 2])
+    ranked = sorted(bins.values(), key=lambda e: e[0], reverse=True)[:32]
+    clusters = []
+    for cnt, s0, s1, s2 in ranked:
+        cent = np.array([s0 / cnt, s1 / cnt, s2 / cnt], dtype=np.float32)
+        merged = False
+        for cl in clusters:
+            if float(np.linalg.norm(cent - cl['lab'])) < 14.0:
+                nc = cl['count'] + cnt
+                cl['lab'] = (cl['lab'] * cl['count'] + cent * cnt) / float(nc)
+                cl['count'] = nc
+                merged = True
+                break
+        if not merged and len(clusters) < max_k * 2:
+            clusters.append({'count': cnt, 'lab': cent})
+    clusters.sort(key=lambda c: c['count'], reverse=True)
+    kept = []
+    for idx, cl in enumerate(clusters):
+        share = cl['count'] / float(total)
+        if idx > 0 and share < min_share:
+            continue
+        dists = np.linalg.norm(pts - cl['lab'], axis=1)
+        near = dists < 22.0
+        if near.any():
+            med = np.median(pts[near], axis=0).astype(np.float32)
+            mad = float(np.median(np.linalg.norm(pts[near] - med, axis=1)))
+        else:
+            med = cl['lab']
+            mad = 0.0
+        thresh = max(16.0, min(28.0, 16.0 + 1.4 * mad))
+        kept.append((med, thresh, share))
+        if len(kept) >= max_k:
+            break
+    return kept
+
+
+def _isolate_core_fill(
+    lab,
+    lum,
+    sat,
+    fg_mask,
+    grad_mag,
+    *,
+    diff_de=None,
+    min_core=16,
+    center_row=None,
+    min_center=5,
+):
+    """Shrink foreground mask inward via Distance Transform + Stroke Ring Detection + Edge Transition Filter."""
+    def _ok(m):
+        if int(m.sum()) < min_core:
+            return False
+        if center_row is not None and int(m[center_row].sum()) < min_center:
+            return False
+        return True
+
+    mask = fg_mask.astype(bool, copy=True)
+    if not _ok(mask):
+        return mask, False
+
+    if mask.all():
+        smooth = mask & (grad_mag <= 16.0)
+        return (smooth if _ok(smooth) else mask), False
+
+    dist = _distance_transform_fg(mask)
+
+    # Peel faint outer glow fringe when using Diff Mask so stroke edges are crisp
+    if diff_de is not None:
+        p75_diff = float(np.percentile(diff_de[mask], 75))
+        if p75_diff >= 35.0:
+            glow_cut = min(28.0, 0.35 * p75_diff)
+            peeled = mask & ~((dist <= 2.5) & (diff_de < glow_cut))
+            if _ok(peeled) and int(peeled.sum()) < int(mask.sum()):
+                mask = peeled
+                dist = _distance_transform_fg(mask)
+
+    fg_count = int(mask.sum())
+    max_dist = float(dist[mask].max())
+    max_s = min(14, int(max_dist * 0.55))
+
+    best_score = 0.40
+    best_s = 0
+    best_ring_lab = None
+    for s in range(1, max_s + 1):
+        inside = mask & (dist > s + 0.5)
+        ring = mask & ~inside
+        if int(inside.sum()) < max(min_core, int(0.08 * fg_count)) or int(ring.sum()) < 12:
+            break
+        if center_row is not None and int(inside[center_row].sum()) < min_center:
+            break
+        ring_eval = (mask & (dist > 1.0) & (dist <= s + 0.5)) if s >= 2 else ring
+        if int(ring_eval.sum()) < 8:
+            ring_eval = ring
+        ring_lab = np.median(lab[ring_eval], axis=0)
+        inside_lab = np.median(lab[inside], axis=0)
+        if float(np.linalg.norm(ring_lab - inside_lab)) <= 18.0:
+            continue
+        same = np.linalg.norm(lab - ring_lab, axis=2) < 14.0
+        coverage = float(same[ring_eval].mean())
+        inside_leak = float(same[inside].mean())
+        score = coverage - inside_leak
+        if coverage >= 0.55 and score > best_score:
+            best_score = score
+            best_s = s
+            best_ring_lab = ring_lab
+
+    core = mask
+    if best_s > 0:
+        for r_try in (best_s + 1.5, best_s + 0.8, best_s + 0.3):
+            cand = mask & (dist > r_try)
+            if _ok(cand):
+                core = cand
+                break
+        if best_ring_lab is not None:
+            near_ring = (dist <= best_s + 3.5) & (np.linalg.norm(lab - best_ring_lab, axis=2) < 15.0)
+            cleaned_core = core & ~near_ring
+            if _ok(cleaned_core):
+                core = cleaned_core
+    else:
+        base_r = max(1.5, min(3.0, max_dist * 0.20)) if center_row is None else 1.5
+        for r_try in (base_r, 1.5, 1.0, max_dist * 0.45):
+            if r_try <= 0.0:
+                continue
+            cand = mask & (dist > r_try)
+            if _ok(cand):
+                core = cand
+                break
+
+    # Remove high local color-gradient / edge-transition pixels
+    med_g = float(np.median(grad_mag[core]))
+    g_thresh = max(12.0, min(22.0, med_g * 3.0 + 6.0))
+    smooth_core = core & (grad_mag <= g_thresh)
+    if _ok(smooth_core):
+        core = smooth_core
+
+    # Guard against residual thin dark/white outline fragments strictly on the outer shell
+    core_dists = dist[core]
+    if len(core_dists) >= 8:
+        med_d = float(np.median(core_dists))
+        min_d = float(core_dists.min())
+        deep = core & (dist >= med_d)
+        if int(deep.sum()) >= 8:
+            deep_lum = float(np.median(lum[deep]))
+            deep_sat = float(np.median(sat[deep]))
+            outer_shell = core & (dist <= min_d + 2.5)
+            if deep_lum > 70.0:
+                c_dark = core & ~(outer_shell & (lum < 38.0) & (sat < 0.25))
+                if _ok(c_dark):
+                    core = c_dark
+            if deep_lum < 215.0 and deep_sat > 0.18:
+                c_white = core & ~(outer_shell & (lum > 232.0) & (sat < 0.14))
+                if _ok(c_white):
+                    core = c_white
+
+    return core, (best_s > 0)
+
+
+def _sample_trimmed_stops(u_arr, rgb_arr, *, min_band=2):
+    """Compute contamination-free 0%, 50%, 100% RGB colors via trimmed bands (8-12% & 88-92%)."""
+    u = np.asarray(u_arr, dtype=np.float32)
+    rgbs = np.asarray(rgb_arr, dtype=np.float32)
+    n = len(u)
+    if n == 0:
+        return [255, 255, 255], [255, 255, 255], [255, 255, 255]
+    order = np.argsort(u)
+    u_s = u[order]
+    rgb_s = rgbs[order]
+
+    def _pick_band(lo, hi, exp_lo, exp_hi, side):
+        m = (u_s >= lo) & (u_s <= hi)
+        if int(m.sum()) >= min_band:
+            return np.nonzero(m)[0]
+        m2 = (u_s >= exp_lo) & (u_s <= exp_hi)
+        if int(m2.sum()) >= min_band:
+            return np.nonzero(m2)[0]
+        if n >= 8:
+            skip = max(1, int(round(n * 0.06)))
+            k = max(min_band, int(round(n * 0.08)))
+            if side == 'start':
+                return np.arange(skip, min(n, skip + k))
+            return np.arange(max(0, n - skip - k), max(1, n - skip))
+        if n >= 4:
+            if side == 'start':
+                return np.arange(1, max(2, n // 3))
+            return np.arange(min(n - 2, n - max(2, n // 3)), n - 1)
+        return np.array([0 if side == 'start' else n - 1])
+
+    idx0 = _pick_band(0.07, 0.13, 0.05, 0.16, 'start')
+    idx100 = _pick_band(0.87, 0.93, 0.84, 0.95, 'end')
+
+    c_lo = _trimmed_mean_vec(rgb_s[idx0])
+    t_lo = float(np.median(u_s[idx0]))
+    c_hi = _trimmed_mean_vec(rgb_s[idx100])
+    t_hi = float(np.median(u_s[idx100]))
+
+    m50 = (u_s >= 0.44) & (u_s <= 0.56)
+    if int(m50.sum()) >= min_band:
+        idx50 = np.nonzero(m50)[0]
+        c_mid = _trimmed_mean_vec(rgb_s[idx50])
+        t_mid = float(np.median(u_s[idx50]))
+    else:
+        below = np.nonzero(u_s < 0.50)[0]
+        above = np.nonzero(u_s > 0.50)[0]
+        if len(below) > 0 and len(above) > 0:
+            b_idx = below[-min(3, len(below)):]
+            a_idx = above[:min(3, len(above))]
+            u_l, c_l = float(np.median(u_s[b_idx])), _trimmed_mean_vec(rgb_s[b_idx])
+            u_r, c_r = float(np.median(u_s[a_idx])), _trimmed_mean_vec(rgb_s[a_idx])
+            w_mid = (0.50 - u_l) / max(1e-5, (u_r - u_l))
+            c_mid = c_l + np.clip(w_mid, 0.0, 1.0) * (c_r - c_l)
+            t_mid = 0.50
+        else:
+            k_mid = max(1, int(round(n * 0.14)))
+            mid0 = max(0, (n - k_mid) // 2)
+            idx50 = np.arange(mid0, min(n, mid0 + k_mid))
+            c_mid = _trimmed_mean_vec(rgb_s[idx50])
+            t_mid = float(np.median(u_s[idx50]))
+
+    # Safe monotonic interior-slope projection from trimmed bands back to 0% and 100%
+    c0 = c_lo.copy()
+    if 0.03 <= t_lo <= 0.18 and (t_mid - t_lo) >= 0.22:
+        slope_mid = (c_mid - c_lo) / (t_mid - t_lo)
+        mq1 = (u_s >= 0.20) & (u_s <= 0.34)
+        if int(mq1.sum()) >= min_band:
+            t_q1 = float(np.median(u_s[mq1]))
+            if t_q1 - t_lo >= 0.07:
+                c_q1 = _trimmed_mean_vec(rgb_s[mq1])
+                slope_q1 = (c_q1 - c_lo) / (t_q1 - t_lo)
+                for ch in range(3):
+                    if slope_q1[ch] * slope_mid[ch] > 0.0:
+                        s_ch = np.sign(slope_mid[ch]) * min(abs(slope_q1[ch]), abs(slope_mid[ch]))
+                        c0[ch] = c_lo[ch] - t_lo * s_ch
+        else:
+            c0 = c_lo - 0.55 * t_lo * slope_mid
+
+    c100 = c_hi.copy()
+    if 0.82 <= t_hi <= 0.97 and (t_hi - t_mid) >= 0.22:
+        slope_mid = (c_hi - c_mid) / (t_hi - t_mid)
+        mq3 = (u_s >= 0.66) & (u_s <= 0.80)
+        if int(mq3.sum()) >= min_band:
+            t_q3 = float(np.median(u_s[mq3]))
+            if t_hi - t_q3 >= 0.07:
+                c_q3 = _trimmed_mean_vec(rgb_s[mq3])
+                slope_q3 = (c_hi - c_q3) / (t_hi - t_q3)
+                for ch in range(3):
+                    if slope_q3[ch] * slope_mid[ch] > 0.0:
+                        s_ch = np.sign(slope_mid[ch]) * min(abs(slope_q3[ch]), abs(slope_mid[ch]))
+                        c100[ch] = c_hi[ch] + (1.0 - t_hi) * s_ch
+        else:
+            c100 = c_hi + 0.55 * (1.0 - t_hi) * slope_mid
+
+    to_rgb = lambda v: [int(max(0, min(255, round(float(c))))) for c in v[:3]]
+    return to_rgb(c0), to_rgb(c_mid), to_rgb(c100)
+
+
+def extract_auto_gradient(orig, box, *, cleaned=None, max_dim=320):
     """Extract a 2-3 stop Photoshop-compatible Gradient Overlay from original artwork inside `box`.
 
     Steps:
-    1) Crop & optionally downsample `orig` within `box`.
-    2) Estimate background color from outer border perimeter and remove background pixels.
-    3) Filter very dark stroke/outline pixels and apply 1-2px morphological erosion for interior fill.
-    4) Reject solid-color fills (low CIE76 Delta-E spread).
-    5) Estimate dominant color-change axis (2D linear regression + canonical axes) -> angle + 2-3 stops.
+    1) Crop & optionally downsample `orig` (and `cleaned` if available) strictly within `box`.
+    2) Primary filter: Diff Mask |Original - Clean| (Delta-E / RGB distance) when separate clean layer exists.
+    3) Fallback filter: multi-bin/top-K border background palette removal (saturation-agnostic).
+    4) Core Fill Isolation: Distance Transform + uniform stroke ring stripping (dark/white/colored) + edge-jump filter.
+    5) Reject solid-color fills (low CIE76 Delta-E spread).
+    6) Estimate dominant color-change axis + trimmed-band (8-12% / 50% / 88-92%) color stops.
     """
     if orig is None or not box or len(box) < 4:
         return {'found': False, 'reason': 'invalid_input'}
@@ -963,6 +1286,7 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
         return {'found': False, 'reason': 'box_too_small'}
 
     crop = orig.crop((ix0, iy0, ix1, iy1)).convert('RGB')
+    nw, nh = cw, ch
     if max_dim and max(cw, ch) > max_dim:
         scale = float(max_dim) / float(max(cw, ch))
         nw = max(6, int(round(cw * scale)))
@@ -971,46 +1295,65 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
 
     rgb = np.asarray(crop, dtype=np.float32)
     h, w = rgb.shape[:2]
+    total = h * w
     lab = cv2.cvtColor(rgb / 255.0, cv2.COLOR_RGB2LAB)
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
     cmax = np.max(rgb, axis=2)
     cmin = np.min(rgb, axis=2)
     sat = (cmax - cmin) / np.maximum(1.0, cmax)
+    grad_mag = _compute_lab_grad(lab)
 
-    # 1) Background estimation from outer perimeter (1-2px border ring)
-    bw = 2 if min(h, w) >= 12 else 1
-    border_lab = np.concatenate([
-        lab[:bw, :].reshape(-1, 3),
-        lab[-bw:, :].reshape(-1, 3),
-        lab[bw:-bw, :bw].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
-        lab[bw:-bw, -bw:].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
-    ], axis=0)
-    bg_lab = np.median(border_lab, axis=0)
-    bg_mad = float(np.median(np.linalg.norm(border_lab - bg_lab, axis=1)))
-    bg_thresh = max(18.0, min(32.0, 18.0 + 1.5 * bg_mad))
-    fg_mask = np.linalg.norm(lab - bg_lab, axis=2) > bg_thresh
+    # 1) Primary Filter: Diff Mask |Original - Clean| inside bubble.box
+    fg_mask = None
+    diff_de = None
+    used_diff_mask = False
+    if cleaned is not None and cleaned is not orig and getattr(cleaned, 'width', 0) > 0 and getattr(cleaned, 'height', 0) > 0:
+        sx = cleaned.width / float(orig.width)
+        sy = cleaned.height / float(orig.height)
+        cx0 = max(0, min(cleaned.width - 1, int(round(ix0 * sx))))
+        cy0 = max(0, min(cleaned.height - 1, int(round(iy0 * sy))))
+        cx1 = max(cx0 + 1, min(cleaned.width, int(round(ix1 * sx))))
+        cy1 = max(cy0 + 1, min(cleaned.height, int(round(iy1 * sy))))
+        clean_crop = cleaned.crop((cx0, cy0, cx1, cy1)).convert('RGB')
+        if clean_crop.size != (w, h):
+            clean_crop = clean_crop.resize((w, h), Image.Resampling.BILINEAR)
+        c_rgb = np.asarray(clean_crop, dtype=np.float32)
+        c_lab = cv2.cvtColor(c_rgb / 255.0, cv2.COLOR_RGB2LAB)
+        diff_de = np.linalg.norm(lab - c_lab, axis=2)
+        diff_rgb = np.linalg.norm(rgb - c_rgb, axis=2)
+        d_mask = (diff_de > 12.0) | (diff_rgb > 28.0)
+        d_cnt = int(d_mask.sum())
+        if d_cnt >= 24 and d_cnt <= int(0.92 * total):
+            fg_mask = d_mask
+            used_diff_mask = True
 
-    fg_count = int(fg_mask.sum())
-    if fg_count < 16:
+    # 2) Fallback Filter: saturation-agnostic multi-bin / top-K border background removal
+    if fg_mask is None:
+        bw = 3 if min(h, w) >= 24 else (2 if min(h, w) >= 12 else 1)
+        border_lab = np.concatenate([
+            lab[:bw, :].reshape(-1, 3),
+            lab[-bw:, :].reshape(-1, 3),
+            lab[bw:-bw, :bw].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
+            lab[bw:-bw, -bw:].reshape(-1, 3) if h > 2 * bw else np.empty((0, 3), np.float32),
+        ], axis=0)
+        clusters = _extract_bg_clusters(border_lab, max_k=6, min_share=0.04)
+        bg_mask = np.zeros((h, w), dtype=bool)
+        for c_lab, c_thresh, _ in clusters:
+            bg_mask |= np.linalg.norm(lab - c_lab, axis=2) <= c_thresh
+        fg_mask = ~bg_mask
+        if int(fg_mask.sum()) < 16 and clusters:
+            c_lab, c_thresh, _ = clusters[0]
+            fg_mask = np.linalg.norm(lab - c_lab, axis=2) > c_thresh
+
+    if int(fg_mask.sum()) < 16:
         return {'found': False, 'reason': 'no_foreground'}
 
-    # 2) Filter dark outline/stroke pixels and erode 1-2px to isolate clean letter interior
-    non_dark = fg_mask & (lum >= 32.0)
-    if int(non_dark.sum()) >= max(16, int(0.12 * fg_count)):
-        fg_mask = non_dark
-        if float(np.median(sat[fg_mask])) > 0.22 and float(np.median(lum[fg_mask])) > 70.0:
-            clean_ring = fg_mask & ~((lum < 55.0) & (sat < 0.25))
-            if int(clean_ring.sum()) >= max(16, int(0.35 * int(fg_mask.sum()))):
-                fg_mask = clean_ring
-
-    core_mask = fg_mask
-    rad = 2 if min(h, w) >= 90 else 1
-    for r_try in (rad, 1) if rad == 2 else (1,):
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_try + 1, 2 * r_try + 1))
-        eroded = cv2.erode(fg_mask.astype(np.uint8), k, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
-        if int(eroded.sum()) >= (24 if r_try == 2 else 16):
-            core_mask = eroded
-            break
+    # 3) Isolate Core Fill (Distance Transform + Stroke Ring Stripping + Local Edge Filter)
+    core_mask, _ = _isolate_core_fill(
+        lab, lum, sat, fg_mask, grad_mag,
+        diff_de=diff_de if used_diff_mask else None,
+        min_core=16,
+    )
 
     ys, xs = np.nonzero(core_mask)
     if len(xs) < 16:
@@ -1019,12 +1362,18 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
     core_lab = lab[core_mask]
     core_rgb = rgb[core_mask]
     med_lab = np.median(core_lab, axis=0)
-    med_rgb = _median_rgb(core_rgb)
+    med_rgb = _trimmed_mean_rgb(core_rgb)
     p90_de = float(np.percentile(np.linalg.norm(core_lab - med_lab, axis=1), 90))
     if p90_de < 9.0:
-        return {'found': False, 'is_solid': True, 'solid_color': med_rgb, 'delta_e': round(p90_de, 2)}
+        return {
+            'found': False,
+            'is_solid': True,
+            'solid_color': med_rgb,
+            'delta_e': round(p90_de, 2),
+            'used_diff_mask': used_diff_mask,
+        }
 
-    # 3) Dominant color-change axis via 2D linear regression + canonical axes
+    # 4) Dominant color-change axis via 2D linear regression + canonical axes
     xf = xs.astype(np.float32)
     yf = ys.astype(np.float32)
     scale_xy = max(1.0, float(max(np.ptp(xf), np.ptp(yf))))
@@ -1060,28 +1409,29 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
     candidates.extend(canonical_axes)
 
     def _eval_axis(ux, uy):
-        # Canonical orientation: vertical prefers top->bottom (uy > 0), horizontal prefers left->right (ux > 0)
         if abs(uy) >= abs(ux):
             if uy < 0:
                 ux, uy = -ux, -uy
         elif ux < 0:
             ux, uy = -ux, -uy
         proj = xf * ux + yf * uy
-        p_lo, p_hi = np.percentile(proj, [2.0, 98.0])
-        span_p = float(p_hi - p_lo)
+        p_lo, p_hi = float(proj.min()), float(proj.max())
+        span_p = p_hi - p_lo
         if span_p < 2.0:
             return None
         t = np.clip((proj - p_lo) / span_p, 0.0, 1.0)
-        m0 = t <= 0.08
+        # Trimmed bands (8-12% and 88-92%) exclude contaminated outermost rim pixels
+        m0 = (t >= 0.07) & (t <= 0.13)
         m50 = (t >= 0.44) & (t <= 0.56)
-        m100 = t >= 0.92
+        m100 = (t >= 0.87) & (t <= 0.93)
         order = np.argsort(t)
+        skip = max(1, int(round(len(t) * 0.06)))
         k_end = max(3, int(round(len(t) * 0.08)))
         k_mid = max(3, int(round(len(t) * 0.14)))
         mid_i0 = max(0, (len(t) - k_mid) // 2)
-        idx0 = np.nonzero(m0)[0] if int(m0.sum()) >= 5 else order[:k_end]
+        idx0 = np.nonzero(m0)[0] if int(m0.sum()) >= 5 else order[skip:min(len(t), skip + k_end)]
         idx50 = np.nonzero(m50)[0] if int(m50.sum()) >= 5 else order[mid_i0:mid_i0 + k_mid]
-        idx100 = np.nonzero(m100)[0] if int(m100.sum()) >= 5 else order[-k_end:]
+        idx100 = np.nonzero(m100)[0] if int(m100.sum()) >= 5 else order[max(0, len(t) - skip - k_end):max(1, len(t) - skip)]
         l0 = np.median(core_lab[idx0], axis=0)
         l50 = np.median(core_lab[idx50], axis=0)
         l100 = np.median(core_lab[idx100], axis=0)
@@ -1089,20 +1439,22 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
         d0m = float(np.linalg.norm(l50 - l0))
         dm1 = float(np.linalg.norm(l100 - l50))
         span_max = max(d01, d0m, dm1)
-        # Piecewise-linear fit error along 0% -> 50% -> 100%
-        w_low = np.clip(t * 2.0, 0.0, 1.0)[:, None]
-        w_hi = np.clip((t - 0.5) * 2.0, 0.0, 1.0)[:, None]
-        pred = np.where((t <= 0.5)[:, None], l0 + w_low * (l50 - l0), l50 + w_hi * (l100 - l50))
-        resid = float(np.median(np.linalg.norm(core_lab - pred, axis=1)))
+        # Piecewise-linear fit error evaluated on trimmed interior [0.07..0.93]
+        inner = (t >= 0.07) & (t <= 0.93)
+        t_in = t[inner] if int(inner.sum()) >= 12 else t
+        c_in = core_lab[inner] if int(inner.sum()) >= 12 else core_lab
+        u_in = np.clip((t_in - 0.10) / 0.80, 0.0, 1.0)
+        w_low = np.clip(u_in * 2.0, 0.0, 1.0)[:, None]
+        w_hi = np.clip((u_in - 0.5) * 2.0, 0.0, 1.0)[:, None]
+        pred = np.where((u_in <= 0.5)[:, None], l0 + w_low * (l50 - l0), l50 + w_hi * (l100 - l50))
+        resid = float(np.median(np.linalg.norm(c_in - pred, axis=1)))
         score = span_max - 1.1 * resid
         return {
             'ux': ux,
             'uy': uy,
             'score': score,
             'span_max': span_max,
-            'idx0': idx0,
-            'idx50': idx50,
-            'idx100': idx100,
+            't': t,
         }
 
     best = None
@@ -1117,12 +1469,13 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
         if is_canon and (best_canon is None or res['score'] > best_canon['score']):
             best_canon = res
 
-    if best is None or best['span_max'] < 14.0:
+    if best is None or best['span_max'] < 13.0:
         return {
             'found': False,
             'is_solid': True,
             'solid_color': med_rgb,
             'delta_e': round(best['span_max'] if best else p90_de, 2),
+            'used_diff_mask': used_diff_mask,
         }
 
     # Snap within ~5 deg of canonical axis if canonical score is nearly equal
@@ -1131,9 +1484,7 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
         if dot >= np.cos(np.deg2rad(5.0)) and best_canon['score'] >= best['score'] * 0.97:
             best = best_canon
 
-    rgb0 = _median_rgb(core_rgb[best['idx0']])
-    rgb50 = _median_rgb(core_rgb[best['idx50']])
-    rgb100 = _median_rgb(core_rgb[best['idx100']])
+    rgb0, rgb50, rgb100 = _sample_trimmed_stops(best['t'], core_rgb, min_band=3)
     mid_lin = [(rgb0[c] + rgb100[c]) * 0.5 for c in range(3)]
     mid_de = float(np.linalg.norm(_rgb_list_to_lab(rgb50) - _rgb_list_to_lab(mid_lin)))
     if mid_de >= 7.0:
@@ -1167,13 +1518,32 @@ def extract_auto_gradient(orig, box, *, max_dim=320):
         'gradient': grad,
         'delta_e': round(best['span_max'], 2),
         'pixel_count': int(len(xs)),
+        'used_diff_mask': used_diff_mask,
     }
 
 
-def sample_gradient_line(orig, x0, y0, x1, y1, *, samples=None):
-    """Sample a drag line (x0, y0) -> (x1, y1) on `orig` using 3x3 averaging + BG/stroke filtering.
+def _sample_strip_from_image(img, bx0, by0, crop_arr, x0, y0, ux, uy, px, py, pitch, n_len, half_h, scale_x=1.0, scale_y=1.0):
+    """Extract an isotropic (2*half_h+1) x n_len RGB strip aligned with the drag line."""
+    ch, cw = crop_arr.shape[:2]
+    hs = np.arange(-half_h, half_h + 1, dtype=np.float32) * pitch
+    ls = np.arange(n_len, dtype=np.float32) * pitch
+    # coords in original image space
+    gx = x0 + ls[None, :] * ux + hs[:, None] * px
+    gy = y0 + ls[None, :] * uy + hs[:, None] * py
+    ix = np.clip(np.round((gx - bx0) * scale_x).astype(np.int32), 0, cw - 1)
+    iy = np.clip(np.round((gy - by0) * scale_y).astype(np.int32), 0, ch - 1)
+    return crop_arr[iy, ix]
 
-    Returns a Photoshop-compatible 3-stop (0%, 50%, 100%) Gradient Overlay config with angle from (dx, dy).
+
+def sample_gradient_line(orig, x0, y0, x1, y1, *, cleaned=None, samples=None):
+    """Sample a drag line (x0, y0) -> (x1, y1) on `orig` with Diff Mask + Core Fill + Trimmed Stops.
+
+    Operates strictly on a compact line-aligned 2D strip ((2H+1) x N) cropped from the drag line's bbox.
+    - Primary filter: Diff Mask |Original - Clean| when `cleaned` differs along the line.
+    - Fallback filter: saturation-agnostic multi-bin endpoint background palette + edge-jump filtering.
+    - Core Fill isolation: 2D Distance Transform + uniform stroke ring stripping (thick white/black/colored).
+    - Multi-letter gap handling: skips background gaps while preserving true spatial distance `t` along the line.
+    - Trimmed sampling: 8%-12% & 88%-92% bands with trimmed mean + safe monotonic projection.
     """
     if orig is None:
         return {'found': False, 'reason': 'invalid_input'}
@@ -1188,86 +1558,146 @@ def sample_gradient_line(orig, x0, y0, x1, y1, *, samples=None):
     if w_im <= 0 or h_im <= 0:
         return {'found': False, 'reason': 'invalid_input'}
 
-    bx0 = max(0, min(w_im - 1, int(np.floor(min(fx0, fx1))) - 2))
-    by0 = max(0, min(h_im - 1, int(np.floor(min(fy0, fy1))) - 2))
-    bx1 = max(bx0 + 1, min(w_im, int(np.ceil(max(fx0, fx1))) + 3))
-    by1 = max(by0 + 1, min(h_im, int(np.ceil(max(fy0, fy1))) + 3))
-    crop = orig.crop((bx0, by0, bx1, by1)).convert('RGB')
-    arr = np.asarray(crop, dtype=np.float32)
-    ch, cw = arr.shape[:2]
+    ux, uy = dx / dist, dy / dist
+    px, py = -uy, ux
 
-    n_samples = max(24, min(96, int(round(dist)))) if samples is None else max(12, min(128, int(samples)))
+    if samples is None:
+        n_samples = max(25, min(180, int(round(dist)) + 1))
+    else:
+        n_samples = max(16, min(200, int(samples)))
+    pitch = dist / max(1.0, float(n_samples - 1))
+    half_h = 12
+    pad_px = int(np.ceil(half_h * pitch)) + 3
+
+    bx0 = max(0, min(w_im - 1, int(np.floor(min(fx0, fx1))) - pad_px))
+    by0 = max(0, min(h_im - 1, int(np.floor(min(fy0, fy1))) - pad_px))
+    bx1 = max(bx0 + 1, min(w_im, int(np.ceil(max(fx0, fx1))) + pad_px + 1))
+    by1 = max(by0 + 1, min(h_im, int(np.ceil(max(fy0, fy1))) + pad_px + 1))
+
+    crop_orig = np.asarray(orig.crop((bx0, by0, bx1, by1)).convert('RGB'), dtype=np.float32)
+    strip_rgb = _sample_strip_from_image(orig, bx0, by0, crop_orig, fx0, fy0, ux, uy, px, py, pitch, n_samples, half_h)
+    strip_lab = cv2.cvtColor(strip_rgb / 255.0, cv2.COLOR_RGB2LAB)
+    strip_lum = 0.2126 * strip_rgb[:, :, 0] + 0.7152 * strip_rgb[:, :, 1] + 0.0722 * strip_rgb[:, :, 2]
+    cmax = np.max(strip_rgb, axis=2)
+    cmin = np.min(strip_rgb, axis=2)
+    strip_sat = (cmax - cmin) / np.maximum(1.0, cmax)
+    strip_grad = _compute_lab_grad(strip_lab)
+
+    sh, sw = strip_rgb.shape[:2]
+    center_r = half_h
     ts = np.linspace(0.0, 1.0, n_samples, dtype=np.float32)
-    rgbs = np.empty((n_samples, 3), dtype=np.float32)
-    for i, t in enumerate(ts):
-        cx = int(round(fx0 + dx * float(t))) - bx0
-        cy = int(round(fy0 + dy * float(t))) - by0
-        cx = max(0, min(cw - 1, cx))
-        cy = max(0, min(ch - 1, cy))
-        rx0, rx1 = max(0, cx - 1), min(cw, cx + 2)
-        ry0, ry1 = max(0, cy - 1), min(ch, cy + 2)
-        rgbs[i] = arr[ry0:ry1, rx0:rx1].reshape(-1, 3).mean(axis=0)
 
-    labs = _rgb_list_to_lab(rgbs)
-    lums = 0.2126 * rgbs[:, 0] + 0.7152 * rgbs[:, 1] + 0.0722 * rgbs[:, 2]
-    cmax = np.max(rgbs, axis=1)
-    cmin = np.min(rgbs, axis=1)
-    sats = (cmax - cmin) / np.maximum(1.0, cmax)
+    # 1) Primary Filter: Diff Mask |Original - Clean| on the compact strip
+    fg_mask = None
+    diff_de = None
+    used_diff_mask = False
+    if cleaned is not None and cleaned is not orig and getattr(cleaned, 'width', 0) > 0 and getattr(cleaned, 'height', 0) > 0:
+        sx = cleaned.width / float(w_im)
+        sy = cleaned.height / float(h_im)
+        cx0 = max(0, min(cleaned.width - 1, int(np.floor(bx0 * sx))))
+        cy0 = max(0, min(cleaned.height - 1, int(np.floor(by0 * sy))))
+        cx1 = max(cx0 + 1, min(cleaned.width, int(np.ceil(bx1 * sx))))
+        cy1 = max(cy0 + 1, min(cleaned.height, int(np.ceil(by1 * sy))))
+        crop_clean = np.asarray(cleaned.crop((cx0, cy0, cx1, cy1)).convert('RGB'), dtype=np.float32)
+        c_strip_rgb = _sample_strip_from_image(
+            cleaned, cx0, cy0, crop_clean,
+            fx0 * sx, fy0 * sy, ux, uy, px, py, pitch, n_samples, half_h,
+            scale_x=sx if abs(sx - 1.0) > 1e-4 else 1.0,
+            scale_y=sy if abs(sy - 1.0) > 1e-4 else 1.0,
+        )
+        c_strip_lab = cv2.cvtColor(c_strip_rgb / 255.0, cv2.COLOR_RGB2LAB)
+        diff_de = np.linalg.norm(strip_lab - c_strip_lab, axis=2)
+        diff_rgb = np.linalg.norm(strip_rgb - c_strip_rgb, axis=2)
+        d_mask = (diff_de > 12.0) | (diff_rgb > 28.0)
+        if int(d_mask[center_r].sum()) >= 5:
+            fg_mask = d_mask
+            used_diff_mask = True
 
-    # Filter out low-saturation background matching endpoints + low-luminance dark strokes
-    chroma_mask = (sats >= 0.20) & (lums >= 32.0)
-    has_chroma = int(chroma_mask.sum()) >= max(4, int(0.15 * n_samples))
+    # 2) Fallback Filter: saturation-agnostic endpoint background color clustering
+    if fg_mask is None:
+        # Smoothed 3x3 center-row Lab to detect real BG->letter boundary transitions robustly
+        c_smooth = np.empty((n_samples, 3), dtype=np.float32)
+        for i in range(n_samples):
+            x_a, x_b = max(0, i - 1), min(n_samples, i + 2)
+            c_smooth[i] = strip_lab[center_r - 1:center_r + 2, x_a:x_b].reshape(-1, 3).mean(axis=0)
+        ep_w = max(2, min(4, n_samples // 14))
+        ep_start_lab = np.median(strip_lab[center_r - 2:center_r + 3, :ep_w].reshape(-1, 3), axis=0)
+        ep_end_lab = np.median(strip_lab[center_r - 2:center_r + 3, n_samples - ep_w:].reshape(-1, 3), axis=0)
+        ep_same = float(np.linalg.norm(ep_start_lab - ep_end_lab)) < 18.0
+        max_mid_de = float(np.max(np.linalg.norm(c_smooth - ep_start_lab, axis=1)))
 
-    bg_mask = np.zeros(n_samples, dtype=bool)
-    ep_start_lab, ep_end_lab = labs[0], labs[-1]
-    ep_start_sat, ep_end_sat = float(sats[0]), float(sats[-1])
-    ep_same = float(np.linalg.norm(ep_start_lab - ep_end_lab)) < 12.0
+        max_walk = max(4, int(0.38 * n_samples))
+        j_start = -1
+        for i in range(0, min(max_walk, n_samples - 2)):
+            d1 = float(np.linalg.norm(c_smooth[i + 1] - c_smooth[i]))
+            d2 = float(np.linalg.norm(c_smooth[min(n_samples - 1, i + 2)] - c_smooth[i]))
+            if d1 > 18.0 or d2 > 22.0:
+                j_start = i
+                break
+        j_end = -1
+        for i in range(n_samples - 1, max(n_samples - 1 - max_walk, 1), -1):
+            d1 = float(np.linalg.norm(c_smooth[i] - c_smooth[i - 1]))
+            d2 = float(np.linalg.norm(c_smooth[i] - c_smooth[max(0, i - 2)]))
+            if d1 > 18.0 or d2 > 22.0:
+                j_end = i
+                break
 
-    if ep_start_sat < 0.16 and (has_chroma or (ep_same and ep_end_sat < 0.16)):
-        bg_mask |= (np.linalg.norm(labs - ep_start_lab, axis=1) < 16.0) & (sats < 0.20)
-    if ep_end_sat < 0.16 and (has_chroma or (ep_same and ep_start_sat < 0.16)):
-        bg_mask |= (np.linalg.norm(labs - ep_end_lab, axis=1) < 16.0) & (sats < 0.20)
-    if not bg_mask.any() and ep_same and ep_start_sat < 0.22:
-        mid_de = float(np.max(np.linalg.norm(labs - ep_start_lab, axis=1)))
-        if mid_de > 22.0:
-            bg_mask |= np.linalg.norm(labs - ep_start_lab, axis=1) < 14.0
+        start_is_bg = (ep_same and max_mid_de > 20.0) or (j_start >= 0)
+        end_is_bg = (ep_same and max_mid_de > 20.0) or (j_end >= 0)
 
-    dark_mask = lums < 36.0
-    if has_chroma and float(np.median(lums[chroma_mask])) > 75.0:
-        dark_mask |= (lums < 52.0) & (sats < 0.22)
+        ep_samples = []
+        if start_is_bg:
+            s_cols = max(1, min(4, j_start + 1 if j_start >= 0 else ep_w))
+            ep_samples.append(strip_lab[:, :s_cols].reshape(-1, 3))
+        if end_is_bg:
+            e_cols = max(1, min(4, (n_samples - j_end) if j_end >= 0 else ep_w))
+            ep_samples.append(strip_lab[:, n_samples - e_cols:].reshape(-1, 3))
 
-    keep = (~bg_mask) & (~dark_mask)
-    if int(keep.sum()) < 3:
-        keep = ~dark_mask
-    if int(keep.sum()) < 3:
-        keep = np.ones(n_samples, dtype=bool)
+        bg_mask = np.zeros((sh, sw), dtype=bool)
+        if ep_samples:
+            clusters = _extract_bg_clusters(np.concatenate(ep_samples, axis=0), max_k=6, min_share=0.06)
+            for c_lab, c_thresh, _ in clusters:
+                bg_mask |= np.linalg.norm(strip_lab - c_lab, axis=2) <= c_thresh
+            if int((~bg_mask)[center_r].sum()) < 5 and clusters:
+                bg_mask = np.linalg.norm(strip_lab - clusters[0][0], axis=2) <= clusters[0][1]
+        fg_mask = ~bg_mask
+        if int(fg_mask[center_r].sum()) < 5:
+            fg_mask = np.ones((sh, sw), dtype=bool)
 
-    kept_idx = np.nonzero(keep)[0]
-    # Trim 1 boundary sample adjacent to filtered BG/stroke to eliminate 3x3 edge bleed
-    if len(kept_idx) >= 10:
-        if kept_idx[0] > 0:
-            kept_idx = kept_idx[1:]
-        if len(kept_idx) >= 9 and kept_idx[-1] < n_samples - 1:
-            kept_idx = kept_idx[:-1]
+    # 3) Isolate Core Fill on the 2D strip (strips thick white/black/colored strokes + AA + edge jumps)
+    core_mask, _ = _isolate_core_fill(
+        strip_lab, strip_lum, strip_sat, fg_mask, strip_grad,
+        diff_de=diff_de if used_diff_mask else None,
+        min_core=max(12, min(24, n_samples // 3)),
+        center_row=center_r,
+        min_center=5,
+    )
+
+    kept_idx = np.nonzero(core_mask[center_r])[0]
+    if len(kept_idx) < 3:
+        kept_idx = np.nonzero(fg_mask[center_r])[0]
+    if len(kept_idx) < 3:
+        kept_idx = np.arange(n_samples)
+
+    # Clean 3x3 color average strictly over core_mask neighbors (zero stroke/BG bleed!)
+    kept_rgb = np.empty((len(kept_idx), 3), dtype=np.float32)
+    for k, ci in enumerate(kept_idx):
+        x_a, x_b = max(0, ci - 1), min(n_samples, ci + 2)
+        y_a, y_b = max(0, center_r - 1), min(sh, center_r + 2)
+        patch_m = core_mask[y_a:y_b, x_a:x_b]
+        if patch_m.any():
+            kept_rgb[k] = strip_rgb[y_a:y_b, x_a:x_b][patch_m].mean(axis=0)
+        else:
+            kept_rgb[k] = strip_rgb[center_r, ci]
+
     kept_t = ts[kept_idx]
-    kept_rgb = rgbs[kept_idx]
-
     t_min, t_max = float(kept_t[0]), float(kept_t[-1])
     if t_max > t_min:
         u = (kept_t - t_min) / (t_max - t_min)
     else:
         u = np.linspace(0.0, 1.0, len(kept_t), dtype=np.float32)
 
-    m0 = u <= 0.09
-    m50 = (u >= 0.44) & (u <= 0.56)
-    m100 = u >= 0.91
-    k_end = max(1, int(np.ceil(len(kept_rgb) * 0.09)))
-    k_mid = max(1, int(np.ceil(len(kept_rgb) * 0.14)))
-    mid_i0 = max(0, (len(kept_rgb) - k_mid) // 2)
-
-    rgb0 = _median_rgb(kept_rgb[m0] if m0.any() else kept_rgb[:k_end])
-    rgb50 = _median_rgb(kept_rgb[m50] if m50.any() else kept_rgb[mid_i0:mid_i0 + k_mid])
-    rgb100 = _median_rgb(kept_rgb[m100] if m100.any() else kept_rgb[-k_end:])
+    rgb0, rgb50, rgb100 = _sample_trimmed_stops(u, kept_rgb, min_band=2)
 
     ps_angle = _wrap_ps_angle(np.rad2deg(np.arctan2(-dy, dx)))
     stops = [
@@ -1293,4 +1723,5 @@ def sample_gradient_line(orig, x0, y0, x1, y1, *, samples=None):
         'gradient': grad,
         'kept_samples': int(len(kept_idx)),
         'total_samples': int(n_samples),
+        'used_diff_mask': used_diff_mask,
     }
