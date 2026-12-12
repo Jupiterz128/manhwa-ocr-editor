@@ -138,6 +138,23 @@ def _match_installed_font(raw_font_name: str) -> tuple[str, str, bool]:
     return FONT_NAME, FONT_POSTSCRIPT, False
 
 
+_INPAINT_LAYER_NAMES = frozenset({'inpaint', 'inpainted'})
+_ORIGINAL_PREFERRED_NAMES = frozenset({
+    'original image',
+    'background',
+    'original',
+    'ต้นฉบับ',
+    'raw',
+    'orig',
+    'layer 0',
+})
+
+
+def is_inpaint_layer_name(name: Any) -> bool:
+    """Return True if a PSD layer name represents a clean/inpaint layer (`inpaint` or `Inpainted`)."""
+    return str(name or '').strip().casefold() in _INPAINT_LAYER_NAMES
+
+
 def _is_image_layer(layer) -> bool:
     if layer.is_group():
         return False
@@ -187,7 +204,11 @@ def _composite_layers_rgb(layers: list, width: int, height: int, base_rgb: Image
 
 
 def _extract_images(psd) -> tuple[Image.Image, Image.Image, str]:
-    """Extract `(original_rgb, clean_rgb, inpaint_layer_name)` from an opened PSDImage."""
+    """Extract `(original_rgb, clean_rgb, inpaint_layer_name)` from an opened PSDImage.
+
+    Consolidates any `inpaint` and/or `Inpainted` layers (case-insensitive) in bottom-to-top
+    stack order over the original base image into a single unified `clean_rgb` image.
+    """
     width, height = int(psd.width), int(psd.height)
     if width <= 0 or height <= 0:
         raise ValueError('ขนาดภาพในไฟล์ PSD ไม่ถูกต้อง')
@@ -195,37 +216,37 @@ def _extract_images(psd) -> tuple[Image.Image, Image.Image, str]:
     leaf_layers = [layer for layer in psd.descendants() if not layer.is_group()]
     image_layers = [(idx, layer) for idx, layer in enumerate(leaf_layers) if _is_image_layer(layer)]
 
-    # 1. Locate `inpaint` layer (case-insensitive)
-    inpaint_entry = None
+    # 1. Locate ALL `inpaint` / `Inpainted` layers (case-insensitive, bottom-to-top order)
     inpaint_matches = [
         (idx, layer) for idx, layer in image_layers
-        if str(getattr(layer, 'name', '') or '').strip().casefold() == 'inpaint'
+        if is_inpaint_layer_name(getattr(layer, 'name', ''))
     ]
+    inpaint_ids = {id(layer) for _, layer in inpaint_matches}
     if inpaint_matches:
-        visible_matches = [entry for entry in inpaint_matches if entry[1].is_visible()]
-        inpaint_entry = visible_matches[-1] if visible_matches else inpaint_matches[-1]
-
-    inpaint_idx = inpaint_entry[0] if inpaint_entry is not None else None
-    inpaint_layer = inpaint_entry[1] if inpaint_entry is not None else None
-    inpaint_layer_name = str(inpaint_layer.name) if inpaint_layer is not None else ''
+        if len(inpaint_matches) == 1 and str(getattr(inpaint_matches[0][1], 'name', '') or '').strip().casefold() == 'inpaint':
+            inpaint_layer_name = str(inpaint_matches[0][1].name)
+        else:
+            # Normalize `Inpainted` or merged `inpaint` + `Inpainted` to canonical `'inpaint'`
+            inpaint_layer_name = 'inpaint'
+    else:
+        inpaint_layer_name = ''
 
     # 2. Locate original layer (explicitly includes hidden layers `visible == False`)
     non_inpaint = [
         (idx, layer) for idx, layer in image_layers
-        if layer is not inpaint_layer and getattr(layer, 'width', 0) > 0 and getattr(layer, 'height', 0) > 0
+        if id(layer) not in inpaint_ids and getattr(layer, 'width', 0) > 0 and getattr(layer, 'height', 0) > 0
     ]
 
     original_im: Image.Image | None = None
-    if inpaint_layer is not None:
-        below = [(idx, layer) for idx, layer in non_inpaint if idx < inpaint_idx]
+    if inpaint_matches:
+        lowest_inpaint_idx = inpaint_matches[0][0]
+        below = [(idx, layer) for idx, layer in non_inpaint if idx < lowest_inpaint_idx]
         pool = below if below else non_inpaint
         if pool:
             hidden_pool = [(idx, layer) for idx, layer in pool if not layer.visible or not layer.is_visible()]
             chosen_pool = hidden_pool if hidden_pool else pool
-            # Prefer layer named Background/Original/Raw if present, else bottom-most layer
-            preferred_names = {'background', 'original', 'raw', 'orig', 'layer 0'}
             chosen = next(
-                (layer for _, layer in chosen_pool if str(layer.name or '').strip().casefold() in preferred_names),
+                (layer for _, layer in chosen_pool if str(layer.name or '').strip().casefold() in _ORIGINAL_PREFERRED_NAMES),
                 chosen_pool[0][1],
             )
             rendered_orig = _render_layer_rgba(chosen, width, height)
@@ -233,20 +254,31 @@ def _extract_images(psd) -> tuple[Image.Image, Image.Image, str]:
                 white = Image.new('RGBA', (width, height), (255, 255, 255, 255))
                 original_im = Image.alpha_composite(white, rendered_orig).convert('RGB')
     else:
-        # No `inpaint` layer: still check if there's a hidden bottom original layer
+        # No `inpaint`/`Inpainted` layer: still check if there's a hidden bottom original layer
         hidden_imgs = [(idx, layer) for idx, layer in non_inpaint if not layer.visible or not layer.is_visible()]
         if hidden_imgs:
-            rendered_orig = _render_layer_rgba(hidden_imgs[0][1], width, height)
+            chosen_hidden = next(
+                (layer for _, layer in hidden_imgs if str(layer.name or '').strip().casefold() in _ORIGINAL_PREFERRED_NAMES),
+                hidden_imgs[0][1],
+            )
+            rendered_orig = _render_layer_rgba(chosen_hidden, width, height)
             if rendered_orig is not None:
                 white = Image.new('RGBA', (width, height), (255, 255, 255, 255))
                 original_im = Image.alpha_composite(white, rendered_orig).convert('RGB')
 
-    # 3. Extract clean image
-    if inpaint_layer is not None:
-        inpaint_rgba = _render_layer_rgba(inpaint_layer, width, height)
-        if inpaint_rgba is not None:
-            base = original_im.convert('RGBA') if original_im is not None else Image.new('RGBA', (width, height), (255, 255, 255, 255))
-            clean_im = Image.alpha_composite(base, inpaint_rgba).convert('RGB')
+    # 3. Extract unified clean image by compositing all matched inpaint/Inpainted layers in bottom-to-top order
+    if inpaint_matches:
+        visible_matches = [layer for _, layer in inpaint_matches if layer.is_visible()]
+        layers_to_merge = visible_matches if visible_matches else [layer for _, layer in inpaint_matches]
+        base = original_im.convert('RGBA') if original_im is not None else Image.new('RGBA', (width, height), (255, 255, 255, 255))
+        merged_any = False
+        for lyr in layers_to_merge:
+            rendered = _render_layer_rgba(lyr, width, height)
+            if rendered is not None:
+                base = Image.alpha_composite(base, rendered)
+                merged_any = True
+        if merged_any:
+            clean_im = base.convert('RGB')
         elif original_im is not None:
             clean_im = original_im.copy()
         else:

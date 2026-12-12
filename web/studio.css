@@ -769,6 +769,28 @@ body.brush-editing #overlay .handle,body.brush-editing #overlay .rot-zone{displa
 body.brush-editing #paint{z-index:2;pointer-events:none}
 body.brush-painting .float,body.brush-painting #brushBar{backdrop-filter:none;-webkit-backdrop-filter:none}
 #brushCursor.color-brush{border:1.5px solid #fff;box-shadow:0 0 0 1px #111,inset 0 0 0 2px var(--brush-ring-color,#ffffff)}
+#eraserBadge{position:fixed;top:0;left:0;z-index:22;display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:max-content;max-width:calc(var(--mask-canvas-width,100vw) - 16px);box-sizing:border-box;padding:5px 8px;border:1px solid rgba(251,113,133,.48);border-radius:9px;background:rgb(18 19 24 / 97%);box-shadow:0 8px 24px rgba(0,0,0,.55);visibility:hidden;opacity:0;pointer-events:none;transition:opacity 120ms ease}
+#eraserBadge.visible{visibility:visible;opacity:1;pointer-events:auto}
+#eraserBadge .eraser-badge-title{font-weight:600;font-size:12px;color:#fda4af;white-space:nowrap}
+#eraserBadge .eraser-size-ctl{display:inline-flex;align-items:center;gap:5px;margin:0;white-space:nowrap;font-size:12px;color:#cbd5e1}
+#eraserBadge #eraserSize{width:82px;margin:0;accent-color:#fb7185;cursor:pointer}
+#eraserBadge .eraser-size-ctl span{min-width:40px;font:600 11.5px "JetBrains Mono",Consolas,monospace;color:#f1f5f9;font-variant-numeric:tabular-nums}
+#eraserBadge .eraser-hint-pill{font:600 10.5px "JetBrains Mono",Consolas,"Noto Sans Thai",sans-serif;padding:2px 6px;border-radius:5px;white-space:nowrap;background:rgba(251,113,133,.14);border:1px solid rgba(251,113,133,.32);color:#fecdd3}
+#eraserBadge button{white-space:nowrap;padding:4px 8px;font-size:12px}
+body.eraser-editing #imageOverlays{z-index:3;pointer-events:none!important}
+body.eraser-editing #overlay{position:absolute;inset:0;z-index:4;pointer-events:none!important}
+body.eraser-editing #overlay .bubble{pointer-events:none!important;border-color:rgba(148,163,184,.28)!important;background:transparent!important;box-shadow:none!important}
+body.eraser-editing #overlay .handle,body.eraser-editing #overlay .rot-zone{display:none!important}
+body.eraser-editing #paint{z-index:2;pointer-events:none}
+body.eraser-painting .float,body.eraser-painting #eraserBadge{backdrop-filter:none;-webkit-backdrop-filter:none}
+#brushCursor.eraser-brush{border:1.5px dashed #fb7185;box-shadow:0 0 0 1px rgba(15,23,42,.9),inset 0 0 0 1px rgba(255,255,255,.78)}
+.shortcuts-grid{display:grid;grid-template-columns:1fr;gap:10px;max-height:66vh;overflow:auto;padding-right:2px}
+.shortcuts-group{border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(255,255,255,.02)}
+.shortcuts-group h3{margin:0 0 6px;font-size:12px;color:#93c5fd}
+.shortcuts-list{display:flex;flex-direction:column;gap:4px}
+.shortcut-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:#e2e8f0;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.05)}
+.shortcut-row:last-child{border-bottom:0}
+.shortcut-keys{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
 .thai-field-head{gap:4px}
 .thai-head-tools{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;min-width:0}
 .sym-bar{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto}

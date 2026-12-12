@@ -824,6 +824,31 @@ def _has_clean_image(page):
     return bool(page.clean_patches or (cpath and Path(cpath).is_file()))
 
 
+def _has_separate_original(page) -> bool:
+    """Return True if the page has a clean/inpaint layer distinct from its Original Image."""
+    orig_raw = str(getattr(page, 'path', '') or '').strip()
+    if not orig_raw or not Path(orig_raw).is_file():
+        return False
+    if getattr(page, 'clean_patches', None):
+        return True
+    clean_raw = str(getattr(page, 'clean_path', '') or '').strip()
+    if not clean_raw or not Path(clean_raw).is_file():
+        return False
+    try:
+        if Path(clean_raw).resolve() == Path(orig_raw).resolve():
+            return False
+    except OSError:
+        pass
+    if str(getattr(page, 'source_psd_path', '') or '').strip() and not str(getattr(page, 'inpaint_layer_name', '') or '').strip():
+        try:
+            if _file_sig(orig_raw)[1] == _file_sig(clean_raw)[1]:
+                if _clean_file_sha256(orig_raw) == _clean_file_sha256(clean_raw):
+                    return False
+        except OSError:
+            pass
+    return True
+
+
 _VISUAL_CENTER_CACHE = {}
 _MAX_VISUAL_CENTER_CACHE = 2048
 _VISUAL_CENTER_BG_INFLIGHT: set[tuple] = set()
@@ -1106,6 +1131,7 @@ def summary(page):
         width=width,
         height=height,
         clean=_has_clean_image(page),
+        has_original_restore=_has_separate_original(page),
         source_psd=bool(src_psd),
         psd_crop_rect=list(getattr(page, 'psd_crop_rect', None) or []),
         inpaint_layer_name=str(getattr(page, 'inpaint_layer_name', '') or ''),
@@ -2657,7 +2683,7 @@ def _parse_brush_color(raw):
     return [255, 255, 255]
 
 
-def _render_brush_stroke_patch(im_size, points, size, color_rgb):
+def _rasterize_stroke_mask(im_size, points, size):
     w, h = im_size
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
     if not len(pts) or not np.all(np.isfinite(pts)):
@@ -2676,7 +2702,7 @@ def _render_brush_stroke_patch(im_size, points, size, color_rgb):
         raise ValueError('เส้นแปรงยาวเกินขนาดสูงสุดในครั้งเดียว กรุณาลากสั้นลง')
     mask = np.zeros((bh, bw), dtype=np.uint8)
     local_pts = np.rint(pts - np.array([x0, y0], dtype=np.float64)).astype(np.int32)
-    # Hardness 100%: crisp opaque circular brush stroke with zero soft falloff
+    # Hardness 100%: crisp opaque circular stroke with zero soft falloff
     r_int = max(0, int(round(diam / 2.0)))
     if len(local_pts) == 1:
         if diam <= 1:
@@ -2692,12 +2718,40 @@ def _render_brush_stroke_patch(im_size, points, size, color_rgb):
                 cv2.circle(mask, (int(pt[0]), int(pt[1])), max(1, r_int), 255, -1, lineType=cv2.LINE_8)
     if not np.any(mask):
         return None
+    return [x0, y0, x1, y1], mask, diam
+
+
+def _render_brush_stroke_patch(im_size, points, size, color_rgb):
+    raster = _rasterize_stroke_mask(im_size, points, size)
+    if raster is None:
+        return None
+    box, mask, diam = raster
+    bh, bw = mask.shape
     fill = np.empty((bh, bw, 3), dtype=np.uint8)
     fill[:, :] = np.asarray(color_rgb, dtype=np.uint8)
-    patch = encode_patch([x0, y0, x1, y1], Image.fromarray(fill, mode='RGB'), mask, method='brush', bubble_id='')
+    patch = encode_patch(box, Image.fromarray(fill, mode='RGB'), mask, method='brush', bubble_id='')
     patch['patch_id'] = uuid.uuid4().hex
     patch['hardness'] = 100
     patch['color'] = list(color_rgb)
+    patch['size'] = diam
+    return patch
+
+
+def _render_eraser_stroke_patch(orig_im, points, size):
+    """Build an opaque RGB patch copying Original Image pixels inside the erased stroke mask.
+
+    Ensures restored regions show exact Original Image RGB pixels in Clean, JPG, PNG, and PSD
+    even when the bottom Original Image layer is hidden (zero transparent holes).
+    """
+    raster = _rasterize_stroke_mask(orig_im.size, points, size)
+    if raster is None:
+        return None
+    box, mask, diam = raster
+    orig_crop = orig_im.crop((box[0], box[1], box[2], box[3])).convert('RGB')
+    patch = encode_patch(box, orig_crop, mask, method='eraser', bubble_id='')
+    patch['patch_id'] = uuid.uuid4().hex
+    patch['hardness'] = 100
+    patch['mode'] = 'restore_original'
     patch['size'] = diam
     return patch
 
@@ -4166,6 +4220,47 @@ def _clean_freehand_clusters(
     return patches, last_method, last_quality
 
 
+def _apply_eraser_restore_stroke(key: str, n: int, points, size):
+    with lock:
+        pages, masks = load(key)
+        p, _ = find(pages, n, None)
+        if not _has_separate_original(p):
+            return dict(
+                page=summary(p),
+                patch_id='',
+                applied=False,
+                no_original=True,
+                note='หน้านี้ยังไม่มีภาพต้นฉบับแยกจากภาพคลีนให้คืนค่า',
+            )
+        page_size = _page_image_size(p)
+        orig_im = _page_original_image_ro(p)
+        if orig_im.size != page_size:
+            orig_im = orig_im.resize(page_size, Image.Resampling.LANCZOS)
+        patch = _render_eraser_stroke_patch(orig_im, points, size)
+        if patch is None:
+            return dict(page=summary(p), patch_id='', applied=False, note='เส้นยางลบอยู่นอกขอบภาพ')
+        p.clean_patches.append(patch)
+        save(key, '', pages, masks, dirty_page_idx=n)
+        return dict(
+            page=summary(p),
+            patch_id=patch['patch_id'],
+            box=patch['box'],
+            applied=True,
+            mode='restore_original',
+            note='คืนภาพต้นฉบับบริเวณที่ลบเรียบร้อย',
+        )
+
+
+@app.post('/api/{key}/page/{n}/eraser-stroke')
+def eraser_stroke_page(key: str, n: int, d: dict = None):
+    d = d or {}
+    points = d.get('points') or []
+    if not isinstance(points, list) or not points:
+        raise ValueError('ไม่มีจุดเส้นยางลบสำหรับบันทึก')
+    size = d.get('size', 24)
+    return _apply_eraser_restore_stroke(key, n, points, size)
+
+
 @app.post('/api/{key}/page/{n}/brush-stroke')
 def brush_stroke_page(key: str, n: int, d: dict = None):
     d = d or {}
@@ -4173,6 +4268,9 @@ def brush_stroke_page(key: str, n: int, d: dict = None):
     if not isinstance(points, list) or not points:
         raise ValueError('ไม่มีจุดเส้นแปรงสำหรับบันทึก')
     size = d.get('size', 24)
+    mode = str(d.get('mode') or '').strip().lower()
+    if mode in ('restore_original', 'eraser'):
+        return _apply_eraser_restore_stroke(key, n, points, size)
     color_rgb = _parse_brush_color(d.get('color', '#ffffff'))
     with lock:
         pages, masks = load(key)
@@ -4207,7 +4305,7 @@ def brush_undo_page(key: str, n: int, d: dict = None):
                     break
         else:
             for idx in range(len(p.clean_patches) - 1, -1, -1):
-                if p.clean_patches[idx].get('method') == 'brush':
+                if p.clean_patches[idx].get('method') in ('brush', 'eraser'):
                     target_idx = idx
                     patch_id = str(p.clean_patches[idx].get('patch_id') or '')
                     break
@@ -4218,8 +4316,9 @@ def brush_undo_page(key: str, n: int, d: dict = None):
             brush_redo_store[(key, n, patch_id)] = copy.deepcopy(removed_patch)
             while len(brush_redo_store) > MAX_BRUSH_REDO_CACHE:
                 brush_redo_store.pop(next(iter(brush_redo_store)))
-        save(key, '', pages, masks)
-        return dict(page=summary(p), removed=True, patch_id=patch_id, note='ย้อนเส้นแปรง Brush แล้ว')
+        save(key, '', pages, masks, dirty_page_idx=n)
+        note = 'ย้อนเส้นยางลบ Eraser แล้ว' if removed_patch.get('method') == 'eraser' else 'ย้อนเส้นแปรง Brush แล้ว'
+        return dict(page=summary(p), removed=True, patch_id=patch_id, note=note)
 
 
 @app.post('/api/{key}/page/{n}/brush-redo')
@@ -4235,8 +4334,9 @@ def brush_redo_page(key: str, n: int, d: dict = None):
         if cached is None:
             return dict(page=summary(p), restored=False, patch_id=patch_id, note='ไม่พบเส้นแปรงให้ทำซ้ำ')
         p.clean_patches.append(copy.deepcopy(cached))
-        save(key, '', pages, masks)
-        return dict(page=summary(p), restored=True, patch_id=patch_id, note='ทำซ้ำเส้นแปรง Brush แล้ว')
+        save(key, '', pages, masks, dirty_page_idx=n)
+        note = 'ทำซ้ำเส้นยางลบ Eraser แล้ว' if cached.get('method') == 'eraser' else 'ทำซ้ำเส้นแปรง Brush แล้ว'
+        return dict(page=summary(p), restored=True, patch_id=patch_id, note=note)
 
 
 @app.post('/api/{key}/page/{n}/sfx-mask')

@@ -63,6 +63,9 @@ def _ascii_temp_root(fallback_parent):
         try:
             if all(ord(c)<128 and c not in '[]' for c in str(root)):
                 root.mkdir(parents=True,exist_ok=True)
+                probe=root/f'.probe-{os.getpid()}'
+                probe.write_bytes(b'')
+                probe.unlink(missing_ok=True)
                 return root
         except OSError:
             continue
@@ -375,6 +378,26 @@ def _prepare_overlay_jobs(folder, page):
     return overlays_out
 
 
+def _source_psd_needs_inpaint_merge(psd_path: Path) -> bool:
+    """Return True if source PSD has multiple inpaint/Inpainted layers or an 'Inpainted' layer that must be merged into a single 'inpaint' layer."""
+    try:
+        from psd_tools import PSDImage
+        from psd_import import is_inpaint_layer_name, _is_image_layer
+        psd = PSDImage.open(str(psd_path))
+    except Exception:
+        return False
+    matches = [
+        str(getattr(layer, 'name', '') or '').strip()
+        for layer in psd.descendants()
+        if not layer.is_group() and _is_image_layer(layer) and is_inpaint_layer_name(getattr(layer, 'name', ''))
+    ]
+    if len(matches) > 1:
+        return True
+    if any(name.casefold() == 'inpainted' for name in matches):
+        return True
+    return False
+
+
 def _read_psd_header_size(psd_path: Path) -> tuple[int, int]:
     """Read (width, height) from a PSD/PSB 26-byte file header without parsing layers."""
     try:
@@ -418,22 +441,33 @@ def prepare_job(folder,image,page,include_text=True):
         )
         inpaint_replace_path=''
         clean_im=None
-        if _inpaint_was_modified(page) or psd_crop_expands:
+        needs_inpaint_merge=_source_psd_needs_inpaint_merge(src_psd)
+        if _inpaint_was_modified(page) or psd_crop_expands or needs_inpaint_merge:
             clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
             if clean_path_raw and Path(clean_path_raw).is_file():
                 with Image.open(clean_path_raw) as cim:
                     clean_base=cim.convert('RGB')
             else:
-                clean_base=image.convert('RGB')
+                clean_base=None
+                if needs_inpaint_merge:
+                    try:
+                        import psd_import as _pi
+                        _, clean_base, _ = _pi._extract_images(_pi._open_psd(src_psd))
+                    except Exception:
+                        clean_base=None
+                if clean_base is None:
+                    clean_base=image.convert('RGB')
             clean_im=compose_page(clean_base,page.clean_patches) if page.clean_patches else clean_base
             upd_path=folder/'inpaint_updated.png'
             clean_im.convert('RGB').save(upd_path,compress_level=1)
             inpaint_replace_path=str(upd_path)
+        raw_inp_name=str(getattr(page,'inpaint_layer_name','') or '').strip()
+        norm_inp_name='inpaint' if (raw_inp_name.casefold() in ('inpaint','inpainted') or bool(inpaint_replace_path)) else raw_inp_name
         job={
             'background':'',
             'source_psd':str(staged_psd),
             'psd_crop_rect':psd_crop_rect,
-            'inpaint_layer_name':str(getattr(page,'inpaint_layer_name','') or ''),
+            'inpaint_layer_name':norm_inp_name,
             'inpaint_replace_path':inpaint_replace_path,
             'doc_width':int(image.width),
             'doc_height':int(image.height),
@@ -466,9 +500,16 @@ def prepare_job(folder,image,page,include_text=True):
             'cancel_file':str(folder/'cancel.flag'),
         }
         clean_im=None
-        if page.clean_patches:
+        clean_path_raw=str(getattr(page,'clean_path','') or '').strip()
+        has_clean_file=bool(clean_path_raw and Path(clean_path_raw).is_file())
+        if page.clean_patches or has_clean_file:
+            if has_clean_file:
+                with Image.open(clean_path_raw) as cim:
+                    clean_base=cim.convert('RGB')
+            else:
+                clean_base=image.convert('RGB')
+            clean_im=compose_page(clean_base,page.clean_patches) if page.clean_patches else clean_base
             path=folder/'clean.png'
-            clean_im=compose_page(image,page.clean_patches)
             clean_im.save(path,compress_level=1)
             job['patches'].append({'path':str(path),'left':0,'top':0,'name':'CLEAN'})
 

@@ -13,8 +13,19 @@
     }
     function cancelled() {if (new File(job.cancel_file).exists) throw new Error('CANCELLED');}
     function bounds(layer) {var b=layer.bounds;return [b[0].as('px'),b[1].as('px'),b[2].as('px'),b[3].as('px')];}
+    function trimLower(s) {
+        return String(s || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+    }
+    function isInpaintName(name) {
+        var lc = trimLower(name);
+        return lc === 'inpaint' || lc === 'inpainted';
+    }
+    function isOriginalBaseName(name) {
+        var lc = trimLower(name);
+        return lc === 'original image' || lc === 'background' || lc === 'original' || lc === '\u0e15\u0e49\u0e19\u0e09\u0e1a\u0e31\u0e1a' || lc === 'raw' || lc === 'orig' || lc === 'layer 0';
+    }
     function findImageLayerCI(container, targetName) {
-        var want = String(targetName || '').toLowerCase();
+        var want = trimLower(targetName);
         if (!want) return null;
         for (var i = 0; i < container.layers.length; i++) {
             var lyr = container.layers[i];
@@ -22,10 +33,69 @@
                 var nested = findImageLayerCI(lyr, targetName);
                 if (nested) return nested;
             } else if (lyr.kind !== LayerKind.TEXT) {
-                if (String(lyr.name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === want) return lyr;
+                if (trimLower(lyr.name) === want) return lyr;
             }
         }
         return null;
+    }
+    function collectInpaintLayers(container, extraName, outList) {
+        var extraLC = trimLower(extraName);
+        for (var i = 0; i < container.layers.length; i++) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                collectInpaintLayers(lyr, extraName, outList);
+            } else if (lyr.kind !== LayerKind.TEXT) {
+                var lc = trimLower(lyr.name);
+                if (isInpaintName(lc) || (extraLC && lc === extraLC)) {
+                    outList.push(lyr);
+                }
+            }
+        }
+    }
+    function arrayContains(arr, item) {
+        for (var i = 0; i < arr.length; i++) {
+            if (arr[i] === item) return true;
+        }
+        return false;
+    }
+    function findOriginalBaseLayer(doc, excludeList) {
+        var fallback = null;
+        for (var i = doc.layers.length - 1; i >= 0; i--) {
+            var lyr = doc.layers[i];
+            if (lyr.typename === 'LayerSet') continue;
+            if (lyr.kind === LayerKind.TEXT) continue;
+            if (isInpaintName(lyr.name)) continue;
+            if (excludeList && arrayContains(excludeList, lyr)) continue;
+            if (isOriginalBaseName(lyr.name)) return lyr;
+            if (!fallback) fallback = lyr;
+        }
+        return fallback;
+    }
+    function isImmediatelyAbove(doc, topLyr, bottomLyr) {
+        for (var i = 0; i < doc.layers.length - 1; i++) {
+            if (doc.layers[i] === topLyr && doc.layers[i + 1] === bottomLyr) return true;
+        }
+        return false;
+    }
+    function moveLayerAbove(doc, layerToMove, targetLayer) {
+        if (!layerToMove || !targetLayer || layerToMove === targetLayer) return;
+        if (isImmediatelyAbove(doc, layerToMove, targetLayer)) return;
+        try {
+            doc.activeLayer = layerToMove;
+            layerToMove.move(targetLayer, ElementPlacement.PLACEBEFORE);
+        } catch (eMv) {}
+    }
+    function removeEmptyInpaintGroups(container) {
+        for (var i = container.layers.length - 1; i >= 0; i--) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                removeEmptyInpaintGroups(lyr);
+                if (lyr.layers.length === 0 && isInpaintName(lyr.name)) {
+                    try { lyr.allLocked = false; } catch (e0) {}
+                    try { lyr.remove(); } catch (e1) {}
+                }
+            }
+        }
     }
     function removeVisibleTextLayers(container, parentVisible) {
         var removedAny = false;
@@ -62,6 +132,7 @@
         }
         var isRoundTrip = Boolean(job.source_psd);
         var inpaintAnchor = null;
+        var overlayLayers = [];
         if (isRoundTrip) {
             document = app.open(new File(job.source_psd));
             app.activeDocument = document;
@@ -133,41 +204,49 @@
             }
             removeVisibleTextLayers(document, true);
             var targetName = job.inpaint_layer_name || 'inpaint';
-            var inpaintLayer = findImageLayerCI(document, targetName);
-            if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
-                inpaintLayer = findImageLayerCI(document, 'inpaint');
+            var existingInpaints = [];
+            collectInpaintLayers(document, targetName, existingInpaints);
+            var primaryExisting = null;
+            for (var ei = 0; ei < existingInpaints.length; ei++) {
+                if (existingInpaints[ei].visible) { primaryExisting = existingInpaints[ei]; break; }
             }
+            if (!primaryExisting && existingInpaints.length > 0) primaryExisting = existingInpaints[0];
+
+            var origOp = primaryExisting ? primaryExisting.opacity : 100;
+            var origBlend = primaryExisting ? primaryExisting.blendMode : BlendMode.NORMAL;
+
             if (job.inpaint_replace_path) {
                 cancelled();
                 opened = app.open(new File(job.inpaint_replace_path));
-                if (inpaintLayer) {
-                    var origName = inpaintLayer.name;
-                    var origVis = inpaintLayer.visible;
-                    var origOp = inpaintLayer.opacity;
-                    var origBlend = inpaintLayer.blendMode;
-                    try { if (inpaintLayer.isBackgroundLayer) inpaintLayer.isBackgroundLayer = false; } catch (eBg) {}
-                    try { inpaintLayer.allLocked = false; inpaintLayer.pixelsLocked = false; inpaintLayer.positionLocked = false; } catch (eLk) {}
-                    var repl = opened.activeLayer.duplicate(inpaintLayer, ElementPlacement.PLACEBEFORE);
-                    opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
-                    var rb = bounds(repl);
-                    repl.translate(-rb[0], -rb[1]);
-                    try { repl.opacity = origOp; } catch (eOp) {}
-                    try { repl.blendMode = origBlend; } catch (eBm) {}
-                    repl.visible = origVis;
-                    inpaintLayer.remove();
-                    repl.name = origName;
-                    inpaintAnchor = repl;
-                } else {
-                    var addedInp = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
-                    opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
-                    var rb2 = bounds(addedInp);
-                    addedInp.translate(-rb2[0], -rb2[1]);
-                    addedInp.name = targetName || 'inpaint';
-                    inpaintAnchor = addedInp;
+                var repl = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
+                opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
+                var rb = bounds(repl);
+                repl.translate(-rb[0], -rb[1]);
+                for (var ri = existingInpaints.length - 1; ri >= 0; ri--) {
+                    var stale = existingInpaints[ri];
+                    if (stale === repl) continue;
+                    try { if (stale.isBackgroundLayer) stale.isBackgroundLayer = false; } catch (eBg) {}
+                    try { stale.allLocked = false; stale.pixelsLocked = false; stale.positionLocked = false; } catch (eLk) {}
+                    try { stale.remove(); } catch (eRm) {}
                 }
+                removeEmptyInpaintGroups(document);
+                try { repl.opacity = origOp; } catch (eOp) {}
+                try { repl.blendMode = origBlend; } catch (eBm) {}
+                repl.visible = true;
+                repl.name = 'inpaint';
+                inpaintAnchor = repl;
                 report.clean_layers++;
-            } else {
-                inpaintAnchor = inpaintLayer;
+            } else if (primaryExisting) {
+                for (var di = existingInpaints.length - 1; di >= 0; di--) {
+                    if (existingInpaints[di] !== primaryExisting) {
+                        try { if (existingInpaints[di].isBackgroundLayer) existingInpaints[di].isBackgroundLayer = false; } catch (eBgD) {}
+                        try { existingInpaints[di].allLocked = false; existingInpaints[di].pixelsLocked = false; existingInpaints[di].positionLocked = false; } catch (eLkD) {}
+                        try { existingInpaints[di].remove(); } catch (eRmD) {}
+                    }
+                }
+                removeEmptyInpaintGroups(document);
+                try { primaryExisting.name = 'inpaint'; } catch (eRn) {}
+                inpaintAnchor = primaryExisting;
             }
         } else {
             document=app.open(new File(job.background));
@@ -180,21 +259,16 @@
                 opened.close(SaveOptions.DONOTSAVECHANGES);opened=null;app.activeDocument=document;
                 added.name=patch.name;
                 var b=bounds(added);added.translate(patch.left-b[0],patch.top-b[1]);
+                inpaintAnchor=added;
                 report.clean_layers++;
             }
         }
         var overlays = job.overlays || [];
-        var lastOvAnchor = inpaintAnchor;
         for (var oi = 0; oi < overlays.length; oi++) {
             cancelled();
             var ov = overlays[oi];
             opened = app.open(new File(ov.path));
-            var addedOv;
-            if (isRoundTrip && lastOvAnchor) {
-                addedOv = opened.activeLayer.duplicate(lastOvAnchor, ElementPlacement.PLACEBEFORE);
-            } else {
-                addedOv = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
-            }
+            var addedOv = opened.activeLayer.duplicate(document, ElementPlacement.PLACEATBEGINNING);
             opened.close(SaveOptions.DONOTSAVECHANGES); opened = null; app.activeDocument = document;
             addedOv.name = ov.name || ('Overlay ' + (oi + 1));
             var ob = bounds(addedOv);
@@ -204,7 +278,7 @@
             if (ov.opacity !== undefined && ov.opacity !== null) {
                 try { addedOv.opacity = Number(ov.opacity); } catch (eOvOp) {}
             }
-            if (isRoundTrip) lastOvAnchor = addedOv;
+            overlayLayers.push(addedOv);
             report.overlay_layers++;
         }
         var docRes = (document.resolution && document.resolution > 0) ? document.resolution : 72.0;
@@ -266,6 +340,47 @@
                 tracking:item.tracking,kerning:String(item.autoKerning),antialias:String(item.antiAliasMethod),
                 horizontal_scale:item.horizontalScale,vertical_scale:item.verticalScale,baseline_shift:item.baselineShift.as('pt'),
                 language:String(item.language),auto_leading_amount:item.autoLeadingAmount});
+        }
+        // Strictly enforce bottom-to-top Layer Stack Z-order:
+        // 1) Bottom: Original Image (preserving original visibility)
+        // 2) Above Original Image: single merged 'inpaint' (or 'CLEAN') layer
+        // 3) Above inpaint: image_overlays (in order)
+        // 4) Topmost: 'TEXT - Thai' group
+        var excludeOrig = overlayLayers.slice();
+        if (inpaintAnchor) excludeOrig.push(inpaintAnchor);
+        var origBaseLayer = findOriginalBaseLayer(document, excludeOrig);
+        if (origBaseLayer && document.layers.length > 1 && document.layers[document.layers.length - 1] !== origBaseLayer) {
+            try {
+                if (!origBaseLayer.isBackgroundLayer) {
+                    document.activeLayer = origBaseLayer;
+                    origBaseLayer.move(document.layers[document.layers.length - 1], ElementPlacement.PLACEAFTER);
+                }
+            } catch (eMoveOrig) {}
+        }
+        if (inpaintAnchor) {
+            if (origBaseLayer && origBaseLayer !== inpaintAnchor) {
+                moveLayerAbove(document, inpaintAnchor, origBaseLayer);
+            } else if (document.layers.length > 1 && document.layers[document.layers.length - 1] !== inpaintAnchor) {
+                try {
+                    document.activeLayer = inpaintAnchor;
+                    inpaintAnchor.move(document.layers[document.layers.length - 1], ElementPlacement.PLACEAFTER);
+                } catch (eMoveInpEnd) {}
+            }
+        }
+        var stackAnchor = inpaintAnchor || origBaseLayer;
+        for (var ok = 0; ok < overlayLayers.length; ok++) {
+            var ovItem = overlayLayers[ok];
+            if (!ovItem) continue;
+            if (stackAnchor && stackAnchor !== ovItem) {
+                moveLayerAbove(document, ovItem, stackAnchor);
+            }
+            stackAnchor = ovItem;
+        }
+        if (textGroup && document.layers.length > 0 && document.layers[0] !== textGroup) {
+            try {
+                document.activeLayer = textGroup;
+                textGroup.move(document.layers[0], ElementPlacement.PLACEBEFORE);
+            } catch (eMoveTxt) {}
         }
         cancelled();
         var options=new PhotoshopSaveOptions();options.layers=true;options.embedColorProfile=true;

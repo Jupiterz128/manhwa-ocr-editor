@@ -192,8 +192,19 @@ window.__ppRunScript = async (script, uploadUrl, chunkSize, timeoutMs) => {
 def _photopea_build_pass1_script(payload):
     return Path(__file__).with_name('text_layer_fx.jsx').read_text('utf-8') + '\nvar job = ' + json.dumps(payload, ensure_ascii=True) + ';\n' + r'''
 (function () {
+    function trimLower(s) {
+        return String(s || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+    }
+    function isInpaintName(name) {
+        var lc = trimLower(name);
+        return lc === 'inpaint' || lc === 'inpainted';
+    }
+    function isOriginalBaseName(name) {
+        var lc = trimLower(name);
+        return lc === 'original image' || lc === 'background' || lc === 'original' || lc === '\u0e15\u0e49\u0e19\u0e09\u0e1a\u0e31\u0e1a' || lc === 'raw' || lc === 'orig' || lc === 'layer 0';
+    }
     function findImageLayerCI(container, targetName) {
-        var want = String(targetName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+        var want = trimLower(targetName);
         if (!want) return null;
         for (var i = 0; i < container.layers.length; i++) {
             var lyr = container.layers[i];
@@ -201,10 +212,69 @@ def _photopea_build_pass1_script(payload):
                 var nested = findImageLayerCI(lyr, targetName);
                 if (nested) return nested;
             } else if (lyr.kind !== LayerKind.TEXT) {
-                if (String(lyr.name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === want) return lyr;
+                if (trimLower(lyr.name) === want) return lyr;
             }
         }
         return null;
+    }
+    function collectInpaintLayers(container, extraName, outList) {
+        var extraLC = trimLower(extraName);
+        for (var i = 0; i < container.layers.length; i++) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                collectInpaintLayers(lyr, extraName, outList);
+            } else if (lyr.kind !== LayerKind.TEXT) {
+                var lc = trimLower(lyr.name);
+                if (isInpaintName(lc) || (extraLC && lc === extraLC)) {
+                    outList.push(lyr);
+                }
+            }
+        }
+    }
+    function arrayContains(arr, item) {
+        for (var i = 0; i < arr.length; i++) {
+            if (arr[i] === item) return true;
+        }
+        return false;
+    }
+    function findOriginalBaseLayer(doc, excludeList) {
+        var fallback = null;
+        for (var i = doc.layers.length - 1; i >= 0; i--) {
+            var lyr = doc.layers[i];
+            if (lyr.typename === 'LayerSet') continue;
+            if (lyr.kind === LayerKind.TEXT) continue;
+            if (isInpaintName(lyr.name)) continue;
+            if (excludeList && arrayContains(excludeList, lyr)) continue;
+            if (isOriginalBaseName(lyr.name)) return lyr;
+            if (!fallback) fallback = lyr;
+        }
+        return fallback;
+    }
+    function isImmediatelyAbove(doc, topLyr, bottomLyr) {
+        for (var i = 0; i < doc.layers.length - 1; i++) {
+            if (doc.layers[i] === topLyr && doc.layers[i + 1] === bottomLyr) return true;
+        }
+        return false;
+    }
+    function moveLayerAbove(doc, layerToMove, targetLayer) {
+        if (!layerToMove || !targetLayer || layerToMove === targetLayer) return;
+        if (isImmediatelyAbove(doc, layerToMove, targetLayer)) return;
+        try {
+            doc.activeLayer = layerToMove;
+            layerToMove.move(targetLayer, ElementPlacement.PLACEBEFORE);
+        } catch (eMv) {}
+    }
+    function removeEmptyInpaintGroups(container) {
+        for (var i = container.layers.length - 1; i >= 0; i--) {
+            var lyr = container.layers[i];
+            if (lyr.typename === 'LayerSet') {
+                removeEmptyInpaintGroups(lyr);
+                if (lyr.layers.length === 0 && isInpaintName(lyr.name)) {
+                    try { lyr.allLocked = false; } catch (e0) {}
+                    try { lyr.remove(); } catch (e1) {}
+                }
+            }
+        }
     }
     function removeVisibleTextLayers(container, parentVisible) {
         var removedAny = false;
@@ -231,118 +301,78 @@ def _photopea_build_pass1_script(payload):
         var mainDoc = app.documents[0];
         app.activeDocument = mainDoc;
         var inpaintAnchor = null;
+        var overlayLayers = [];
+        var textGroup = null;
 
         if (job.source_psd) {
             removeVisibleTextLayers(mainDoc, true);
             var targetName = job.inpaint_layer_name || 'inpaint';
-            var inpaintLayer = findImageLayerCI(mainDoc, targetName);
-            if (!inpaintLayer && targetName.toLowerCase() !== 'inpaint') {
-                inpaintLayer = findImageLayerCI(mainDoc, 'inpaint');
+            var existingInpaints = [];
+            collectInpaintLayers(mainDoc, targetName, existingInpaints);
+            var primaryExisting = null;
+            for (var ei = 0; ei < existingInpaints.length; ei++) {
+                if (existingInpaints[ei].visible) { primaryExisting = existingInpaints[ei]; break; }
             }
+            if (!primaryExisting && existingInpaints.length > 0) primaryExisting = existingInpaints[0];
+
+            var origVis = primaryExisting ? Boolean(primaryExisting.visible) : true;
+            var origOp = primaryExisting ? primaryExisting.opacity : 100;
+            var origBlend = primaryExisting ? primaryExisting.blendMode : BlendMode.NORMAL;
+
             if (job.has_inpaint_replace) {
+                var repl = null;
                 if (job.inpaint_premerged_name) {
-                    var repl = findImageLayerCI(mainDoc, job.inpaint_premerged_name) || mainDoc.layers[0];
-                    if (inpaintLayer && repl !== inpaintLayer) {
-                        var origName = inpaintLayer.name;
-                        var origVis = inpaintLayer.visible;
-                        var origOp = inpaintLayer.opacity;
-                        var origBlend = inpaintLayer.blendMode;
-                        var replPreName = String(repl.name || '');
-                        var origPreLC = String(origName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
-                        var needMoveP = true;
-                        for (var mp = 0; mp < mainDoc.layers.length - 1; mp++) {
-                            if (
-                                String(mainDoc.layers[mp].name || '') === replPreName
-                                && String(mainDoc.layers[mp + 1].name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === origPreLC
-                            ) {
-                                needMoveP = false;
-                                break;
-                            }
-                        }
-                        if (needMoveP) {
-                            try {
-                                mainDoc.activeLayer = repl;
-                                repl.move(inpaintLayer, ElementPlacement.PLACEBEFORE);
-                            } catch (eMoveP) {}
-                        }
-                        try { repl.opacity = origOp; } catch (eOpP) {}
-                        try { repl.blendMode = origBlend; } catch (eBmP) {}
-                        repl.visible = origVis;
-                        try { inpaintLayer.allLocked = false; } catch (eLkP) {}
-                        inpaintLayer.remove();
-                        repl.name = origName;
-                        inpaintAnchor = repl;
-                    } else if (repl) {
-                        repl.name = targetName || 'inpaint';
-                        inpaintAnchor = repl;
-                    }
-                    out.clean_layers++;
+                    repl = findImageLayerCI(mainDoc, job.inpaint_premerged_name) || mainDoc.layers[0];
                 } else {
                     if (app.documents.length < 2) throw new Error('Updated inpaint document missing in Photopea');
                     var patchDoc = app.documents[1];
                     app.activeDocument = patchDoc;
                     var tmpName = '__MANHWA_INPAINT_TMP__';
                     patchDoc.activeLayer.name = tmpName;
-                    if (inpaintLayer) {
-                        var origName = inpaintLayer.name;
-                        var origVis = inpaintLayer.visible;
-                        var origOp = inpaintLayer.opacity;
-                        var origBlend = inpaintLayer.blendMode;
-                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
-                        patchDoc.close(SaveOptions.DONOTSAVECHANGES);
-                        mainDoc = app.documents[0];
-                        app.activeDocument = mainDoc;
-                        var repl = findImageLayerCI(mainDoc, tmpName) || findImageLayerCI(mainDoc, tmpName + ' copy') || mainDoc.layers[0];
-                        var freshInp = findImageLayerCI(mainDoc, origName);
-                        if (freshInp) {
-                            var replActualName = String(repl.name || '');
-                            var origNameLC = String(origName || '').replace(/^\s+|\s+$/g, '').toLowerCase();
-                            var needMoveInp = true;
-                            for (var mi = 0; mi < mainDoc.layers.length - 1; mi++) {
-                                if (
-                                    String(mainDoc.layers[mi].name || '') === replActualName
-                                    && String(mainDoc.layers[mi + 1].name || '').replace(/^\s+|\s+$/g, '').toLowerCase() === origNameLC
-                                ) {
-                                    needMoveInp = false;
-                                    break;
-                                }
-                            }
-                            if (needMoveInp) {
-                                try {
-                                    mainDoc.activeLayer = repl;
-                                    repl.move(freshInp, ElementPlacement.PLACEBEFORE);
-                                } catch (eMove) {}
-                            }
-                        }
+                    patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
+                    patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    mainDoc = app.documents[0];
+                    app.activeDocument = mainDoc;
+                    repl = findImageLayerCI(mainDoc, tmpName) || findImageLayerCI(mainDoc, tmpName + ' copy') || mainDoc.layers[0];
+                    if (repl) {
                         var rb = repl.bounds;
                         repl.translate(-rb[0].value, -rb[1].value);
-                        try { repl.opacity = origOp; } catch (eOp) {}
-                        try { repl.blendMode = origBlend; } catch (eBm) {}
-                        repl.visible = origVis;
-                        if (freshInp) {
-                            try { freshInp.allLocked = false; } catch (eLk) {}
-                            freshInp.remove();
-                        }
-                        repl.name = origName;
-                        inpaintAnchor = repl;
-                    } else {
-                        patchDoc.activeLayer.duplicate(mainDoc, ElementPlacement.PLACEATBEGINNING);
-                        patchDoc.close(SaveOptions.DONOTSAVECHANGES);
-                        mainDoc = app.documents[0];
-                        app.activeDocument = mainDoc;
-                        var addedInp = findImageLayerCI(mainDoc, tmpName) || findImageLayerCI(mainDoc, tmpName + ' copy') || mainDoc.layers[0];
-                        var rb2 = addedInp.bounds;
-                        addedInp.translate(-rb2[0].value, -rb2[1].value);
-                        addedInp.name = targetName || 'inpaint';
-                        inpaintAnchor = addedInp;
                     }
-                    out.clean_layers++;
                 }
+                // Re-collect all old inpaint/Inpainted layers (excluding repl) and remove every single one
+                var staleInpaints = [];
+                collectInpaintLayers(mainDoc, targetName, staleInpaints);
+                for (var ri = staleInpaints.length - 1; ri >= 0; ri--) {
+                    var stale = staleInpaints[ri];
+                    if (stale === repl) continue;
+                    try { stale.allLocked = false; } catch (eLkS) {}
+                    try { stale.remove(); } catch (eRmS) {}
+                }
+                removeEmptyInpaintGroups(mainDoc);
+                if (repl) {
+                    try { repl.opacity = origOp; } catch (eOp) {}
+                    try { repl.blendMode = origBlend; } catch (eBm) {}
+                    repl.visible = true;
+                    repl.name = 'inpaint';
+                    inpaintAnchor = repl;
+                }
+                out.clean_layers++;
             } else {
-                inpaintAnchor = inpaintLayer;
+                if (primaryExisting) {
+                    for (var di = existingInpaints.length - 1; di >= 0; di--) {
+                        if (existingInpaints[di] !== primaryExisting) {
+                            try { existingInpaints[di].allLocked = false; } catch (eLkD) {}
+                            try { existingInpaints[di].remove(); } catch (eRmD) {}
+                        }
+                    }
+                    removeEmptyInpaintGroups(mainDoc);
+                    try { primaryExisting.name = 'inpaint'; } catch (eRn) {}
+                    inpaintAnchor = primaryExisting;
+                }
             }
         } else if (job.preassembled) {
             out.clean_layers = job.preassembled_clean_layers || 0;
+            inpaintAnchor = findImageLayerCI(mainDoc, 'CLEAN') || findImageLayerCI(mainDoc, 'inpaint');
         } else {
             mainDoc.activeLayer.name = 'Background';
             for (var i = 0; i < job.patches.length; i++) {
@@ -359,40 +389,18 @@ def _photopea_build_pass1_script(payload):
                     var pb = mainDoc.layers[0].bounds;
                     mainDoc.layers[0].translate(patch.left - pb[0].value, patch.top - pb[1].value);
                 }
+                inpaintAnchor = mainDoc.layers[0];
                 out.clean_layers++;
             }
         }
 
         var overlays = job.overlays || [];
-        var anchorName = inpaintAnchor ? String(inpaintAnchor.name || '') : '';
         for (var oi = 0; oi < overlays.length; oi++) {
             var ov = overlays[oi];
             var ovLyr = null;
             var finalOvName = ov.name || ('Overlay ' + (oi + 1));
             if (ov.premerged_name) {
                 ovLyr = findImageLayerCI(mainDoc, ov.premerged_name);
-                if (ovLyr && job.source_psd && anchorName) {
-                    var freshAnchorPre = findImageLayerCI(mainDoc, anchorName);
-                    if (freshAnchorPre) {
-                        var needMovePre = true;
-                        var aPreLC = anchorName.toLowerCase();
-                        for (var sp = 0; sp < mainDoc.layers.length - 1; sp++) {
-                            if (
-                                String(mainDoc.layers[sp].name || '') === String(ov.premerged_name)
-                                && String(mainDoc.layers[sp + 1].name || '').toLowerCase() === aPreLC
-                            ) {
-                                needMovePre = false;
-                                break;
-                            }
-                        }
-                        if (needMovePre) {
-                            try {
-                                mainDoc.activeLayer = ovLyr;
-                                ovLyr.move(freshAnchorPre, ElementPlacement.PLACEBEFORE);
-                            } catch (eMovePre) {}
-                        }
-                    }
-                }
             } else {
                 if (app.documents.length < 2) throw new Error('Overlay document missing in Photopea');
                 var ovDoc = app.documents[1];
@@ -405,29 +413,6 @@ def _photopea_build_pass1_script(payload):
                 app.activeDocument = mainDoc;
                 ovLyr = findImageLayerCI(mainDoc, tmpOvName) || findImageLayerCI(mainDoc, tmpOvName + ' copy') || mainDoc.layers[0];
                 if (!ovLyr) throw new Error('Overlay layer duplication failed in Photopea');
-                if (job.source_psd && anchorName) {
-                    var ovActualName = String(ovLyr.name || '');
-                    var needMove = true;
-                    var anchorNameLC = anchorName.toLowerCase();
-                    for (var si = 0; si < mainDoc.layers.length - 1; si++) {
-                        if (
-                            String(mainDoc.layers[si].name || '') === ovActualName
-                            && String(mainDoc.layers[si + 1].name || '').toLowerCase() === anchorNameLC
-                        ) {
-                            needMove = false;
-                            break;
-                        }
-                    }
-                    if (needMove) {
-                        var freshAnchor = findImageLayerCI(mainDoc, anchorName);
-                        if (freshAnchor) {
-                            try {
-                                mainDoc.activeLayer = ovLyr;
-                                ovLyr.move(freshAnchor, ElementPlacement.PLACEBEFORE);
-                            } catch (eMoveOv) {}
-                        }
-                    }
-                }
                 var ob = ovLyr.bounds;
                 if (ob[2].value > ob[0].value && ob[3].value > ob[1].value) {
                     ovLyr.translate(ov.left - ob[0].value, ov.top - ob[1].value);
@@ -438,7 +423,7 @@ def _photopea_build_pass1_script(payload):
                     try { ovLyr.opacity = Number(ov.opacity); } catch (eOvOp) {}
                 }
                 ovLyr.name = finalOvName;
-                if (job.source_psd) anchorName = finalOvName;
+                overlayLayers.push(ovLyr);
                 out.overlay_layers++;
             }
         }
@@ -446,14 +431,14 @@ def _photopea_build_pass1_script(payload):
         var docRes = (mainDoc.resolution && mainDoc.resolution > 0) ? mainDoc.resolution : 72.0;
         out.resolution = docRes;
         if (job.texts.length) {
-            var grp = mainDoc.layerSets.add();
-            grp.name = 'TEXT - Thai';
+            textGroup = mainDoc.layerSets.add();
+            textGroup.name = 'TEXT - Thai';
             for (var t = 0; t < job.texts.length; t++) {
                 var data = job.texts[t];
                 var rect = data.box;
                 var sizePx = Number(data.font_size) || 24;
                 var targetCx = (data.center && data.center.length === 2) ? Number(data.center[0]) : (rect[0] + rect[2]) / 2;
-                var lyr = grp.artLayers.add();
+                var lyr = textGroup.artLayers.add();
                 lyr.name = data.name;
                 lyr.kind = LayerKind.TEXT;
                 var item = lyr.textItem;
@@ -475,6 +460,49 @@ def _photopea_build_pass1_script(payload):
                 out.text_count++;
             }
         }
+
+        // Strictly enforce bottom-to-top Layer Stack Z-order:
+        // 1) Bottom: Original Image (keep original visibility)
+        // 2) Above Original Image: single merged 'inpaint' (or 'CLEAN') layer
+        // 3) Above inpaint: image_overlays (in order)
+        // 4) Topmost: 'TEXT - Thai' group
+        var excludeOrig = overlayLayers.slice();
+        if (inpaintAnchor) excludeOrig.push(inpaintAnchor);
+        var origBaseLayer = findOriginalBaseLayer(mainDoc, excludeOrig);
+        if (origBaseLayer && mainDoc.layers.length > 1 && mainDoc.layers[mainDoc.layers.length - 1] !== origBaseLayer) {
+            try {
+                if (!origBaseLayer.isBackgroundLayer) {
+                    mainDoc.activeLayer = origBaseLayer;
+                    origBaseLayer.move(mainDoc.layers[mainDoc.layers.length - 1], ElementPlacement.PLACEAFTER);
+                }
+            } catch (eMoveOrig) {}
+        }
+        if (inpaintAnchor) {
+            if (origBaseLayer && origBaseLayer !== inpaintAnchor) {
+                moveLayerAbove(mainDoc, inpaintAnchor, origBaseLayer);
+            } else if (mainDoc.layers.length > 1 && mainDoc.layers[mainDoc.layers.length - 1] !== inpaintAnchor) {
+                try {
+                    mainDoc.activeLayer = inpaintAnchor;
+                    inpaintAnchor.move(mainDoc.layers[mainDoc.layers.length - 1], ElementPlacement.PLACEAFTER);
+                } catch (eMoveInpEnd) {}
+            }
+        }
+        var stackAnchor = inpaintAnchor || origBaseLayer;
+        for (var ok = 0; ok < overlayLayers.length; ok++) {
+            var ovItem = overlayLayers[ok];
+            if (!ovItem) continue;
+            if (stackAnchor && stackAnchor !== ovItem) {
+                moveLayerAbove(mainDoc, ovItem, stackAnchor);
+            }
+            stackAnchor = ovItem;
+        }
+        if (textGroup && mainDoc.layers.length > 0 && mainDoc.layers[0] !== textGroup) {
+            try {
+                mainDoc.activeLayer = textGroup;
+                textGroup.move(mainDoc.layers[0], ElementPlacement.PLACEBEFORE);
+            } catch (eMoveTxt) {}
+        }
+
         out.ok = true;
     } catch (err) {
         out.error = String(err);
