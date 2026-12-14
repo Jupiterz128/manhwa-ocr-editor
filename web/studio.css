@@ -152,6 +152,7 @@ select option{background:#16181D;color:#f4f5f7;font-weight:400}
 .st-pill.st-untranslated{background:rgba(249,115,22,.2);color:#FDBA74}
 .st-pill.st-selected{background:rgba(59,130,246,.24);color:#93C5FD}
 .fx-tag{font:600 10px "JetBrains Mono",Consolas,monospace;color:#A5B4FC;background:rgba(129,140,248,.18);padding:1px 4px;border-radius:3px;flex:0 0 auto}
+.ocr-warn-dot{display:inline-block;flex:0 0 auto;width:7px;height:7px;border-radius:100%;background:#f59e0b;box-shadow:0 0 0 2px rgba(245,158,11,.28);margin-left:1px}
 #layers .layer>.eye,#layers .layer>.del{flex:0 0 24px;width:24px;min-width:24px;padding:4px 0;text-align:center;background:transparent;border-color:transparent;color:#94a3b8}
 #layers .layer>.eye:hover{background:rgba(255,255,255,.07);color:#f1f5f9}
 #layers .layer>.del:hover{background:rgba(244,63,94,.18);border-color:rgba(251,113,133,.45);color:var(--rose)}

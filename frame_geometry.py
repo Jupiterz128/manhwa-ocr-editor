@@ -89,9 +89,84 @@ def translation(x=0,y=0,sx=1,sy=1):
     return np.array([[sx,0,x],[0,sy,y],[0,0,1]],dtype=float)
 
 
+def bubble_rotation_deg(bubble):
+    """Return effective clockwise rotation in degrees from custom_rotation, text_layer, or quad."""
+    raw = getattr(bubble, 'custom_rotation', None)
+    if raw is not None:
+        try:
+            v = float(raw)
+            if np.isfinite(v):
+                return v
+        except (TypeError, ValueError):
+            pass
+    tl = getattr(bubble, 'text_layer', None) or {}
+    if isinstance(tl, dict) and tl.get('rotation') is not None:
+        try:
+            v = float(tl.get('rotation'))
+            if np.isfinite(v):
+                return v
+        except (TypeError, ValueError):
+            pass
+    q = getattr(bubble, 'quad', None)
+    if q and valid_quad(q):
+        return quad_angle(q)
+    return 0.0
+
+
+def oriented_crop_deskew(image, box, rotation_deg, pad=16):
+    """Extract an oriented crop centered on `box` rotated back to 0° horizontal.
+
+    Uses cv2.getRotationMatrix2D + cv2.warpAffine with INTER_CUBIC and at least
+    `pad` px (default 16px) border padding on a tight local patch for speed even
+    on tall 720x12000 webtoon strips.
+    """
+    x0, y0, x1, y1 = [float(v) for v in box]
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    bw = max(4.0, x1 - x0)
+    bh = max(4.0, y1 - y0)
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    border_pad = max(16, int(round(pad)))
+    out_w = max(8, int(round(bw)) + border_pad * 2)
+    out_h = max(8, int(round(bh)) + border_pad * 2)
+    if out_w * out_h > 12_000_000:
+        raise ValueError('Tilted frame too large')
+
+    # Slice a tight local patch around the rotated box so warpAffine stays <1ms on tall strips.
+    half_diag = float(np.hypot(out_w, out_h) * 0.5) + 8.0
+    px0 = max(0, int(np.floor(cx - half_diag)))
+    py0 = max(0, int(np.floor(cy - half_diag)))
+    px1 = min(image.width, int(np.ceil(cx + half_diag)))
+    py1 = min(image.height, int(np.ceil(cy + half_diag)))
+    if px1 <= px0 or py1 <= py0:
+        return Image.new('RGB', (0, 0)), translation(cx, cy)
+
+    patch_rgb = np.asarray(image.crop((px0, py0, px1, py1)).convert('RGB'))
+    local_cx = cx - px0
+    local_cy = cy - py0
+    M = cv2.getRotationMatrix2D((local_cx, local_cy), float(rotation_deg), 1.0)
+    M[0, 2] += (out_w * 0.5) - local_cx
+    M[1, 2] += (out_h * 0.5) - local_cy
+    warped = cv2.warpAffine(
+        patch_rgb,
+        M,
+        (out_w, out_h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    M_full = np.vstack([M, [0.0, 0.0, 1.0]]) @ translation(-px0, -py0)
+    return Image.fromarray(warped), np.linalg.inv(M_full)
+
+
 def ocr_crop(image,bubble,pad=0):
     """Return readable crop and its inverse transform to original page space."""
     if not getattr(bubble,'quad',[]):
+        rot_deg = bubble_rotation_deg(bubble)
+        if abs(rot_deg) > 0.5:
+            return oriented_crop_deskew(image, bubble.box, rot_deg, pad=max(16, int(pad)))
         x0,y0,x1,y1=bubble.box
         if x0>x1:x0,x1=x1,x0
         if y0>y1:y0,y1=y1,y0
@@ -109,9 +184,12 @@ def ocr_crop(image,bubble,pad=0):
     width=max(4,round(max(np.linalg.norm(q[1]-q[0]),np.linalg.norm(q[2]-q[3]))))
     height=max(4,round(max(np.linalg.norm(q[3]-q[0]),np.linalg.norm(q[2]-q[1]))))
     if width*height>12_000_000:raise ValueError('Tilted frame too large')
-    dest=np.float32([[0,0],[width,0],[width,height],[0,height]])
+    border_pad=max(16,int(pad)) if pad else 0
+    out_w=width+border_pad*2
+    out_h=height+border_pad*2
+    dest=np.float32([[border_pad,border_pad],[border_pad+width,border_pad],[border_pad+width,border_pad+height],[border_pad,border_pad+height]])
     forward=cv2.getPerspectiveTransform(q,dest)
-    result=cv2.warpPerspective(np.asarray(image.convert('RGB')),forward,(width,height),
+    result=cv2.warpPerspective(np.asarray(image.convert('RGB')),forward,(out_w,out_h),
                                flags=cv2.INTER_CUBIC,borderMode=cv2.BORDER_REPLICATE)
     return Image.fromarray(result),np.linalg.inv(forward)
 

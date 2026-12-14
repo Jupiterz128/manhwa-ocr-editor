@@ -32,7 +32,20 @@ import numpy as np
 from PIL import Image, ImageOps, ImageEnhance, ImageTk
 from bubble_cleaner import (auto_region, Cleaner, CleanRegion, prepare_region, encode_patch, decode_patch,
                             compose_page, export_cleaned, encode_region, decode_region, lama_model_path)
-from frame_geometry import box_quad, frame_quad, valid_quad, quad_bounds, move_line, translation, ocr_crop, psd_stem, outline_read, auto_tilt, quad_angle
+from frame_geometry import (
+    auto_tilt,
+    box_quad,
+    bubble_rotation_deg,
+    frame_quad,
+    move_line,
+    ocr_crop,
+    outline_read,
+    psd_stem,
+    quad_angle,
+    quad_bounds,
+    translation,
+    valid_quad,
+)
 
 APP_VERSION = '5.0'
 REVIEW_THRESHOLD = 0.90
@@ -467,6 +480,8 @@ class Bubble:
     detected_frame_type: str = ''
     manual_font: bool = False
     visual_center: list = field(default_factory=list)
+    ocr_conf: float = 0.0
+    ocr_low_conf: bool = False
 
 
 def normalize_image_overlay(raw, base_dir=None):
@@ -750,6 +765,189 @@ def deglow_crop(image):
     sharp = np.clip(((norm / 255.0) ** 1.18) * 255.0, 0.0, 255.0).astype(np.uint8)
     inverted = 255 - sharp
     return Image.fromarray(np.stack([inverted, inverted, inverted], axis=2)), scale
+
+
+OCR_LOW_CONF_THRESHOLD = 0.80
+
+_VALID_EN_OCR_WORDS = frozenset({
+    'OK', 'VIP', 'NPC', 'HP', 'MP', 'EXP', 'LV', 'LVL', 'BOSS', 'SYSTEM', 'QUEST',
+    'SKILL', 'RANK', 'CLASS', 'ITEM', 'STATUS', 'START', 'END', 'NEXT', 'YES', 'NO',
+    'STOP', 'GO', 'WAIT', 'HEY', 'OH', 'AH', 'HA', 'HAHA', 'WOW', 'WTF', 'OMG', 'LOL',
+    'GG', 'KO', 'VS', 'TV', 'PC', 'ID', 'AI', 'SNS', 'DM', 'SMS', 'GPS', 'DNA', 'SOS',
+    'CEO', 'MVP', 'PM', 'AM', 'S', 'A', 'B', 'C', 'D', 'E', 'F', 'SS', 'SSS', 'EX',
+    'SR', 'SSR', 'UR', 'MAX', 'MIN', 'ON', 'OFF', 'IN', 'OUT', 'UP', 'DOWN', 'NEW',
+    'PRO', 'APP', 'WEB', 'URL', 'PDF', 'JPG', 'PNG', 'PSD', 'LEVEL', 'STAGE', 'CLEAR',
+    'FAIL', 'ERROR', 'WARNING', 'ALERT', 'DANGER', 'BONUS', 'CRITICAL', 'ATTACK',
+    'DEFENSE', 'DAMAGE', 'POWER', 'SPEED', 'MAGIC', 'POINT', 'POINTS', 'GOLD', 'COIN',
+    'COINS', 'SHOP', 'STORE', 'MENU', 'OPEN', 'CLOSE', 'LOGIN', 'LOGOUT', 'GAME',
+    'OVER', 'WIN', 'LOSE', 'KILL', 'DEAD', 'LIVE', 'LOVE', 'LIKE', 'GOOD', 'BAD',
+    'NICE', 'COOL', 'HOT', 'TOP', 'THE', 'AND', 'FOR', 'YOU', 'ARE', 'NOT', 'ALL',
+    'ONE', 'TWO', 'RED', 'BLUE', 'DARK', 'KING', 'LORD', 'HERO', 'GOD', 'MR', 'MS',
+    'DR', 'ST', 'JR', 'UGH', 'LGH', 'SFX', 'BGM', 'K', 'G', 'M', 'CM', 'MM', 'KM', 'KG',
+})
+_OCR_WEIRD_SYM_RE = re.compile(r'[%@#$^*|\\_=+<>]')
+_OCR_WEIRD_AFTER_HANGUL_RE = re.compile(r'(?<=[\uac00-\ud7a3])[%@#$^*|\\_=+<>]+')
+_OCR_WEIRD_BEFORE_HANGUL_RE = re.compile(r'[%@#$^*|\\_=+<>]+(?=[\uac00-\ud7a3])')
+_OCR_STRAY_LATIN_BETWEEN_HANGUL_RE = re.compile(r'(?<=[\uac00-\ud7a3])[A-Za-z](?=[\uac00-\ud7a3])')
+_OCR_STRAY_LATIN_AFTER_HANGUL_RE = re.compile(r'(?<=[\uac00-\ud7a3])[A-Za-z](?![A-Za-z0-9]|급)')
+_OCR_HANGUL_RE = re.compile(r'[\uac00-\ud7a3]')
+_OCR_ALNUM_OR_SCRIPT_RE = re.compile(r'[\uac00-\ud7a3\u3131-\u318e\u0e00-\u0e7f\u3040-\u30ff\u4e00-\u9fffA-Za-z0-9]')
+_OCR_LATIN_TOKEN_RE = re.compile(r'[A-Za-z]+')
+
+
+def clean_korean_ocr_text(text, lang='ko+en'):
+    """Remove single stray Latin/symbol OCR artifacts glued to Korean Hangul words
+    (e.g. '네가L...' -> '네가...', '우%!' -> '우!') without touching legitimate English
+    words or rank grades ('OK', 'VIP', 'B', 'S', 'NPC', 'ระดับ B', 'S급')."""
+    raw = str(text or '')
+    if not raw or 'ko' not in str(lang or '').lower():
+        return raw
+    cleaned_lines = []
+    for ln in raw.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        s = _OCR_WEIRD_AFTER_HANGUL_RE.sub('', ln)
+        s = _OCR_WEIRD_BEFORE_HANGUL_RE.sub('', s)
+        s = _OCR_STRAY_LATIN_BETWEEN_HANGUL_RE.sub('', s)
+        s = _OCR_STRAY_LATIN_AFTER_HANGUL_RE.sub('', s)
+        s = re.sub(r'[ \t]{2,}', ' ', s).strip()
+        cleaned_lines.append(s)
+    return '\n'.join(cleaned_lines).strip()
+
+
+def _is_valid_english_token(tok):
+    if not tok:
+        return False
+    up = tok.upper()
+    if up in _VALID_EN_OCR_WORDS:
+        return True
+    # Normal English word with lowercase letters (e.g. 'Hello', 'System', 'quest')
+    if len(tok) >= 3 and any(c.islower() for c in tok) and (tok.islower() or (tok[0].isupper() and tok[1:].islower())):
+        return bool(re.search(r'[aeiouyAEIOUY]', tok))
+    return False
+
+
+def is_suspicious_ocr(text, conf, lang='ko+en'):
+    """Detect low-confidence or corrupted OCR results that should trigger local multi-pass retry."""
+    try:
+        c = float(conf if conf is not None else 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    if c < OCR_LOW_CONF_THRESHOLD:
+        return True
+    raw = str(text or '').strip()
+    if not raw:
+        return True
+    if not _OCR_ALNUM_OR_SCRIPT_RE.search(raw):
+        return True
+    if 'ko' in str(lang or '').lower():
+        if _OCR_WEIRD_SYM_RE.search(raw):
+            return True
+        if _OCR_STRAY_LATIN_BETWEEN_HANGUL_RE.search(raw) or _OCR_STRAY_LATIN_AFTER_HANGUL_RE.search(raw):
+            return True
+        hangul_n = len(_OCR_HANGUL_RE.findall(raw))
+        lat_tokens = _OCR_LATIN_TOKEN_RE.findall(raw)
+        if hangul_n == 0 and lat_tokens:
+            if not all(_is_valid_english_token(t) for t in lat_tokens):
+                return True
+    return False
+
+
+def score_ocr_candidate(text, conf, lang='ko+en'):
+    """Score an OCR pass candidate: reward readable Hangul & confidence, penalize ASCII/symbol garbage."""
+    raw = str(text or '').strip()
+    try:
+        c = max(0.0, min(1.0, float(conf if conf is not None else 0.0)))
+    except (TypeError, ValueError):
+        c = 0.0
+    if not raw:
+        return -1.0
+    if not _OCR_ALNUM_OR_SCRIPT_RE.search(raw):
+        return c - 0.80
+    score = c
+    if 'ko' in str(lang or '').lower():
+        hangul_n = len(_OCR_HANGUL_RE.findall(raw))
+        weird_n = len(_OCR_WEIRD_SYM_RE.findall(raw))
+        glued_n = (
+            len(_OCR_STRAY_LATIN_BETWEEN_HANGUL_RE.findall(raw))
+            + len(_OCR_STRAY_LATIN_AFTER_HANGUL_RE.findall(raw))
+        )
+        if hangul_n > 0:
+            score += 0.35 + min(0.40, hangul_n * 0.04)
+        else:
+            lat_tokens = _OCR_LATIN_TOKEN_RE.findall(raw)
+            if lat_tokens and all(_is_valid_english_token(t) for t in lat_tokens):
+                score += 0.05
+            elif lat_tokens:
+                score -= 0.45
+        score -= weird_n * 0.28 + glued_n * 0.25
+    return score
+
+
+def _avg_line_conf(lines):
+    if not lines:
+        return 0.0
+    vals = []
+    for ln in lines:
+        sc = ln.get('score', 0.0) if isinstance(ln, dict) else getattr(ln, 'score', 0.0)
+        try:
+            vals.append(float(sc or 0.0))
+        except (TypeError, ValueError):
+            pass
+    return float(sum(vals) / len(vals)) if vals else 0.0
+
+
+def _ocr_upscale_padded(crop, scale=2.0, pad=16):
+    import cv2
+    arr = np.asarray(crop.convert('RGB'))
+    h, w = arr.shape[:2]
+    if h < 2 or w < 2:
+        return arr, 1.0, 0
+    eff_scale = min(float(scale), 2200.0 / max(1, max(w, h)))
+    eff_scale = max(1.0, eff_scale)
+    if eff_scale > 1.01:
+        arr = cv2.resize(arr, (max(2, int(round(w * eff_scale))), max(2, int(round(h * eff_scale)))), interpolation=cv2.INTER_CUBIC)
+    p = max(16, int(pad))
+    padded = cv2.copyMakeBorder(arr, p, p, p, p, cv2.BORDER_REPLICATE)
+    return padded, eff_scale, p
+
+
+def _ocr_pass_a_clahe_2x(crop, pad=16):
+    """Pass A: 2x INTER_CUBIC upscale + >=16px padding + mild CLAHE contrast."""
+    import cv2
+    padded, _, _ = _ocr_upscale_padded(crop, scale=2.0, pad=pad)
+    lab = cv2.cvtColor(padded, cv2.COLOR_RGB2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    rgb = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2RGB)
+    return Image.fromarray(rgb)
+
+
+def _ocr_pass_b_binarize_2x(crop, pad=16):
+    """Pass B: 2x upscale + >=16px padding + Otsu/Adaptive binarization to strip Outer Glow & thick edges."""
+    import cv2
+    padded, _, _ = _ocr_upscale_padded(crop, scale=2.0, pad=pad)
+    gray = cv2.cvtColor(padded, cv2.COLOR_RGB2GRAY)
+    gray_blur = cv2.GaussianBlur(gray, (3, 3), 0.6)
+    _, otsu = cv2.threshold(gray_blur, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    # Ensure dark text on bright background; invert if dark-background glowing text
+    border_ring = np.concatenate([otsu[0, :], otsu[-1, :], otsu[:, 0], otsu[:, -1]])
+    if float(np.mean(border_ring)) < 127.0:
+        otsu = 255 - otsu
+    # If Otsu left heavy dark blocks/glow (>60% dark), use Adaptive Gaussian Threshold
+    if float(np.mean(otsu < 128)) > 0.60:
+        src_g = (255 - gray_blur) if float(np.median(gray_blur)) < 120.0 else gray_blur
+        otsu = cv2.adaptiveThreshold(src_g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 12)
+    return Image.fromarray(cv2.cvtColor(otsu, cv2.COLOR_GRAY2RGB))
+
+
+def _ocr_pass_c_small_rotate(crop, angle_deg, pad=16):
+    """Pass C: 2x upscale + >=16px padding + slight deskew rotation (-8° / +8°)."""
+    import cv2
+    padded, _, _ = _ocr_upscale_padded(crop, scale=2.0, pad=pad)
+    h, w = padded.shape[:2]
+    M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(angle_deg), 1.0)
+    rot = cv2.warpAffine(padded, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return Image.fromarray(rot)
 
 
 def _is_system_text_region(tile, box):
@@ -1915,6 +2113,13 @@ class LocalPipeline:
             b.detected_frame_type=ft_det
             if b.detected_frame_type:b.frame_type=b.detected_frame_type
             _apply_trailing_ellipsis(image, b)
+            avg_c = _avg_line_conf(b.lines) if b.lines else float(b.score or 0.0)
+            b.ocr_conf = round(avg_c, 4)
+            if is_suspicious_ocr(b.text, avg_c, self.lang):
+                self._refine_suspicious_bubble(image, b)
+            else:
+                b.text = clean_korean_ocr_text(b.text, self.lang)
+                b.ocr_low_conf = False
         if self.retry:
             for i, b in enumerate(bubbles):
                 self.check()
@@ -2041,6 +2246,13 @@ class LocalPipeline:
             auto_tilt(bubble,image.size)
             order_tilted_bubble(bubble)
             _apply_trailing_ellipsis(image, bubble)
+            avg_c = _avg_line_conf(bubble.lines) if bubble.lines else float(bubble.score or 0.0)
+            bubble.ocr_conf = round(avg_c, 4)
+            if is_suspicious_ocr(bubble.text, avg_c, self.lang):
+                self._refine_suspicious_bubble(image, bubble)
+            else:
+                bubble.text = clean_korean_ocr_text(bubble.text, self.lang)
+                bubble.ocr_low_conf = False
             bubbles.append(bubble)
             self.on_partial(copy.deepcopy(bubbles))
             if self.retry and (bubble.score < REVIEW_THRESHOLD or not bubble.text):
@@ -2051,6 +2263,167 @@ class LocalPipeline:
                     bubble.text, bubble.score, bubble.engine = c['text'],c['score'],c['engine']
             self.on_progress(.25+.74*(i+1)/len(unique))
         return bubbles
+
+    def _eval_crop_pass(self, eng, img, tag, check_ellipsis=False):
+        try:
+            ls = order_lines(self.read(eng, img, tag))
+        except Cancelled:
+            raise
+        except Exception as exc:
+            self.log(f'{eng.name} อ่านกรอบซ้ำไม่สำเร็จ: {exc}')
+            return None
+        if ls and check_ellipsis:
+            last = ls[-1]
+            if _has_trailing_ellipsis(img, [0, 0, img.width, img.height], last.box, last.text, last.quad):
+                last.text = one_line(last.text) + '...'
+        raw_txt = join_lines([l.text for l in ls])
+        clean_txt = clean_korean_ocr_text(raw_txt, self.lang)
+        avg_c = _avg_line_conf(ls)
+        return {
+            'lines': ls,
+            'raw_text': raw_txt,
+            'text': clean_txt,
+            'score': avg_c,
+            'min_score': min((l.score for l in ls), default=0.0),
+            'quality': score_ocr_candidate(clean_txt, avg_c, self.lang),
+            'engine': eng.name + '/' + tag,
+            'tag': tag,
+        }
+
+    def _refine_suspicious_bubble(self, image, bubble):
+        """Run local multi-pass retry ONLY for suspicious/low-conf bubbles; keep winner if strictly better."""
+        init_raw = str(bubble.text or '')
+        init_clean = clean_korean_ocr_text(init_raw, self.lang)
+        init_conf = float(bubble.ocr_conf or bubble.score or 0.0)
+        init_q = score_ocr_candidate(init_clean, init_conf, self.lang)
+        rot_deg = bubble_rotation_deg(bubble)
+        has_user_rot = abs(rot_deg) > 0.5
+        try:
+            crop, _ = ocr_crop(image, bubble, pad=16)
+        except Exception:
+            bubble.text = init_clean
+            bubble.ocr_low_conf = bool(is_suspicious_ocr(init_clean, init_conf, self.lang) or init_conf < OCR_LOW_CONF_THRESHOLD)
+            return
+        if min(crop.size) < 4:
+            bubble.text = init_clean
+            bubble.ocr_low_conf = bool(is_suspicious_ocr(init_clean, init_conf, self.lang) or init_conf < OCR_LOW_CONF_THRESHOLD)
+            return
+
+        eng = next(self.iter_engines(), None)
+        if eng is None:
+            bubble.text = init_clean
+            bubble.ocr_low_conf = bool(is_suspicious_ocr(init_clean, init_conf, self.lang) or init_conf < OCR_LOW_CONF_THRESHOLD)
+            return
+
+        best = {'text': init_clean, 'score': init_conf, 'quality': init_q, 'engine': bubble.engine}
+        passes = [
+            ('retry-2x-clahe', _ocr_pass_a_clahe_2x(crop, pad=16), True),
+            ('retry-2x-binarize', _ocr_pass_b_binarize_2x(crop, pad=16), False),
+        ]
+        if has_user_rot:
+            passes.insert(0, ('oriented-0deg', crop, True))
+        dg = deglow_crop(crop)
+        if dg is not None:
+            passes.append(('deglow-crop-v2', dg[0], False))
+
+        for tag, img_v, chk_el in passes:
+            res = self._eval_crop_pass(eng, img_v, tag, check_ellipsis=chk_el)
+            if res and res['text'] and res['quality'] > best['quality'] + 0.01:
+                best = res
+
+        # Pass C: only if frame has NO user rotation and result is still suspicious
+        if not has_user_rot and is_suspicious_ocr(best['text'], best['score'], self.lang):
+            for ang, tag in ((-8.0, 'retry-rot-m8'), (8.0, 'retry-rot-p8')):
+                res = self._eval_crop_pass(eng, _ocr_pass_c_small_rotate(crop, ang, pad=16), tag, check_ellipsis=False)
+                if res and res['text'] and res['quality'] > best['quality'] + 0.01:
+                    best = res
+
+        bubble.text = best['text']
+        bubble.score = round(float(best['score']), 4)
+        bubble.ocr_conf = round(float(best['score']), 4)
+        if best.get('engine'):
+            bubble.engine = best['engine']
+        bubble.ocr_low_conf = bool(
+            is_suspicious_ocr(bubble.text, bubble.ocr_conf, self.lang)
+            or bubble.ocr_conf < OCR_LOW_CONF_THRESHOLD
+        )
+
+    def ocr_bubble_smart(self, image, bubble):
+        """Single-bubble oriented deskew OCR + conditional Local Multi-Pass Retry + Korean sanity cleanup."""
+        rot_deg = bubble_rotation_deg(bubble)
+        has_user_rot = abs(rot_deg) > 0.5
+        crop, to_page = ocr_crop(image, bubble, pad=16)
+        if min(crop.size) < 2:
+            bubble.text = ''
+            bubble.score = 0.0
+            bubble.ocr_conf = 0.0
+            bubble.ocr_low_conf = True
+            bubble.candidates = []
+            return '', 0.0, True
+
+        eng = next(self.iter_engines(), None)
+        if eng is None:
+            return '', 0.0, True
+
+        base_tag = 'oriented-0deg' if has_user_rot else 'original-crop'
+        first = self._eval_crop_pass(eng, crop, base_tag, check_ellipsis=True)
+        if first is None:
+            first = {'lines': [], 'raw_text': '', 'text': '', 'score': 0.0, 'quality': -1.0, 'engine': eng.name + '/' + base_tag}
+
+        tried = [first]
+        best = first
+        need_retry = is_suspicious_ocr(first['raw_text'], first['score'], self.lang)
+
+        if need_retry:
+            passes = [
+                ('retry-2x-clahe', _ocr_pass_a_clahe_2x(crop, pad=16), True),
+                ('retry-2x-binarize', _ocr_pass_b_binarize_2x(crop, pad=16), False),
+            ]
+            dg = deglow_crop(crop)
+            if dg is not None:
+                passes.append(('deglow-crop-v2', dg[0], False))
+            for tag, img_v, chk_el in passes:
+                res = self._eval_crop_pass(eng, img_v, tag, check_ellipsis=chk_el)
+                if res is not None:
+                    tried.append(res)
+                    if res['quality'] > best['quality'] + 0.01:
+                        best = res
+
+            if not has_user_rot and is_suspicious_ocr(best['text'], best['score'], self.lang):
+                for ang, tag in ((-8.0, 'retry-rot-m8'), (8.0, 'retry-rot-p8')):
+                    res = self._eval_crop_pass(eng, _ocr_pass_c_small_rotate(crop, ang, pad=16), tag, check_ellipsis=False)
+                    if res is not None:
+                        tried.append(res)
+                        if res['quality'] > best['quality'] + 0.01:
+                            best = res
+
+        # Map winning lines back to page coordinates when from base pass
+        if best is first and first.get('lines'):
+            mapped = []
+            for ln in first['lines']:
+                ln_copy = copy.deepcopy(ln)
+                move_line(ln_copy, to_page)
+                mapped.append(asdict(ln_copy))
+            bubble.lines = mapped
+
+        seen = set()
+        cands = []
+        for item in sorted(tried, key=lambda r: r['quality'], reverse=True):
+            t_val = item['text']
+            if t_val and t_val not in seen:
+                seen.add(t_val)
+                cands.append({'text': t_val, 'score': round(float(item['score']), 4), 'engine': item['engine']})
+
+        bubble.text = best['text']
+        bubble.score = round(float(best['score']), 4)
+        bubble.ocr_conf = round(float(best['score']), 4)
+        bubble.engine = best['engine']
+        bubble.candidates = cands
+        bubble.ocr_low_conf = bool(
+            is_suspicious_ocr(bubble.text, bubble.ocr_conf, self.lang)
+            or bubble.ocr_conf < OCR_LOW_CONF_THRESHOLD
+        )
+        return bubble.text, bubble.ocr_conf, bubble.ocr_low_conf
 
     def candidates(self, image, bubble):
         crop,_ = ocr_crop(image,bubble,pad=10)
@@ -2077,7 +2450,7 @@ class LocalPipeline:
                     last = ls[-1]
                     if _has_trailing_ellipsis(img, [0, 0, img.width, img.height], last.box, last.text, last.quad):
                         last.text = one_line(last.text) + '...'
-                text = join_lines([l.text for l in ls])
+                text = clean_korean_ocr_text(join_lines([l.text for l in ls]), self.lang)
                 if text and text not in seen:
                     seen.add(text)
                     candidates.append({'text': text, 'score': min(l.score for l in ls),

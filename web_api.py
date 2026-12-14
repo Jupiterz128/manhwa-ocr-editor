@@ -388,6 +388,8 @@ def _bubble_to_dict(b):
         'detected_frame_type': b.detected_frame_type,
         'manual_font': b.manual_font,
         'visual_center': b.visual_center,
+        'ocr_conf': float(getattr(b, 'ocr_conf', 0.0) or 0.0),
+        'ocr_low_conf': bool(getattr(b, 'ocr_low_conf', False)),
     }
 
 
@@ -1211,6 +1213,9 @@ def summary(page):
                 'frame_type': b.frame_type,
                 'text_layer': _normalize_summary_text_layer(b, _nb, width, height),
                 'font_choice': b.font_choice,
+                'custom_rotation': b.custom_rotation,
+                'ocr_conf': float(getattr(b, 'ocr_conf', 0.0) or 0.0),
+                'ocr_low_conf': bool(getattr(b, 'ocr_low_conf', False)),
                 'visual_center': _cached_bubble_visual_center(page, b, img_sig=clean_sig),
             }
             for b in bubbles
@@ -3119,6 +3124,19 @@ def text_update(im, page, b, d, font_preset=None):
     for k in ('text', 'translation', 'frame_type', 'font_choice'):
         if k in d:
             setattr(b, k, d[k])
+    if 'ocr_low_conf' in d:
+        b.ocr_low_conf = bool(d['ocr_low_conf'])
+    elif 'text' in d or 'translation' in d:
+        b.ocr_low_conf = False
+    if 'rotation' in d:
+        raw_rot = d.get('rotation')
+        if raw_rot is None or raw_rot == '':
+            b.custom_rotation = None
+        else:
+            rot_val = float(raw_rot)
+            if not math.isfinite(rot_val) or not -180 <= rot_val <= 180:
+                raise ValueError('องศาการหมุนไม่ถูกต้อง')
+            b.custom_rotation = round(rot_val, 2) if abs(rot_val) >= 0.05 else 0.0
     font_synced = False
     manual_font_set = 'font_choice' in d
     if 'frame_type' in d:
@@ -3287,7 +3305,10 @@ def text_update(im, page, b, d, font_preset=None):
     x, y, r, bt = rect
     if not all(map(math.isfinite, rect)) or r <= x or bt <= y:
         raise ValueError('ขนาดกรอบไม่ถูกต้อง')
-    angle = float(d.get('rotation', layer.get('rotation', 0)))
+    default_angle = layer.get('rotation')
+    if default_angle is None and b.custom_rotation is not None:
+        default_angle = b.custom_rotation
+    angle = float(d.get('rotation', default_angle or 0))
     size = float(d.get('font_size', layer['font_size']))
     align = d.get('alignment', layer.get('alignment', 'center'))
     if not -180 <= angle <= 180 or not 6 <= size <= 1000 or align not in ('left', 'center', 'right'):
@@ -3422,24 +3443,21 @@ def _filter_ocr_bubbles(bubbles):
     return [b for b in bubbles if (b.text or '').strip() and float(getattr(b, 'score', 0) or 0) > 0]
 
 
-def _ocr_single_bubble_rapid(im, b, lang='ko+en'):
-    """Delegate single-bubble RapidOCR to manhwa_ocr.LocalPipeline.candidates."""
+def _ocr_single_bubble_rapid(im, b, lang='ko+en', rotation=None):
+    """Run oriented deskew + local multi-pass RapidOCR on a single bubble."""
+    if rotation is not None and rotation != '':
+        try:
+            rot_val = float(rotation)
+            if math.isfinite(rot_val) and -180 <= rot_val <= 180:
+                b.custom_rotation = round(rot_val, 2) if abs(rot_val) >= 0.05 else 0.0
+                if isinstance(b.text_layer, dict) and b.text_layer:
+                    b.text_layer['rotation'] = b.custom_rotation
+                    b.text_layer['custom_rotation'] = b.custom_rotation
+        except (TypeError, ValueError):
+            pass
     pipe = reader(lang=lang, engine='rapid', neural=False, type_scan=False)
-    probe = copy.copy(b)
-    probe.text = ''
-    candidates = pipe.candidates(im, probe)
-    if not candidates:
-        b.text = ''
-        b.score = 0.0
-        b.engine = 'RapidOCR (PP-OCRv5)'
-        b.candidates = []
-        return '', 0.0
-    best = max(candidates, key=lambda c: float(c.get('score', 0) or 0))
-    b.text = best['text']
-    b.score = float(best.get('score', 0) or 0)
-    b.engine = best.get('engine', 'RapidOCR (PP-OCRv5)')
-    b.candidates = candidates
-    return b.text, b.score
+    txt, conf, _low = pipe.ocr_bubble_smart(im, b)
+    return txt, conf
 
 
 def _make_verifier(reg):
@@ -4047,7 +4065,8 @@ def import_txt(key: str, d: dict):
                     b.custom_size = 0
                     b.custom_width = 0
                     b.text_offset = []
-                    b.custom_rotation = None
+                    if b.custom_rotation is None or abs(float(b.custom_rotation)) < 0.5:
+                        b.custom_rotation = None
                 try:
                     text_update(im, p, b, {'translation': b.translation}, font_preset=active_preset)
                     if was_manual_font and b.text_layer:
@@ -5221,6 +5240,14 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'add_bubble':
             box = _clip_bubble_box(d.get('box'), size_im)
             default_font = _preset_font_choice_fast(active_preset, 'normal')
+            init_rot = None
+            if d.get('rotation') is not None and d.get('rotation') != '':
+                try:
+                    rv = float(d['rotation'])
+                    if math.isfinite(rv) and -180 <= rv <= 180:
+                        init_rot = round(rv, 2)
+                except (TypeError, ValueError):
+                    pass
             new_b = core.Bubble(
                 box=box,
                 text='',
@@ -5230,10 +5257,13 @@ def action(key: str, n: int, action: str, d: dict):
                 engine='manual',
                 frame_type='normal',
                 font_choice=default_font,
+                custom_rotation=init_rot,
+                ocr_conf=0.0,
+                ocr_low_conf=False,
             )
             p.bubbles.append(new_b)
             extra_out['id'] = new_b.id
-            note = 'เพิ่มกรอบใหม่แล้ว — ย้าย/ปรับขนาดได้ด้วย V หรือกด RapidOCR ช่องนี้'
+            note = 'เพิ่มกรอบใหม่แล้ว — ย้าย/หมุน/ปรับขนาดได้ด้วย V หรือกด RapidOCR ช่องนี้'
         elif action == 'delete_bubble' and b:
             p.bubbles = [v for v in p.bubbles if v.id != b.id]
             p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') != b.id]
@@ -5243,9 +5273,11 @@ def action(key: str, n: int, action: str, d: dict):
             note = 'ลบกรอบแล้ว'
         elif action == 'ocr_bubble' and b:
             lang = d.get('lang', 'ko+en')
-            txt, sc = _ocr_single_bubble_rapid(get_im(), b, lang=lang)
+            txt, sc = _ocr_single_bubble_rapid(get_im(), b, lang=lang, rotation=d.get('rotation'))
             extra_out['text'] = txt
             extra_out['score'] = sc
+            extra_out['ocr_conf'] = b.ocr_conf
+            extra_out['ocr_low_conf'] = b.ocr_low_conf
             note = f'RapidOCR ช่องนี้สำเร็จ ({round(sc * 100)}%)' if txt else 'RapidOCR ไม่พบข้อความในกรอบนี้'
         elif action == 'fx' and b and b.translation:
             im_fx = get_im()

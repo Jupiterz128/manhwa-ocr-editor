@@ -474,6 +474,28 @@ $('presetSelect').onchange=()=>run(async()=>{
 function isTextTransform(b){
  return !maskEdit && (view==='thai'||compareOriginal) && !!(b&&b.translation&&b.translation.trim())
 }
+function bubbleRotation(b){
+ if(!b)return 0;
+ const l=b.text_layer||{};
+ if(isTextTransform(b)&&typeof l.rotation==='number'&&Number.isFinite(l.rotation))return l.rotation;
+ if(typeof b.custom_rotation==='number'&&Number.isFinite(b.custom_rotation))return b.custom_rotation;
+ if(typeof l.rotation==='number'&&Number.isFinite(l.rotation))return l.rotation;
+ return 0;
+}
+function setBubbleRotationLocal(b,rot){
+ if(!b)return;
+ const v=Number.isFinite(Number(rot))?Number(rot):0;
+ b.custom_rotation=v;
+ if(b.text_layer&&Object.keys(b.text_layer).length){
+  b.text_layer.rotation=v;
+  b.text_layer.custom_rotation=v;
+ }
+}
+function ocrLowConfTooltip(b){
+ const raw=typeof b?.ocr_conf==='number'&&Number.isFinite(b.ocr_conf)?b.ocr_conf:(Number(b?.score)||0);
+ const pct=Math.round(Math.max(0,Math.min(1,raw))*100);
+ return `OCR ความมั่นใจต่ำ (${pct}%) — แนะนำตรวจคำ`;
+}
 async function project(k,title){
  cancelEyedropper();
  exitGradDragPicker(false);
@@ -786,7 +808,14 @@ function updateSidebarBubbleRow(b,idxHint=-1){
  let fxTag=mainBtn.querySelector('.fx-tag');
  if(hasFx&&!fxTag){fxTag=el('span','fx');fxTag.className='fx-tag';mainBtn.append(fxTag)}
  else if(!hasFx&&fxTag){fxTag.remove()}
- mainBtn.title=code+'  '+txt+' · '+(FRAME_SHORT[b.frame_type||'normal']||b.frame_type||'normal')+' ('+st.label+') · Ctrl+คลิกเพื่อเลือกหลายกรอบ';
+ const lowOcr=!!b.ocr_low_conf;
+ let warnDot=mainBtn.querySelector('.ocr-warn-dot');
+ if(lowOcr){
+  const tip=ocrLowConfTooltip(b);
+  if(!warnDot){warnDot=el('i');warnDot.className='ocr-warn-dot';warnDot.setAttribute('aria-label',tip);mainBtn.insertBefore(warnDot,pill||null)}
+  if(warnDot.title!==tip){warnDot.title=tip;warnDot.setAttribute('aria-label',tip)}
+ }else if(warnDot){warnDot.remove()}
+ mainBtn.title=code+'  '+txt+' · '+(FRAME_SHORT[b.frame_type||'normal']||b.frame_type||'normal')+' ('+st.label+')'+(lowOcr?' · '+ocrLowConfTooltip(b):'')+' · Ctrl+คลิกเพื่อเลือกหลายกรอบ';
  const eye=line.querySelector('.eye');
  if(eye){
   const eyeTxt=l.hidden?'○':'◉';
@@ -816,9 +845,16 @@ function sidebar(){
   let tagId=el('span',code);tagId.className='bid-tag';
   let tagTxt=el('span',txt);tagTxt.className='layer-txt';
   let pill=el('span',isSel?'เลือกอยู่':st.pill);pill.className='st-pill '+(isSel?'st-selected':st.cls);
-  c.append(dot,tagId,tagTxt,pill);
+  c.append(dot,tagId,tagTxt);
+  const lowOcr=!!b.ocr_low_conf;
+  if(lowOcr){
+   const tip=ocrLowConfTooltip(b);
+   let warnDot=el('i');warnDot.className='ocr-warn-dot';warnDot.title=tip;warnDot.setAttribute('aria-label',tip);
+   c.append(warnDot);
+  }
+  c.append(pill);
   if(hasFx){let fx=el('span','fx');fx.className='fx-tag';c.append(fx)}
-  c.title=code+'  '+txt+' · '+(FRAME_SHORT[b.frame_type||'normal']||b.frame_type||'normal')+' ('+st.label+') · Ctrl+คลิกเพื่อเลือกหลายกรอบ';
+  c.title=code+'  '+txt+' · '+(FRAME_SHORT[b.frame_type||'normal']||b.frame_type||'normal')+' ('+st.label+')'+(lowOcr?' · '+ocrLowConfTooltip(b):'')+' · Ctrl+คลิกเพื่อเลือกหลายกรอบ';
   let eye=btn(l.hidden?'○':'◉',async()=>{await selectBubble(b.id);queueEdit({hidden:!l.hidden});await flush()});eye.className='eye';eye.title=l.hidden?'แสดงข้อความ':'ซ่อนข้อความ';
   let del=btn('🗑',()=>deleteBubbleById(b.id));del.className='del';del.title='ลบกรอบนี้ (Del)';
   line.append(c,eye,del);$('layers').append(line)
@@ -2233,6 +2269,7 @@ async function openTypeEditorForBubble(bid,opts={}){
   const nextVal=ta.value;
   curB.translation=nextVal;
   curB.text_layer.text=nextVal;
+  curB.ocr_low_conf=false;
   if(Array.isArray(curB.text_layer.color_spans)&&curB.text_layer.color_spans.length){
    curB.text_layer.color_spans=remapColorSpans(curB.text_layer.color_spans,prevRaw,nextVal);
    syncClearColorSpansUi(curB.text_layer);
@@ -3701,7 +3738,7 @@ function captureTransform(b){
   has_text:!!(b.translation&&b.translation.trim()&&(l.box||l.editor_box)),
   editor_box:(l.box||l.editor_box)?bounds(b):null,
   font_size:l.font_size??null,
-  rotation:l.rotation??0,
+  rotation:bubbleRotation(b),
   wrapped:l.text??null
  }
 }
@@ -4060,6 +4097,9 @@ async function applyTransformSnap(snap,toastMsg){
   if(snap.wrapped!=null)target.text_layer.text=snap.wrapped;
   Object.assign(payload,{box:[...snap.editor_box],font_size:target.text_layer.font_size,rotation:target.text_layer.rotation});
   if(snap.wrapped!=null)payload.wrapped=snap.wrapped
+ }else if(typeof snap.rotation==='number'){
+  setBubbleRotationLocal(target,snap.rotation);
+  payload.rotation=snap.rotation;
  }
  const res=await api(key+'/page/'+n+'/edit',payload);
  pages[n]=res.page;
@@ -5103,7 +5143,7 @@ function applyLiveBubbleNodeStyle(node,b){
  if(!node||!b)return;
  const l=b.text_layer||{}, textMode=isTextTransform(b);
  const rect=textMode?bounds(b):b.box,[x,y,r,bt]=rect;
- const rotDeg=textMode?(l.rotation||0):0;
+ const rotDeg=bubbleRotation(b);
  const wantFont=b.font_choice||'';
  const fontReady=isFontReady(wantFont);
  const keepPrevFont=!fontReady&&!!node.style.fontFamily;
@@ -5163,11 +5203,11 @@ function updateCoordInfo(){
  const selCount=getSelectedIds().length;
  let l=b.text_layer||{}, textMode=isTextTransform(b);
  let rect=textMode?bounds(b):b.box,[x,y,r,bt]=rect;
- let rot=Math.round((l.rotation||0)*10)/10;
+ let rot=Math.round(bubbleRotation(b)*10)/10;
  const prefix=selCount>1?`เลือกพร้อมกัน ${selCount} กรอบ · `:'';
  const nextText=prefix+(textMode
   ? `พิกัด ${Math.round(x)}, ${Math.round(y)} · ขนาด ${Math.round(r-x)}×${Math.round(bt-y)} · ฟอนต์ ${Math.round(l.font_size||24)} px`+(rot?` · หมุน ${rot}°`:'')
-  : `กรอบ ${Math.round(x)}, ${Math.round(y)} · ${Math.round(r-x)}×${Math.round(bt-y)} px`);
+  : `กรอบ ${Math.round(x)}, ${Math.round(y)} · ${Math.round(r-x)}×${Math.round(bt-y)} px`+(rot?` · หมุน ${rot}°`:''));
  if(node.textContent!==nextText)node.textContent=nextText;
 }
 function attachSelectionHandles(div,b){
@@ -5175,13 +5215,13 @@ function attachSelectionHandles(div,b){
  for(const [handle,hx,hy] of [['nw',0,0],['n',50,0],['ne',100,0],['e',100,50],['se',100,100],['s',50,100],['sw',0,100],['w',0,50]]){
   let a=el('i');a.className='handle';a.dataset.handle=handle;Object.assign(a.style,{left:hx+'%',top:hy+'%',cursor:handle+'-resize'});div.append(a)
  }
- if(isTextTransform(b)){
+ if(b){
   for(const [corner,shortCorner] of [['nw','tl'],['ne','tr'],['se','br'],['sw','bl']]){
    let rz=el('i');
    rz.className='rot-zone';
    rz.dataset.rot=corner;
    rz.dataset.corner=shortCorner;
-   rz.title='ลากเพื่อหมุนข้อความ (กด Shift ค้างเพื่อล็อกทีละ 15° · ดับเบิลคลิกเพื่อรีเซ็ต 0°)';
+   rz.title=isTextTransform(b)?'ลากเพื่อหมุนข้อความ (กด Shift ค้างเพื่อล็อกทีละ 15° · ดับเบิลคลิกเพื่อรีเซ็ต 0°)':'ลากเพื่อหมุนกรอบ (กด Shift ค้างเพื่อล็อกทีละ 15° · ดับเบิลคลิกเพื่อรีเซ็ต 0°)';
    let guide=el('i');
    guide.className='rot-guide';
    guide.setAttribute('aria-hidden','true');
@@ -5214,7 +5254,7 @@ function updateRotNearProximity(clientX,clientY){
   return;
  }
  const b=bubble();
- if(!b||!isTextTransform(b)){clearRotNear();return}
+ if(!b){clearRotNear();return}
  const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
  if(!node){clearRotNear();return}
  const r=node.getBoundingClientRect();
@@ -5260,21 +5300,21 @@ function hideRotBadge(){
 function resetBubbleRotationToZero(){
  if(!move||maskEdit||cropMode)return false;
  const b=bubble();
- if(!b||!isTextTransform(b))return false;
- const curRot=layer().rotation||0;
+ if(!b)return false;
+ const curRot=bubbleRotation(b);
  if(curRot===0){
-  info('องศาข้อความเป็น 0° อยู่แล้ว');
+  info('องศากรอบเป็น 0° อยู่แล้ว');
   return true;
  }
  const before=captureTransform(b);
- layer().rotation=0;
+ setBubbleRotationLocal(b,0);
  if($('rotation'))$('rotation').value=0;
  applyLiveBubbleStyle();
  scheduleTextBar();
- pushTransformHistory(before,captureTransform(b),'รีเซ็ตองศาข้อความ');
- queueEdit({box:bounds(b),rotation:0});
+ pushTransformHistory(before,captureTransform(b),'รีเซ็ตองศากรอบ');
+ queueEdit(isTextTransform(b)?{box:bounds(b),rotation:0}:{rotation:0});
  run(flush);
- info('รีเซ็ตองศาข้อความเป็น 0° แล้ว');
+ info('รีเซ็ตองศากรอบเป็น 0° แล้ว');
  return true;
 }
 function syncSelectionHandlesOnly(){
@@ -5321,7 +5361,7 @@ function syncOverlayModeState(){
   const textMode=isTextTransform(b);
   const rect=textMode?bounds(b):b.box;
   const [x,y,r,bt]=rect;
-  const rotDeg=textMode?(l.rotation||0):0;
+  const rotDeg=bubbleRotation(b);
   div.classList.toggle('view-thai',showText);
   div.classList.remove('mask-active','mask-dim');
   if(maskEdit)div.classList.add((!maskFreehand&&b.id===id)?'mask-active':'mask-dim');
@@ -5364,7 +5404,7 @@ function createBubbleElement(b,idx,showText,isGhost=false){
  if(maskEdit&&!isGhost)div.classList.add((!maskFreehand&&b.id===id)?'mask-active':'mask-dim');
  div.dataset.id=b.id;
  div.dataset.textRendered=showText?'1':'0';
- const rotDeg=textMode?(l.rotation||0):0;
+ const rotDeg=bubbleRotation(b);
  Object.assign(div.style,{
   left:x*zoom+'px',top:y*zoom+'px',width:Math.max(2,(r-x)*zoom)+'px',height:Math.max(2,(bt-y)*zoom)+'px',
   fontSize:(l.font_size||24)*zoom+'px',fontFamily:family(b.font_choice),textAlign:l.alignment||'center',
@@ -5432,6 +5472,7 @@ function mountInspectorOnce(){
   const hadBox=!!(b.text_layer.editor_box||b.text_layer.box);
   b.translation=nextVal;
   b.text_layer.text=nextVal;
+  b.ocr_low_conf=false;
   if(Array.isArray(b.text_layer.color_spans)&&b.text_layer.color_spans.length){
    b.text_layer.color_spans=remapColorSpans(b.text_layer.color_spans,prevRaw,nextVal);
    syncClearColorSpansUi(b.text_layer);
@@ -5478,7 +5519,7 @@ function mountInspectorOnce(){
   });
  });
  $('clearColorSpansBtn').onclick=()=>clearBubbleColorSpans();
- $('source').oninput=()=>{const b=bubble();if(!b)return;b.text=$('source').value;queueEdit({text:b.text});if(!updateSidebarBubbleRow(b))sidebar()};
+ $('source').oninput=()=>{const b=bubble();if(!b)return;b.text=$('source').value;b.ocr_low_conf=false;queueEdit({text:b.text,ocr_low_conf:false});if(!updateSidebarBubbleRow(b))sidebar()};
  $('pageFont').onclick=()=>run(async()=>{
   const font=$('font').value;
   await flush();
@@ -5552,15 +5593,14 @@ function mountInspectorOnce(){
    const before=captureGroupProps(targets);
    const items=[];
    for(const item of targets){
-    if(!item.text_layer)item.text_layer={};
-    item.text_layer.rotation=v;
-    items.push({id:item.id,box:bounds(item),rotation:v});
+    setBubbleRotationLocal(item,v);
+    items.push(isTextTransform(item)?{id:item.id,box:bounds(item),rotation:v}:{id:item.id,rotation:v});
    }
-   pushHistoryEntry(before,captureGroupProps(targets),'การหมุนข้อความ ('+targets.length+' กรอบ)');
+   pushHistoryEntry(before,captureGroupProps(targets),'การหมุนกรอบ ('+targets.length+' กรอบ)');
    queueBatchEdit(items);run(flush);applyLiveBubblesStyle(targets);scheduleTextBar();
    return;
   }
-  let before=captureTransform(b);layer().rotation=v;pushTransformHistory(before,captureTransform(b),'การหมุนข้อความ');queueEdit({box:bounds(b),rotation:v});run(flush);applyLiveBubbleStyle();scheduleTextBar()
+  let before=captureTransform(b);setBubbleRotationLocal(b,v);pushTransformHistory(before,captureTransform(b),'การหมุนกรอบ');queueEdit(isTextTransform(b)?{box:bounds(b),rotation:v}:{rotation:v});run(flush);applyLiveBubbleStyle();scheduleTextBar()
  };
  $('size').onmousedown=()=>{markPreserveInlineSel(10000)};
  $('size').onpointerdown=()=>{
@@ -6027,7 +6067,7 @@ function inspect(){
  $('score').className=selCount>1?'multi-count-pill':(pct<90?'score-low':'score-ok');
  $('frame').value=ft;
  setFontSelectValue($('font'),b.font_choice||fonts[0]||'');
- $('source').value=b.text;$('thai').value=b.translation;syncClearColorSpansUi(l);$('ink').value=rgb(l.color);$('rotation').value=l.rotation||0;$('align').value=l.alignment||'center';syncSizeControls(l.font_size||24,{skipActiveNum:true,skipActiveTb:true});
+ $('source').value=b.text;$('thai').value=b.translation;syncClearColorSpansUi(l);$('ink').value=rgb(l.color);$('rotation').value=bubbleRotation(b);$('align').value=l.alignment||'center';syncSizeControls(l.font_size||24,{skipActiveNum:true,skipActiveTb:true});
  updateCoordInfo();
  $('stroke').checked=!!s.enabled;
  syncInspectorStrokeUi(s);
@@ -9800,7 +9840,7 @@ function applyFastBubbleTranslate(node,b,x,y,syncObj){
  if(syncObj&&typeof syncObj.dragBaseX==='number'){
   const dxPx=(x-syncObj.dragBaseX)*zoom;
   const dyPx=(y-syncObj.dragBaseY)*zoom;
-  const rotDeg=isTextTransform(b)?((b.text_layer||{}).rotation||0):0;
+  const rotDeg=bubbleRotation(b);
   node.style.transform=Math.abs(rotDeg)>=0.01
    ? ('translate3d('+dxPx.toFixed(2)+'px,'+dyPx.toFixed(2)+'px,0) rotate('+rotDeg+'deg)')
    : ('translate3d('+dxPx.toFixed(2)+'px,'+dyPx.toFixed(2)+'px,0)');
@@ -9816,7 +9856,7 @@ function commitDragTranslate(d){
   node.classList.remove('is-dragging');
   const l=b.text_layer||{}, textMode=isTextTransform(b);
   const rect=textMode?bounds(b):b.box;
-  const rotDeg=textMode?(l.rotation||0):0;
+  const rotDeg=bubbleRotation(b);
   node.style.left=(rect[0]*zoom)+'px';
   node.style.top=(rect[1]*zoom)+'px';
   node.style.transform=Math.abs(rotDeg)>=0.01?('rotate('+rotDeg+'deg)'):'';
@@ -10172,12 +10212,13 @@ $('viewport').onpointerdown=e=>{
   }
   if(tid!==id){setSingleSelection(tid);syncSelectionVisuals([tid])}
   let b=bubble(), before=captureTransform(b);
-  if(!handleEl&&rotEl&&isTextTransform(b)){
-   let rect=bounds(b), cx=(rect[0]+rect[2])/2, cy=(rect[1]+rect[3])/2;
+  if(!handleEl&&rotEl&&b){
+   const textMode=isTextTransform(b);
+   let rect=textMode?bounds(b):b.box, cx=(rect[0]+rect[2])/2, cy=(rect[1]+rect[3])/2;
    let startAngle=Math.atan2(p[1]-cy,p[0]-cx)*180/Math.PI;
-   const baseRot=layer().rotation||0;
+   const baseRot=bubbleRotation(b);
    const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
-   drag={kind:'rotate',cx,cy,startAngle,baseRot,lastRot:baseRot,moved:false,before,node,rotEl};
+   drag={kind:'rotate',cx,cy,startAngle,baseRot,lastRot:baseRot,moved:false,before,node,rotEl,textMode};
    node?.classList.add('rotating');
    rotEl.classList.add('active-rot');
    $('viewport').setPointerCapture(e.pointerId);return
@@ -10472,7 +10513,7 @@ $('viewport').onpointermove=e=>{
   if(rot===-180)rot=180;
   if(Object.is(rot,-0))rot=0;
   if(rot!==drag.lastRot||Math.abs(delta)>=0.5)drag.moved=true;
-  layer().rotation=rot;
+  setBubbleRotationLocal(bubble(),rot);
   if($('rotation'))$('rotation').value=rot;
   if(drag.node&&rot!==drag.lastRot){
    drag.node.style.transform=Math.abs(rot)>=0.01?('rotate('+rot+'deg)'):'';
@@ -10755,10 +10796,11 @@ $('viewport').onpointerup=e=>{
   d.rotEl?.classList.remove('active-rot');
   hideRotBadge();
   textBar?.classList.remove('dragging-hide');textBarPin=null;scheduleTextBar();
-  if(d.moved&&(layer().rotation||0)!==d.baseRot){
+  const curB=bubble(), curRot=bubbleRotation(curB);
+  if(d.moved&&curRot!==d.baseRot){
    applyLiveBubbleStyle();
-   pushTransformHistory(d.before,captureTransform(bubble()),'การหมุนข้อความ');
-   queueEdit({box:bounds(bubble()),rotation:layer().rotation});run(flush);
+   pushTransformHistory(d.before,captureTransform(curB),'การหมุนกรอบ');
+   queueEdit(d.textMode?{box:bounds(curB),rotation:curRot}:{rotation:curRot});run(flush);
   }
   return
  }
@@ -11790,7 +11832,7 @@ const commands={
  eraserDone:['ออกจากโหมดยางลบ Eraser กลับสู่โหมด Move',()=>exitEraserMode(true,false),'V'],
  shortcuts:['หน้าต่างคีย์ลัดทั้งหมด (Keyboard Shortcuts)',()=>openShortcutsModal(),'?'],
  deleteFrame:['ลบกรอบที่เลือก (รองรับ Multi-Select)',()=>{const ids=getSelectedIds();if(!ids.length){info('เลือกกรอบก่อนลบ');return}return deleteBubblesByIds(ids)},'Del'],
- rapidBubble:['RapidOCR ช่องนี้',()=>{if(!bubble()){info('เลือกกรอบข้อความก่อนอ่าน RapidOCR');return}return command('ocr_bubble',false,{lang:ocrLang})},''],
+ rapidBubble:['RapidOCR ช่องนี้',()=>{const b=bubble();if(!b){info('เลือกกรอบข้อความก่อนอ่าน RapidOCR');return}return command('ocr_bubble',false,{lang:ocrLang,rotation:bubbleRotation(b)})},''],
  applyPreset:['จัดฟอนต์ตามโปรไฟล์',applyFontPreset,''],
  editPreset:['ตั้งค่าฟอนต์โปรไฟล์',()=>openPresetEditor(false),''],
  newPreset:['เพิ่มโปรไฟล์ฟอนต์ใหม่',()=>openPresetEditor(true),''],
