@@ -10946,6 +10946,24 @@ const UI_SCALE_KEY='studio-ui-scale';
 const VALID_UI_SCALES=['85','90','100'];
 const ROTATE_GUIDES_KEY='manhwa_show_rotate_guides';
 let showRotateGuides=true;
+const SELECTION_FILL_KEY='manhwa_show_selection_fill';
+let showSelectionFill=true;
+function applySelectionFillSetting(show,persist=true){
+ showSelectionFill=!!show;
+ document.documentElement.dataset.selectionFill=showSelectionFill?'on':'off';
+ document.body.classList.toggle('no-selection-fill',!showSelectionFill);
+ if(persist){
+  try{localStorage.setItem(SELECTION_FILL_KEY,showSelectionFill?'1':'0')}catch{}
+ }
+ const cb=$('toggleSelectionFill');
+ if(cb)cb.checked=showSelectionFill;
+ const badge=$('selectionFillStatus');
+ if(badge){
+  badge.className='settings-badge '+(showSelectionFill?'ok':'off');
+  badge.textContent=showSelectionFill?'เปิด':'ปิด';
+ }
+ return showSelectionFill;
+}
 function applySmartGuidesSetting(enabled,persist=true){
  smartGuidesEnabled=!!enabled;
  document.documentElement.dataset.smartGuides=smartGuidesEnabled?'on':'off';
@@ -11163,9 +11181,35 @@ async function openSettingsModal(focusKey=false){
  const rNote=el('p','เปิด: แสดงลูกศรโค้งจางๆ รอบ 4 มุมเมื่อชี้เมาส์ใกล้กรอบ · ปิด: ซ่อนไอคอนให้รอบกรอบโล่งสไตล์ Photoshop (โซนหมุน 46×46px และเคอร์เซอร์ยังทำงานปกติ)');
  rNote.className='settings-note';
  rSec.append(rTitle,rRow,rNote);
- // Section 5: Storage & Cache Cleanup (VACUUM)
+ // Section 5: Selection Fill Toggle
+ const sfSec=el('section');sfSec.className='settings-sec';
+ const sfTitle=el('h3','5. สีพื้นหลังในกรอบที่เลือก (Selection Fill)');
+ const sfRow=el('label');sfRow.className='settings-toggle-row';
+ const sfLbl=el('span');sfLbl.className='settings-toggle-label';
+ const sfTxt=el('span','แสดงสีพื้นหลังในกรอบที่เลือก (Selection Fill)');
+ const sfBadge=el('span',showSelectionFill?'เปิด':'ปิด');
+ sfBadge.id='selectionFillStatus';
+ sfBadge.className='settings-badge '+(showSelectionFill?'ok':'off');
+ sfLbl.append(sfTxt,sfBadge);
+ const sfSw=el('span');sfSw.className='toggle-switch';
+ const sfInput=el('input');
+ sfInput.type='checkbox';
+ sfInput.id='toggleSelectionFill';
+ sfInput.setAttribute('role','switch');
+ sfInput.checked=showSelectionFill;
+ sfInput.onchange=()=>{
+  const on=applySelectionFillSetting(sfInput.checked,true);
+  info(on?'เปิดแสดงสีพื้นหลังในกรอบที่เลือก (Selection Fill) แล้ว':'ปิดสีพื้นหลังในกรอบที่เลือกแล้ว (กรอบโปร่งใส · เส้นขอบ/จุดลากยังใช้งานได้ปกติ)');
+ };
+ const sfTrack=el('span');sfTrack.className='toggle-track';sfTrack.setAttribute('aria-hidden','true');
+ sfSw.append(sfInput,sfTrack);
+ sfRow.append(sfLbl,sfSw);
+ const sfNote=el('p','เปิด: แสดงพื้นหลังสีฟ้าโปร่งแสงในกรอบที่เลือก · ปิด: พื้นหลังกรอบใส (Transparent) ให้เห็นสีข้อความและพื้นหลังได้ชัดโดยยังคงเส้นขอบ, จุดย่อ-ขยาย, จุดหมุน และป้ายชื่อกรอบครบ');
+ sfNote.className='settings-note';
+ sfSec.append(sfTitle,sfRow,sfNote);
+ // Section 6: Storage & Cache Cleanup (VACUUM)
  const stSec=el('section');stSec.className='settings-sec';stSec.id='settingsStorageSection';
- const stTitle=el('h3','5. จัดการพื้นที่จัดเก็บ (แคช & ฐานข้อมูล)');
+ const stTitle=el('h3','6. จัดการพื้นที่จัดเก็บ (แคช & ฐานข้อมูล)');
  const stHeadRow=el('div');stHeadRow.className='settings-status-row';
  const stTotalLbl=el('span','พื้นที่ใช้งานรวม (studio4 + ฐานข้อมูล)');
  const stTotalBadge=el('span','กำลังคำนวณ…');stTotalBadge.id='storageTotalBadge';stTotalBadge.className='settings-badge off';
@@ -11249,9 +11293,9 @@ async function openSettingsModal(focusKey=false){
  confirmCleanAllBtn.onclick=()=>runStorageCleanup('all_except_current');
  stSec.append(stTitle,stHeadRow,stGrid,stActions,stConfirm,stResult,stNote);
 
- // Section 6: App Auto-Update
+ // Section 7: App Auto-Update
  const uSec=el('section');uSec.className='settings-sec';
- const uTitle=el('h3','6. อัปเดตโปรแกรม');
+ const uTitle=el('h3','7. อัปเดตโปรแกรม');
  const uRow=el('div');uRow.className='settings-status-row';
  const uVerLbl=el('span','เวอร์ชันปัจจุบัน: v'+(updateInfo?.current_version||'5.0.0'));
  uVerLbl.id='settingsAppVersion';
@@ -11315,7 +11359,7 @@ async function openSettingsModal(focusKey=false){
  const scBtn=btn('⌨ คีย์ลัดทั้งหมด (?)',()=>openShortcutsModal());
  scBtn.id='openShortcutsFromSettingsBtn';
  actions.append(scBtn,btn('ปิด',()=>$('dialog').close()));
- wrap.append(gSec,sSec,sgSec,rSec,stSec,uSec,actions);
+ wrap.append(gSec,sSec,sgSec,rSec,sfSec,stSec,uSec,actions);
  m.append(wrap);
  renderStatus(status);
  renderUpdateSection(updateInfo);
@@ -11885,6 +11929,10 @@ const commands={
  left:['พับ/กาง แผงซ้าย',()=>side('left'),'['],
  right:['พับ/กาง แผงขวา (Inspector)',()=>side('right'),']'],
  settings:['ตั้งค่า (Gemini API Key / ขนาด UI / อัปเดตโปรแกรม)',()=>openSettingsModal(false),''],
+ toggleSelectionFill:['เปิด/ปิด แสดงสีพื้นหลังในกรอบที่เลือก (Selection Fill)',()=>{
+  const on=applySelectionFillSetting(!showSelectionFill,true);
+  info(on?'เปิดแสดงสีพื้นหลังในกรอบที่เลือก (Selection Fill) แล้ว':'ปิดสีพื้นหลังในกรอบที่เลือกแล้ว (กรอบโปร่งใส · เส้นขอบ/จุดลากยังใช้งานได้ปกติ)');
+ },''],
  updateModal:['ตรวจสอบ / อัปเดตโปรแกรม (Code-Only Update)',()=>openUpdateModal(),''],
  export:['ส่งออก PSD / MTP',()=>exportModal('all'),''],
  exportCurrentPage:['ส่งออก PSD เฉพาะหน้านี้',()=>exportModal('current'),''],
@@ -12246,6 +12294,10 @@ document.onkeydown=e=>{
  const code=shortcutCode(e);
  const mod=e.ctrlKey||e.metaKey;
  const editing=isEditingContext(e);
+ if(code==='Escape'&&libFolderPopoverOpen){
+  e.preventDefault();closeLibFolderPopover(true);return;
+ }
+ if(libFolderPopoverOpen&&!(mod&&!e.altKey&&(code==='KeyK'||code==='KeyS')))return;
  if(code==='Escape'&&sfxMenuOpen){
   e.preventDefault();closeSfxMenu();return;
  }
@@ -12419,10 +12471,45 @@ document.onkeydown=e=>{
 // === Style Library (★ คลังสไตล์ + ชุดสีประจำเรื่อง, Persistent in %LOCALAPPDATA%\ManhwaOCREditor) ===
 const LEFT_TAB_KEY='manhwa_left_tab';
 const LIB_FOLDER_KEY='manhwa_lib_folder';
+const LIB_FOLDER_SORT_KEY='manhwa_lib_folder_sort';
+const TH_EN_COLLATOR=new Intl.Collator(['th','en'],{sensitivity:'base',numeric:true});
 let leftTab='bubbles';
 let libSelectedFolder='';
-let styleLibrary={folders:[],styles:[],swatches:[],assets:[]};
+let libFolderSortMode='smart';
+let libFolderPopoverOpen=false;
+let libFolderSearchQuery='';
+let libFolderActiveIndex=0;
+let libFolderSearchComposing=false;
+let styleLibrary={folders:[],styles:[],swatches:[],assets:[],pinned_folders:[],recent_folders:[]};
 let libraryLoaded=false;
+function applyLibraryPayload(data){
+ const folders=Array.isArray(data?.folders)?data.folders:[];
+ const validIds=new Set(folders.map(f=>f.id));
+ const pinned=[];
+ const seenPin=new Set();
+ for(const pid of (Array.isArray(data?.pinned_folders)?data.pinned_folders:[])){
+  if(validIds.has(pid)&&!seenPin.has(pid)){seenPin.add(pid);pinned.push(pid)}
+ }
+ for(const f of folders){
+  if(f.pinned&&!seenPin.has(f.id)){seenPin.add(f.id);pinned.push(f.id)}
+ }
+ for(const f of folders)f.pinned=seenPin.has(f.id);
+ const recent=[];
+ const seenRec=new Set();
+ for(const rid of (Array.isArray(data?.recent_folders)?data.recent_folders:[])){
+  if(validIds.has(rid)&&!seenRec.has(rid)){seenRec.add(rid);recent.push(rid)}
+  if(recent.length>=12)break;
+ }
+ styleLibrary={
+  folders,
+  styles:Array.isArray(data?.styles)?data.styles:[],
+  swatches:Array.isArray(data?.swatches)?data.swatches:[],
+  assets:Array.isArray(data?.assets)?data.assets:[],
+  pinned_folders:pinned,
+  recent_folders:recent
+ };
+ return styleLibrary;
+}
 let selectedOverlayId='', overlayBarFrame=0, overlayOpacityBefore=null, overlayPatchTimer=0;
 const overlayById=oid=>(page()?.image_overlays||[]).find(o=>o.id===oid)||null;
 const selectedOverlay=()=>overlayById(selectedOverlayId);
@@ -12692,7 +12779,7 @@ async function uploadLibraryAssetFiles(fileList){
   form.append('file',f,f.name);
   if(libSelectedFolder)form.append('folder_id',libSelectedFolder);
   const res=await api('library/assets',form);
-  if(res?.library)styleLibrary=res.library;
+  if(res?.library)applyLibraryPayload(res.library);
   addedCount++;
  }
  renderStyleLibrary();
@@ -12700,7 +12787,7 @@ async function uploadLibraryAssetFiles(fileList){
 }
 async function deleteLibraryAsset(assetId,assetName=''){
  const res=await api('library/assets/'+encodeURIComponent(assetId),null,{method:'DELETE'});
- if(res?.library)styleLibrary=res.library;
+ if(res?.library)applyLibraryPayload(res.library);
  renderStyleLibrary();
  info('ลบภาพ'+(assetName?' "'+assetName+'"':'')+' ออกจากคลังแล้ว');
 }
@@ -12816,6 +12903,7 @@ function setLeftTab(tabName,persist=true){
  if(pb)pb.hidden=next!=='bubbles';
  if(pl)pl.hidden=next!=='library';
  if(persist){try{localStorage.setItem(LEFT_TAB_KEY,next)}catch{}}
+ if(next!=='library'&&libFolderPopoverOpen)closeLibFolderPopover(false);
  if(next==='library'){
   if(!libraryLoaded)run(()=>loadStyleLibrary(true));
   else renderStyleLibrary();
@@ -12824,12 +12912,7 @@ function setLeftTab(tabName,persist=true){
 async function loadStyleLibrary(force=false){
  if(libraryLoaded&&!force)return styleLibrary;
  const data=await api('library');
- styleLibrary={
-  folders:Array.isArray(data?.folders)?data.folders:[],
-  styles:Array.isArray(data?.styles)?data.styles:[],
-  swatches:Array.isArray(data?.swatches)?data.swatches:[],
-  assets:Array.isArray(data?.assets)?data.assets:[]
- };
+ applyLibraryPayload(data);
  libraryLoaded=true;
  if(libSelectedFolder&&!styleLibrary.folders.some(f=>f.id===libSelectedFolder)){
   libSelectedFolder='';
@@ -12837,6 +12920,438 @@ async function loadStyleLibrary(force=false){
  }
  renderStyleLibrary();
  return styleLibrary;
+}
+function isLibraryFolderPinned(fid){
+ if(!fid)return false;
+ if(Array.isArray(styleLibrary.pinned_folders)&&styleLibrary.pinned_folders.includes(fid))return true;
+ const f=styleLibrary.folders.find(x=>x.id===fid);
+ return !!f?.pinned;
+}
+function getStyleCountByFolder(){
+ const counts=new Map();
+ for(const st of (styleLibrary.styles||[])){
+  const fid=st.folder_id||'';
+  if(fid)counts.set(fid,(counts.get(fid)||0)+1);
+ }
+ return counts;
+}
+function getSortedFoldersAlpha(){
+ return [...(styleLibrary.folders||[])].sort((a,b)=>TH_EN_COLLATOR.compare(a.name||'',b.name||''));
+}
+function getPinnedFoldersList(){
+ const byId=new Map((styleLibrary.folders||[]).map(f=>[f.id,f]));
+ const out=[];
+ const seen=new Set();
+ for(const fid of (styleLibrary.pinned_folders||[])){
+  const f=byId.get(fid);
+  if(f&&!seen.has(fid)){seen.add(fid);out.push(f)}
+ }
+ for(const f of (styleLibrary.folders||[])){
+  if(f.pinned&&!seen.has(f.id)){seen.add(f.id);out.push(f)}
+ }
+ out.sort((a,b)=>TH_EN_COLLATOR.compare(a.name||'',b.name||''));
+ return out;
+}
+function getRecentFoldersList(maxCount=3){
+ const pinnedSet=new Set(getPinnedFoldersList().map(f=>f.id));
+ const byId=new Map((styleLibrary.folders||[]).map(f=>[f.id,f]));
+ const out=[];
+ const seen=new Set();
+ for(const fid of (styleLibrary.recent_folders||[])){
+  if(pinnedSet.has(fid)||seen.has(fid))continue;
+  const f=byId.get(fid);
+  if(f){
+   seen.add(fid);
+   out.push(f);
+   if(out.length>=maxCount)break;
+  }
+ }
+ return out;
+}
+function buildHighlightedTextNode(text,query){
+ const frag=document.createDocumentFragment();
+ const raw=String(text||'');
+ const q=String(query||'').trim();
+ if(!q){frag.append(document.createTextNode(raw));return frag}
+ const lowRaw=raw.toLocaleLowerCase('th');
+ const lowQ=q.toLocaleLowerCase('th');
+ if(!lowQ||lowRaw.length!==raw.length){
+  const idxFallback=raw.toLowerCase().indexOf(q.toLowerCase());
+  if(idxFallback<0){frag.append(document.createTextNode(raw));return frag}
+  let pos=0, idx=idxFallback;
+  const qLen=q.length;
+  while(idx>=0){
+   if(idx>pos)frag.append(document.createTextNode(raw.slice(pos,idx)));
+   const mk=document.createElement('mark');mk.className='lib-fp-hl';mk.textContent=raw.slice(idx,idx+qLen);
+   frag.append(mk);
+   pos=idx+qLen;
+   idx=raw.toLowerCase().indexOf(q.toLowerCase(),pos);
+  }
+  if(pos<raw.length)frag.append(document.createTextNode(raw.slice(pos)));
+  return frag;
+ }
+ let pos=0, idx=lowRaw.indexOf(lowQ);
+ const qLen=lowQ.length;
+ if(idx<0){frag.append(document.createTextNode(raw));return frag}
+ while(idx>=0){
+  if(idx>pos)frag.append(document.createTextNode(raw.slice(pos,idx)));
+  const mk=document.createElement('mark');mk.className='lib-fp-hl';mk.textContent=raw.slice(idx,idx+qLen);
+  frag.append(mk);
+  pos=idx+qLen;
+  idx=lowRaw.indexOf(lowQ,pos);
+ }
+ if(pos<raw.length)frag.append(document.createTextNode(raw.slice(pos)));
+ return frag;
+}
+function syncLibFolderSortButton(){
+ const btnSort=$('libFolderSortBtn');
+ if(!btnSort)return;
+ const isAlpha=libFolderSortMode==='alpha';
+ btnSort.dataset.sortMode=isAlpha?'alpha':'smart';
+ btnSort.textContent=isAlpha?'A–Z / ก–ฮ':'ปักหมุด + ล่าสุด';
+ btnSort.setAttribute('aria-pressed',isAlpha?'true':'false');
+}
+function updateLibFolderTrigger(){
+ const trigger=$('libFolderSelect'), ic=$('libFolderIcon'), lbl=$('libFolderLabel'), cnt=$('libFolderCount');
+ const counts=getStyleCountByFolder();
+ const curFolder=libSelectedFolder?styleLibrary.folders.find(f=>f.id===libSelectedFolder):null;
+ if(libSelectedFolder&&!curFolder){
+  libSelectedFolder='';
+  try{localStorage.setItem(LIB_FOLDER_KEY,'')}catch{}
+ }
+ const labelText=curFolder?curFolder.name:'ทุกเรื่อง (ทั้งหมด)';
+ const styleCount=curFolder?(counts.get(curFolder.id)||0):(styleLibrary.styles?.length||0);
+ const pinned=curFolder?isLibraryFolderPinned(curFolder.id):false;
+ if(ic){
+  ic.textContent=curFolder?(pinned?'★':'📁'):'📚';
+  ic.classList.toggle('is-pinned',pinned);
+ }
+ if(lbl)lbl.textContent=labelText;
+ if(cnt)cnt.textContent=String(styleCount);
+ if(trigger){
+  trigger.dataset.folderId=libSelectedFolder||'';
+  trigger.title=labelText+' ('+styleCount+' สไตล์) · คลิกเพื่อค้นหาหรือเลือกโฟลเดอร์เรื่อง';
+ }
+}
+function positionLibFolderPopover(){
+ const pop=$('libFolderPopover'), trigger=$('libFolderSelect');
+ if(!pop||!trigger||pop.hidden)return;
+ const tr=trigger.getBoundingClientRect();
+ const vw=window.innerWidth, vh=window.innerHeight, pad=8;
+ const popW=Math.min(288,vw-pad*2);
+ pop.style.width=popW+'px';
+ let left=Math.max(pad,Math.min(vw-popW-pad,tr.left));
+ const spaceBelow=vh-tr.bottom-pad-4;
+ const spaceAbove=tr.top-pad-4;
+ const placeBelow=spaceBelow>=220||spaceBelow>=spaceAbove;
+ const availH=Math.max(140,Math.min(440,placeBelow?spaceBelow:spaceAbove));
+ pop.style.maxHeight=Math.floor(availH)+'px';
+ const measuredH=Math.min(availH,pop.offsetHeight||availH);
+ let top=placeBelow?(tr.bottom+4):Math.max(pad,tr.top-measuredH-4);
+ if(top+measuredH>vh-pad)top=Math.max(pad,vh-pad-measuredH);
+ pop.style.left=Math.round(left)+'px';
+ pop.style.top=Math.round(top)+'px';
+}
+function getLibFolderOptionNodes(){
+ const list=$('libFolderList');
+ return list?Array.from(list.querySelectorAll('.lib-fp-item')):[];
+}
+function syncLibFolderActiveItem(scrollInto=true){
+ const items=getLibFolderOptionNodes();
+ if(!items.length){libFolderActiveIndex=-1;return}
+ if(libFolderActiveIndex<0)libFolderActiveIndex=0;
+ if(libFolderActiveIndex>=items.length)libFolderActiveIndex=items.length-1;
+ items.forEach((node,idx)=>{
+  const active=idx===libFolderActiveIndex;
+  node.classList.toggle('is-active',active);
+  node.setAttribute('aria-selected',node.classList.contains('is-selected')?'true':'false');
+  if(active&&scrollInto){
+   try{node.scrollIntoView({block:'nearest'})}catch{}
+  }
+ });
+}
+function moveLibFolderActive(delta){
+ const items=getLibFolderOptionNodes();
+ if(!items.length)return;
+ if(libFolderActiveIndex<0)libFolderActiveIndex=0;
+ else libFolderActiveIndex=(libFolderActiveIndex+delta+items.length)%items.length;
+ syncLibFolderActiveItem(true);
+}
+function activateCurrentLibFolderItem(){
+ const items=getLibFolderOptionNodes();
+ if(!items.length){
+  const q=libFolderSearchQuery.trim();
+  if(q)run(()=>quickCreateFolderFromSearch(q));
+  return;
+ }
+ const idx=(libFolderActiveIndex>=0&&libFolderActiveIndex<items.length)?libFolderActiveIndex:0;
+ const node=items[idx];
+ if(!node)return;
+ const fid=node.dataset.folderId||'';
+ selectLibFolder(fid,{closePopover:true,persistRecent:true});
+}
+function createLibFolderRow(folder,counts,sectionKey,query=''){
+ const isAll=!folder;
+ const fid=isAll?'':folder.id;
+ const name=isAll?'ทุกเรื่อง (ทั้งหมด)':(folder.name||'');
+ const count=isAll?(styleLibrary.styles?.length||0):(counts.get(fid)||0);
+ const pinned=!isAll&&isLibraryFolderPinned(fid);
+ const row=document.createElement('div');
+ row.className='lib-fp-item'+(libSelectedFolder===fid?' is-selected':'');
+ row.setAttribute('role','option');
+ row.setAttribute('aria-selected',libSelectedFolder===fid?'true':'false');
+ row.dataset.folderId=fid;
+ row.dataset.section=sectionKey;
+
+ const ic=document.createElement('span');
+ ic.className='lib-fp-ic';
+ ic.setAttribute('aria-hidden','true');
+ ic.textContent=isAll?'📚':(sectionKey==='pinned'?'★':(sectionKey==='recent'?'🕒':'📁'));
+ if(sectionKey==='pinned')ic.style.color='#facc15';
+
+ const nm=document.createElement('span');
+ nm.className='lib-fp-name';
+ nm.title=name;
+ nm.append(buildHighlightedTextNode(name,query));
+
+ const badge=document.createElement('span');
+ badge.className='lib-fp-count';
+ badge.textContent=String(count);
+ badge.title=count+' สไตล์';
+
+ row.append(ic,nm,badge);
+
+ if(!isAll){
+  const renBtn=document.createElement('button');
+  renBtn.type='button';
+  renBtn.className='lib-fp-rename';
+  renBtn.textContent='✎';
+  renBtn.title='เปลี่ยนชื่อโฟลเดอร์ "'+name+'"';
+  renBtn.setAttribute('aria-label','เปลี่ยนชื่อโฟลเดอร์ '+name);
+  renBtn.tabIndex=-1;
+  renBtn.onclick=e=>{
+   e.preventDefault();
+   e.stopPropagation();
+   openRenameFolderModal(folder);
+  };
+
+  const pinBtn=document.createElement('button');
+  pinBtn.type='button';
+  pinBtn.className='lib-fp-pin'+(pinned?' pinned':'');
+  pinBtn.textContent=pinned?'★':'☆';
+  pinBtn.title=pinned?('เลิกปักหมุด "'+name+'"'):('ปักหมุด "'+name+'" ไว้ด้านบน');
+  pinBtn.setAttribute('aria-label',pinned?('เลิกปักหมุด '+name):('ปักหมุด '+name));
+  pinBtn.setAttribute('aria-pressed',pinned?'true':'false');
+  pinBtn.dataset.pinFolderId=fid;
+  pinBtn.tabIndex=-1;
+  pinBtn.onclick=e=>{
+   e.preventDefault();
+   e.stopPropagation();
+   run(()=>togglePinLibraryFolder(fid));
+  };
+  row.append(renBtn,pinBtn);
+ }
+
+ row.onmouseenter=()=>{
+  const items=getLibFolderOptionNodes();
+  const idx=items.indexOf(row);
+  if(idx>=0){libFolderActiveIndex=idx;syncLibFolderActiveItem(false)}
+ };
+ row.onclick=e=>{
+  if(e.target?.closest?.('.lib-fp-pin,.lib-fp-rename'))return;
+  selectLibFolder(fid,{closePopover:true,persistRecent:true});
+ };
+ return row;
+}
+function renderLibFolderPopoverList(resetActive=false){
+ const list=$('libFolderList');
+ if(!list)return;
+ syncLibFolderSortButton();
+ list.replaceChildren();
+ const counts=getStyleCountByFolder();
+ const q=libFolderSearchQuery.trim();
+ const frag=document.createDocumentFragment();
+ const addGroup=label=>{
+  const g=document.createElement('div');
+  g.className='lib-fp-group';
+  g.textContent=label;
+  frag.append(g);
+ };
+
+ if(q){
+  const qLow=q.toLocaleLowerCase('th');
+  const qEn=q.toLowerCase();
+  const matchStr=s=>{
+   const raw=String(s||'');
+   return raw.toLocaleLowerCase('th').includes(qLow)||raw.toLowerCase().includes(qEn);
+  };
+  const showAll=matchStr('ทุกเรื่อง (ทั้งหมด) all');
+  const matched=(styleLibrary.folders||[]).filter(f=>matchStr(f.name||''));
+  matched.sort((a,b)=>{
+   const pa=isLibraryFolderPinned(a.id)?1:0, pb=isLibraryFolderPinned(b.id)?1:0;
+   if(pa!==pb)return pb-pa;
+   const sa=(a.name||'').toLocaleLowerCase('th').startsWith(qLow)?1:0;
+   const sb=(b.name||'').toLocaleLowerCase('th').startsWith(qLow)?1:0;
+   if(sa!==sb)return sb-sa;
+   return TH_EN_COLLATOR.compare(a.name||'',b.name||'');
+  });
+  if(showAll)frag.append(createLibFolderRow(null,counts,'search',q));
+  for(const f of matched){
+   frag.append(createLibFolderRow(f,counts,isLibraryFolderPinned(f.id)?'pinned':'search',q));
+  }
+  if(!showAll&&!matched.length){
+   const em=document.createElement('div');
+   em.className='lib-fp-empty';
+   const msg=document.createElement('span');
+   msg.textContent='ไม่พบเรื่องที่ตรงกับ "'+q+'"';
+   const quickBtn=document.createElement('button');
+   quickBtn.type='button';
+   quickBtn.className='mini btn-add-frame lib-fp-create-quick';
+   quickBtn.textContent='+ สร้างโฟลเดอร์ "'+q+'"';
+   quickBtn.onclick=()=>run(()=>quickCreateFolderFromSearch(q));
+   em.append(msg,quickBtn);
+   frag.append(em);
+  }
+ }else{
+  frag.append(createLibFolderRow(null,counts,'all',''));
+  const alpha=getSortedFoldersAlpha();
+  if(libFolderSortMode==='smart'){
+   const pinned=getPinnedFoldersList();
+   const recent=getRecentFoldersList(3);
+   if(pinned.length){
+    addGroup('★ ปักหมุด (ทำประจำ)');
+    for(const f of pinned)frag.append(createLibFolderRow(f,counts,'pinned',''));
+   }
+   if(recent.length){
+    addGroup('🕒 ใช้ล่าสุด');
+    for(const f of recent)frag.append(createLibFolderRow(f,counts,'recent',''));
+   }
+   if(alpha.length){
+    addGroup('📁 เรื่องทั้งหมด (A–Z / ก–ฮ)');
+    for(const f of alpha)frag.append(createLibFolderRow(f,counts,'all',''));
+   }
+  }else{
+   if(alpha.length){
+    addGroup('📁 เรื่องทั้งหมด (A–Z / ก–ฮ)');
+    for(const f of alpha)frag.append(createLibFolderRow(f,counts,'all',''));
+   }
+  }
+ }
+
+ list.append(frag);
+ const items=getLibFolderOptionNodes();
+ if(resetActive){
+  if(q){
+   libFolderActiveIndex=items.length?0:-1;
+  }else{
+   const selIdx=items.findIndex(n=>(n.dataset.folderId||'')===libSelectedFolder);
+   libFolderActiveIndex=selIdx>=0?selIdx:(items.length?0:-1);
+  }
+ }
+ syncLibFolderActiveItem(false);
+ if(libFolderPopoverOpen)positionLibFolderPopover();
+}
+function openLibFolderPopover(){
+ const pop=$('libFolderPopover'), trigger=$('libFolderSelect'), inp=$('libFolderSearch'), clr=$('libFolderSearchClear');
+ if(!pop||!trigger)return;
+ libFolderPopoverOpen=true;
+ libFolderSearchQuery='';
+ if(inp)inp.value='';
+ if(clr)clr.hidden=true;
+ pop.hidden=false;
+ trigger.setAttribute('aria-expanded','true');
+ renderLibFolderPopoverList(true);
+ positionLibFolderPopover();
+ if(inp){
+  inp.focus();
+  try{inp.select()}catch{}
+ }
+}
+function closeLibFolderPopover(restoreFocus=false){
+ const pop=$('libFolderPopover'), trigger=$('libFolderSelect');
+ libFolderPopoverOpen=false;
+ libFolderSearchComposing=false;
+ if(pop)pop.hidden=true;
+ if(trigger){
+  trigger.setAttribute('aria-expanded','false');
+  if(restoreFocus)trigger.focus();
+ }
+}
+function selectLibFolder(folderId,{closePopover=true,persistRecent=true}={}){
+ const nextId=folderId&&styleLibrary.folders.some(f=>f.id===folderId)?folderId:'';
+ libSelectedFolder=nextId;
+ try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+ if(nextId&&persistRecent){
+  const nextRecent=[nextId,...(styleLibrary.recent_folders||[]).filter(x=>x!==nextId)].slice(0,12);
+  styleLibrary.recent_folders=nextRecent;
+  api('library/folders/'+encodeURIComponent(nextId),{touch_recent:true},{method:'PATCH'}).then(res=>{
+   if(res?.library){
+    applyLibraryPayload(res.library);
+    updateLibFolderTrigger();
+    if(libFolderPopoverOpen)renderLibFolderPopoverList(false);
+   }
+  }).catch(()=>{});
+ }
+ if(closePopover)closeLibFolderPopover(false);
+ renderStyleLibrary();
+}
+async function togglePinLibraryFolder(folderId){
+ const folder=styleLibrary.folders.find(f=>f.id===folderId);
+ if(!folder)return;
+ const nextPin=!isLibraryFolderPinned(folderId);
+ folder.pinned=nextPin;
+ const curPins=(styleLibrary.pinned_folders||[]).filter(x=>x!==folderId);
+ if(nextPin)curPins.push(folderId);
+ styleLibrary.pinned_folders=curPins;
+ updateLibFolderTrigger();
+ if(libFolderPopoverOpen)renderLibFolderPopoverList(false);
+ const res=await api('library/folders/'+encodeURIComponent(folderId),{pinned:nextPin},{method:'PATCH'});
+ if(res?.library)applyLibraryPayload(res.library);
+ updateLibFolderTrigger();
+ if(libFolderPopoverOpen)renderLibFolderPopoverList(false);
+ info(nextPin?('ปักหมุด "'+folder.name+'" ไว้ด้านบนแล้ว'):('เลิกปักหมุด "'+folder.name+'" แล้ว'));
+}
+async function quickCreateFolderFromSearch(name){
+ const clean=String(name||'').trim().slice(0,80);
+ if(!clean)return;
+ const res=await api('library/folders',{name:clean,reuse_existing:true});
+ if(res?.library)applyLibraryPayload(res.library);
+ if(res?.folder?.id){
+  libSelectedFolder=res.folder.id;
+  try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+ }
+ closeLibFolderPopover(false);
+ renderStyleLibrary();
+ info('สร้างและเลือกโฟลเดอร์ "'+clean+'" แล้ว');
+}
+function openRenameFolderModal(folder){
+ if(!folder)return;
+ closeLibFolderPopover(false);
+ const m=modal('เปลี่ยนชื่อโฟลเดอร์เรื่อง');
+ const lbl=el('label','ชื่อเรื่อง / โฟลเดอร์ใหม่');
+ const inp=el('input');
+ inp.id='libFolderRenameInput';
+ inp.type='text';
+ inp.maxLength=80;
+ inp.value=folder.name||'';
+ lbl.append(inp);
+ const actions=el('div');actions.className='modal-actions';
+ const cancelBtn=btn('ยกเลิก',()=>$('dialog').close());
+ const okBtn=btn('บันทึกชื่อใหม่',async()=>{
+  const nextName=inp.value.trim();
+  if(!nextName){info('กรุณาพิมพ์ชื่อโฟลเดอร์เรื่อง','','error');inp.focus();return}
+  const res=await api('library/folders/'+encodeURIComponent(folder.id),{name:nextName},{method:'PATCH'});
+  if(res?.library)applyLibraryPayload(res.library);
+  $('dialog').close();
+  renderStyleLibrary();
+  info('เปลี่ยนชื่อโฟลเดอร์เป็น "'+nextName+'" แล้ว');
+ });
+ okBtn.id='libFolderRenameConfirm';
+ okBtn.className='primary';
+ inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();okBtn.click()}};
+ actions.append(cancelBtn,okBtn);
+ m.append(lbl,actions);
+ setTimeout(()=>{inp.focus();inp.select()},20);
 }
 function buildStyleTooltip(st,folderLabel=''){
  const parts=[];
@@ -12952,17 +13467,10 @@ function renderStylePreviewBox(box,st){
  box.append(tile);
 }
 function renderStyleLibrary(){
- const sel=$('libFolderSelect'), delFBtn=$('libDelFolderBtn');
+ const delFBtn=$('libDelFolderBtn');
  const grid=$('libStyleGrid'), swGrid=$('libSwatchGrid'), assetGrid=$('libAssetGrid');
- if(sel){
-  const cur=libSelectedFolder;
-  sel.replaceChildren(new Option('ทุกเรื่อง (ทั้งหมด)',''));
-  for(const f of styleLibrary.folders){
-   sel.append(new Option(f.name,f.id));
-  }
-  sel.value=styleLibrary.folders.some(f=>f.id===cur)?cur:'';
-  libSelectedFolder=sel.value;
- }
+ updateLibFolderTrigger();
+ if(libFolderPopoverOpen)renderLibFolderPopoverList(false);
  if(delFBtn)delFBtn.hidden=!libSelectedFolder;
  const activeFolder=libSelectedFolder;
  const folderById=new Map(styleLibrary.folders.map(f=>[f.id,f.name]));
@@ -13089,13 +13597,13 @@ function renderStyleLibrary(){
 }
 async function deleteLibraryStyle(styleId,styleName=''){
  const res=await api('library/styles/'+encodeURIComponent(styleId),null,{method:'DELETE'});
- if(res?.library)styleLibrary=res.library;
+ if(res?.library)applyLibraryPayload(res.library);
  renderStyleLibrary();
  info('ลบสไตล์'+(styleName?' "'+styleName+'"':'')+' แล้ว');
 }
 async function deleteLibrarySwatch(swatchId,hexLabel=''){
  const res=await api('library/swatches?id='+encodeURIComponent(swatchId),null,{method:'DELETE'});
- if(res?.library)styleLibrary=res.library;
+ if(res?.library)applyLibraryPayload(res.library);
  renderStyleLibrary();
  info('ลบสี'+(hexLabel?' '+hexLabel:'')+' ออกจากชุดสีแล้ว');
 }
@@ -13103,7 +13611,7 @@ async function deleteSelectedLibraryFolder(){
  if(!libSelectedFolder)return;
  const folderObj=styleLibrary.folders.find(f=>f.id===libSelectedFolder);
  const res=await api('library/folders/'+encodeURIComponent(libSelectedFolder),null,{method:'DELETE'});
- if(res?.library)styleLibrary=res.library;
+ if(res?.library)applyLibraryPayload(res.library);
  libSelectedFolder='';
  try{localStorage.setItem(LIB_FOLDER_KEY,'')}catch{}
  renderStyleLibrary();
@@ -13124,7 +13632,7 @@ function openAddFolderModal(){
   const name=inp.value.trim();
   if(!name){info('กรุณาพิมพ์ชื่อโฟลเดอร์เรื่อง','','error');inp.focus();return}
   const res=await api('library/folders',{name});
-  if(res?.library)styleLibrary=res.library;
+  if(res?.library)applyLibraryPayload(res.library);
   if(res?.folder?.id){
    libSelectedFolder=res.folder.id;
    try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
@@ -13159,7 +13667,29 @@ function openSaveStyleModal(){
  const fLbl=el('label','โฟลเดอร์ชื่อเรื่อง');
  const fSel=el('select');fSel.id='libSaveFolder';
  fSel.append(new Option('-- ทุกเรื่อง / ไม่ระบุโฟลเดอร์ --',''));
- for(const f of styleLibrary.folders)fSel.append(new Option(f.name,f.id));
+ const pinnedForModal=getPinnedFoldersList();
+ const recentForModal=getRecentFoldersList(3);
+ const usedInGroups=new Set();
+ if(pinnedForModal.length){
+  const og=document.createElement('optgroup');og.label='★ ปักหมุด (ทำประจำ)';
+  for(const f of pinnedForModal){og.append(new Option('★ '+f.name,f.id));usedInGroups.add(f.id)}
+  fSel.append(og);
+ }
+ if(recentForModal.length){
+  const og=document.createElement('optgroup');og.label='🕒 ใช้ล่าสุด';
+  for(const f of recentForModal){og.append(new Option(f.name,f.id));usedInGroups.add(f.id)}
+  fSel.append(og);
+ }
+ const restAlpha=getSortedFoldersAlpha().filter(f=>!usedInGroups.has(f.id));
+ if(restAlpha.length){
+  if(usedInGroups.size){
+   const og=document.createElement('optgroup');og.label='📁 เรื่องทั้งหมด (A–Z / ก–ฮ)';
+   for(const f of restAlpha)og.append(new Option(f.name,f.id));
+   fSel.append(og);
+  }else{
+   for(const f of restAlpha)fSel.append(new Option(f.name,f.id));
+  }
+ }
  fSel.value=styleLibrary.folders.some(f=>f.id===libSelectedFolder)?libSelectedFolder:'';
  fLbl.append(fSel);
 
@@ -13227,9 +13757,12 @@ function openSaveStyleModal(){
    frame_type:optFrame.cb.checked?snap.frame_type:''
   };
   const res=await api('library/styles',payload);
-  if(res?.library)styleLibrary=res.library;
+  if(res?.library)applyLibraryPayload(res.library);
   if(res?.folder?.id){
    libSelectedFolder=res.folder.id;
+   try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
+  }else if(payload.folder_id&&styleLibrary.folders.some(f=>f.id===payload.folder_id)){
+   libSelectedFolder=payload.folder_id;
    try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
   }
   $('dialog').close();
@@ -13319,7 +13852,7 @@ async function addCurrentColorSwatch(){
   hexLower=rgb(Array.isArray(l.color)&&l.color.length===3?l.color:[0,0,0]).toLowerCase();
  }
  const res=await api('library/swatches',{color:hexLower,folder_id:libSelectedFolder});
- if(res?.library)styleLibrary=res.library;
+ if(res?.library)applyLibraryPayload(res.library);
  renderStyleLibrary();
  info(res?.duplicate?('มีสี '+hexLower.toUpperCase()+' อยู่ในชุดสีนี้แล้ว'):('เก็บสี '+hexLower.toUpperCase()+' ลงชุดสีแล้ว'));
 }
@@ -13381,21 +13914,90 @@ async function applyLibrarySwatch(hexVal){
  }
 }
 function initStyleLibrary(){
- let savedTab='bubbles', savedFolder='';
+ let savedTab='bubbles', savedFolder='', savedSort='smart';
  try{
   savedTab=localStorage.getItem(LEFT_TAB_KEY)||'bubbles';
   savedFolder=localStorage.getItem(LIB_FOLDER_KEY)||'';
+  savedSort=localStorage.getItem(LIB_FOLDER_SORT_KEY)||'smart';
  }catch{}
  libSelectedFolder=savedFolder;
+ libFolderSortMode=(savedSort==='alpha')?'alpha':'smart';
+ syncLibFolderSortButton();
  $('leftTabBubbles')?.addEventListener('click',()=>setLeftTab('bubbles',true));
  $('leftTabLibrary')?.addEventListener('click',()=>setLeftTab('library',true));
- $('libFolderSelect')?.addEventListener('change',e=>{
-  libSelectedFolder=e.target.value||'';
-  try{localStorage.setItem(LIB_FOLDER_KEY,libSelectedFolder)}catch{}
-  renderStyleLibrary();
+ $('libFolderSelect')?.addEventListener('click',e=>{
+  e.preventDefault();
+  if(libFolderPopoverOpen)closeLibFolderPopover(false);
+  else openLibFolderPopover();
  });
- $('libAddFolderBtn')?.addEventListener('click',()=>openAddFolderModal());
- $('libDelFolderBtn')?.addEventListener('click',()=>run(deleteSelectedLibraryFolder));
+ $('libFolderSelect')?.addEventListener('keydown',e=>{
+  const c=shortcutCode(e);
+  if(c==='ArrowDown'||c==='ArrowUp'||c==='Enter'||c==='Space'){
+   e.preventDefault();
+   e.stopPropagation();
+   if(!libFolderPopoverOpen)openLibFolderPopover();
+  }
+ });
+ const searchInp=$('libFolderSearch'), clearBtn=$('libFolderSearchClear'), sortBtn=$('libFolderSortBtn'), pop=$('libFolderPopover');
+ if(searchInp){
+  searchInp.addEventListener('compositionstart',()=>{libFolderSearchComposing=true});
+  searchInp.addEventListener('compositionend',()=>{
+   libFolderSearchComposing=false;
+   libFolderSearchQuery=searchInp.value;
+   if(clearBtn)clearBtn.hidden=!libFolderSearchQuery;
+   renderLibFolderPopoverList(true);
+  });
+  searchInp.addEventListener('input',()=>{
+   libFolderSearchQuery=searchInp.value;
+   if(clearBtn)clearBtn.hidden=!libFolderSearchQuery;
+   renderLibFolderPopoverList(true);
+  });
+  searchInp.addEventListener('keydown',e=>{
+   if(e.isComposing||e.keyCode===229||libFolderSearchComposing){e.stopPropagation();return}
+   const c=shortcutCode(e);
+   const mod=e.ctrlKey||e.metaKey;
+   if(mod&&!e.altKey&&(c==='KeyK'||c==='KeyS'))return;
+   if(c==='ArrowDown'){e.preventDefault();e.stopPropagation();moveLibFolderActive(1);return}
+   if(c==='ArrowUp'){e.preventDefault();e.stopPropagation();moveLibFolderActive(-1);return}
+   if(c==='Enter'||c==='NumpadEnter'){e.preventDefault();e.stopPropagation();activateCurrentLibFolderItem();return}
+   if(c==='Escape'){e.preventDefault();e.stopPropagation();closeLibFolderPopover(true);return}
+   e.stopPropagation();
+  });
+ }
+ clearBtn?.addEventListener('click',e=>{
+  e.preventDefault();
+  libFolderSearchQuery='';
+  if(searchInp){searchInp.value='';searchInp.focus()}
+  clearBtn.hidden=true;
+  renderLibFolderPopoverList(true);
+ });
+ sortBtn?.addEventListener('click',e=>{
+  e.preventDefault();
+  libFolderSortMode=(libFolderSortMode==='alpha')?'smart':'alpha';
+  try{localStorage.setItem(LIB_FOLDER_SORT_KEY,libFolderSortMode)}catch{}
+  renderLibFolderPopoverList(true);
+  searchInp?.focus();
+ });
+ pop?.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229||libFolderSearchComposing){e.stopPropagation();return}
+  const c=shortcutCode(e);
+  const mod=e.ctrlKey||e.metaKey;
+  if(mod&&!e.altKey&&(c==='KeyK'||c==='KeyS'))return;
+  if(c==='Escape'){e.preventDefault();e.stopPropagation();closeLibFolderPopover(true);return}
+  if(c==='ArrowDown'){e.preventDefault();e.stopPropagation();moveLibFolderActive(1);return}
+  if(c==='ArrowUp'){e.preventDefault();e.stopPropagation();moveLibFolderActive(-1);return}
+  e.stopPropagation();
+ });
+ document.addEventListener('pointerdown',e=>{
+  if(!libFolderPopoverOpen)return;
+  const p=$('libFolderPopover'), t=$('libFolderSelect');
+  if(p&&p.contains(e.target))return;
+  if(t&&t.contains(e.target))return;
+  closeLibFolderPopover(false);
+ },true);
+ window.addEventListener('resize',()=>{if(libFolderPopoverOpen)positionLibFolderPopover()});
+ $('libAddFolderBtn')?.addEventListener('click',()=>{closeLibFolderPopover(false);openAddFolderModal()});
+ $('libDelFolderBtn')?.addEventListener('click',()=>{closeLibFolderPopover(false);run(deleteSelectedLibraryFolder)});
  $('libSaveStyleBtn')?.addEventListener('click',()=>openSaveStyleModal());
  $('libAddSwatchBtn')?.addEventListener('click',()=>run(addCurrentColorSwatch));
  $('libAddAssetBtn')?.addEventListener('click',()=>$('libAssetFile')?.click());
@@ -13413,6 +14015,8 @@ applyUiScale(localStorage.getItem(UI_SCALE_KEY)||'100',false);
  applyRotateGuidesSetting(savedRotGuides!=='0'&&savedRotGuides!=='false',false);
  const savedSmartGuides=localStorage.getItem(SMART_GUIDES_KEY);
  applySmartGuidesSetting(savedSmartGuides!=='0'&&savedSmartGuides!=='false',false);
+ const savedSelFill=localStorage.getItem(SELECTION_FILL_KEY);
+ applySelectionFillSetting(savedSelFill!=='0'&&savedSelFill!=='false',false);
 }
 initSfxControls();
 initCropControls();
@@ -13464,7 +14068,7 @@ document.addEventListener('keydown',e=>{
   }
   return;
  }
- if(code==='Space'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('dialog').open&&!!page()&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
+ if(code==='Space'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('dialog').open&&!libFolderPopoverOpen&&!!page()&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
   e.preventDefault();
   if(!spaceHeld){
    if((maskEdit&&drag?.kind==='maskPaint'||brushMode&&drag?.kind==='brushPaint'||eraserMode&&drag?.kind==='eraserPaint')&&cursorPoint){

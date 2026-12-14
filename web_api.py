@@ -1919,6 +1919,7 @@ def _normalize_library_data(raw) -> dict:
     src = raw if isinstance(raw, dict) else {}
     folders = []
     seen_fids = set()
+    raw_pinned_from_items = []
     for item in (src.get('folders') or []):
         if not isinstance(item, dict):
             continue
@@ -1927,11 +1928,43 @@ def _normalize_library_data(raw) -> dict:
         if not fid or not fname or fid in seen_fids:
             continue
         seen_fids.add(fid)
+        is_pinned = bool(item.get('pinned', False))
+        if is_pinned:
+            raw_pinned_from_items.append(fid)
         folders.append({
             'id': fid,
             'name': fname[:80],
             'created_at': int(item.get('created_at') or 0),
+            'pinned': is_pinned,
         })
+
+    pinned_folders = []
+    seen_pinned = set()
+    raw_pinned = src.get('pinned_folders')
+    if isinstance(raw_pinned, list):
+        for pfid in raw_pinned:
+            s_fid = str(pfid or '').strip()
+            if s_fid and s_fid in seen_fids and s_fid not in seen_pinned:
+                seen_pinned.add(s_fid)
+                pinned_folders.append(s_fid)
+    for pfid in raw_pinned_from_items:
+        if pfid in seen_fids and pfid not in seen_pinned:
+            seen_pinned.add(pfid)
+            pinned_folders.append(pfid)
+    for f in folders:
+        f['pinned'] = f['id'] in seen_pinned
+
+    recent_folders = []
+    seen_recent = set()
+    raw_recent = src.get('recent_folders')
+    if isinstance(raw_recent, list):
+        for rfid in raw_recent:
+            s_fid = str(rfid or '').strip()
+            if s_fid and s_fid in seen_fids and s_fid not in seen_recent:
+                seen_recent.add(s_fid)
+                recent_folders.append(s_fid)
+                if len(recent_folders) >= 12:
+                    break
 
     styles = []
     seen_sids = set()
@@ -2033,7 +2066,25 @@ def _normalize_library_data(raw) -> dict:
         'styles': styles,
         'swatches': swatches,
         'assets': assets,
+        'pinned_folders': pinned_folders,
+        'recent_folders': recent_folders,
     }
+
+
+def _touch_recent_folder(lib: dict, fid: str, limit: int = 12) -> None:
+    s_fid = str(fid or '').strip()
+    if not s_fid:
+        return
+    if not any(f.get('id') == s_fid for f in (lib.get('folders') or [])):
+        return
+    rec = [s_fid]
+    for prev in (lib.get('recent_folders') or []):
+        p = str(prev or '').strip()
+        if p and p != s_fid and p not in rec:
+            rec.append(p)
+            if len(rec) >= limit:
+                break
+    lib['recent_folders'] = rec
 
 
 def load_style_library() -> dict:
@@ -2097,10 +2148,46 @@ def api_create_library_folder(d: dict):
             'id': 'fld_' + uuid.uuid4().hex[:10],
             'name': name,
             'created_at': int(now_ts()),
+            'pinned': False,
         }
         lib['folders'].append(folder)
+        _touch_recent_folder(lib, folder['id'])
         saved = save_style_library(lib)
         return dict(ok=True, folder=folder, created=True, library=saved)
+
+
+@app.patch('/api/library/folders/{folder_id}')
+def api_update_library_folder(folder_id: str, d: dict):
+    fid = str(folder_id or '').strip()
+    payload = d if isinstance(d, dict) else {}
+    with lock:
+        lib = load_style_library()
+        folder = next((f for f in lib['folders'] if f['id'] == fid), None)
+        if folder is None:
+            raise HTTPException(404, 'ไม่พบโฟลเดอร์ที่ต้องการแก้ไข')
+        if 'name' in payload and payload.get('name') is not None:
+            new_name = str(payload.get('name') or '').strip()[:80]
+            if not new_name:
+                raise HTTPException(400, 'กรุณาระบุชื่อโฟลเดอร์เรื่อง')
+            dup = next(
+                (f for f in lib['folders'] if f['id'] != fid and f['name'].casefold() == new_name.casefold()),
+                None,
+            )
+            if dup is not None:
+                raise HTTPException(400, f'มีโฟลเดอร์ชื่อ "{dup["name"]}" อยู่แล้ว')
+            folder['name'] = new_name
+        if 'pinned' in payload:
+            want_pin = bool(payload.get('pinned'))
+            folder['pinned'] = want_pin
+            pinned_list = [x for x in (lib.get('pinned_folders') or []) if x != fid]
+            if want_pin:
+                pinned_list.append(fid)
+            lib['pinned_folders'] = pinned_list
+        if payload.get('touch_recent'):
+            _touch_recent_folder(lib, fid)
+        saved = save_style_library(lib)
+        updated = next((f for f in saved['folders'] if f['id'] == fid), folder)
+        return dict(ok=True, folder=updated, library=saved)
 
 
 @app.delete('/api/library/folders/{folder_id}')
@@ -2183,6 +2270,8 @@ def api_save_library_style(d: dict):
             'created_at': int(now_ts()),
         }
         lib['styles'].append(entry)
+        if fid:
+            _touch_recent_folder(lib, fid)
         saved = save_style_library(lib)
         return dict(ok=True, style=entry, folder=created_folder, library=saved)
 
