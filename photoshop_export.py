@@ -156,6 +156,7 @@ def _apply_custom_fonts(folder,job,cancel=None):
             'alignment':str(t.get('alignment') or 'center'),
             'color_spans':list(t.get('color_spans') or []),
             'font_spans':list(t.get('font_spans') or []),
+            'motion_blur':t.get('motion_blur') or None,
             'cx':float(t['center'][0]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][0])+float(t['box'][2]))*0.5,
             'cy':float(t['center'][1]) if (isinstance(t.get('center'),list) and len(t['center'])==2) else (float(t['box'][1])+float(t['box'][3]))*0.5,
         } for t in custom],
@@ -192,15 +193,23 @@ try {
     if (!target && _slug(it.choice) === 'tfphetai') target = _slugMap['tfphethai'];
     if (!target) {
       _warns.push('ไม่พบฟอนต์ ' + (it.choice || it.ps) + ' ใน Photoshop (ใช้ฟอนต์เริ่มต้นแทน — กรุณาติดตั้งฟอนต์ลงใน Windows แล้วรีสตาร์ท Photoshop)');
+      if (it.motion_blur && it.motion_blur.enabled) {
+        try {
+          var lyrFb = _grp.artLayers.getByName(it.name);
+          applyTextMotionBlurSmartFilter(_doc, lyrFb, it, false);
+        } catch (eMbFb) {}
+      }
       continue;
     }
     var lyr = _grp.artLayers.getByName(it.name);
     var hasRot = Math.abs(it.rot || 0) >= 0.05;
     if (hasRot) lyr.rotate(-it.rot, AnchorPosition.MIDDLECENTER);
     lyr.textItem.font = target;
-    lyr.textItem.size = new UnitValue(it.size * _ptScale, 'pt');
+    var reqSizePt = it.size * _ptScale;
+    var appliedSizePt = reqSizePt > 1296.0 ? 1296.0 : reqSizePt;
+    lyr.textItem.size = new UnitValue(appliedSizePt, 'pt');
     if ((it.color_spans && it.color_spans.length) || (it.font_spans && it.font_spans.length)) {
-      applyTextColorSpans(_doc, lyr, it, false, it.size * _ptScale, target);
+      applyTextColorSpans(_doc, lyr, it, false, appliedSizePt, target);
     }
     if (hasRot) lyr.rotate(it.rot, AnchorPosition.MIDDLECENTER);
     var bnd = lyr.bounds;
@@ -208,6 +217,9 @@ try {
     var curCy = (bnd[1].as('px') + bnd[3].as('px')) / 2.0;
     if (Math.abs(it.cx - curCx) >= 0.25 || Math.abs(it.cy - curCy) >= 0.25) {
       lyr.translate(new UnitValue(it.cx - curCx, 'px'), new UnitValue(it.cy - curCy, 'px'));
+    }
+    if (it.motion_blur && it.motion_blur.enabled) {
+      applyTextMotionBlurSmartFilter(_doc, lyr, it, false);
     }
   }
   var opts = new PhotoshopSaveOptions(); opts.layers = true;
@@ -616,6 +628,9 @@ def _export_psd_photoshop(image,page,destination,include_text=True,cancel=None):
         folder=Path(temporary).resolve();job=prepare_job(folder,image,page,include_text)
         base_job=copy.deepcopy(job)
         for item in base_job['texts']:
+            orig_font=item.get('font')
+            if orig_font and orig_font!=FONT_POSTSCRIPT and isinstance(item.get('motion_blur'),dict) and item['motion_blur'].get('enabled'):
+                item['defer_motion_blur']=True
             item['font']=FONT_POSTSCRIPT
             if item.get('rotation') and not item.get('bubble_quad'):
                 b_ref=item['bubble_box']

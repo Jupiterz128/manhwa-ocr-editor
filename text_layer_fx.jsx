@@ -153,6 +153,37 @@ function applyTextFX(doc, layer, data, photopea) {
     executeAction(c("setd"), cmd, DialogModes.NO);
 }
 
+function applyTextMotionBlurSmartFilter(doc, layer, data, photopea) {
+    var mb = data && data.motion_blur;
+    if (!(mb && mb.enabled)) return null;
+    var rawDist = Number(mb.distance);
+    if (!isFinite(rawDist) || rawDist <= 0) return null;
+    var mbDist = Math.max(1, Math.min(150, Math.round(rawDist)));
+    var rawAng = Number(mb.angle);
+    if (!isFinite(rawAng)) rawAng = 0;
+    while (rawAng > 90) rawAng -= 180;
+    while (rawAng < -90) rawAng += 180;
+    var mbAngle = Math.round(rawAng);
+    if (mbAngle > 90) mbAngle -= 180;
+    else if (mbAngle < -90) mbAngle += 180;
+
+    var origName = layer && layer.name ? String(layer.name) : "";
+    doc.activeLayer = layer;
+    var c = function(key) { return photopea ? stringIDToTypeID(key.replace(/ +$/, "")) : charIDToTypeID(key); };
+    // 1) Convert the styled Type Layer into a Smart Object so Thai text & Layer Styles remain editable inside.
+    executeAction(stringIDToTypeID("newPlacedLayer"), new ActionDescriptor(), DialogModes.NO);
+    var smartLayer = doc.activeLayer;
+    if (smartLayer && origName && smartLayer.name !== origName) {
+        try { smartLayer.name = origName; } catch (eNm) {}
+    }
+    // 2) Attach non-destructive Motion Blur Smart Filter (MtnB) with exact Photoshop Angle & Distance (px).
+    var mbDesc = new ActionDescriptor();
+    mbDesc.putInteger(c("Angl"), mbAngle);
+    mbDesc.putUnitDouble(c("Dstn"), c("#Pxl"), mbDist);
+    executeAction(c("MtnB"), mbDesc, DialogModes.NO);
+    return { enabled: true, angle: mbAngle, distance: mbDist, smart_object: true };
+}
+
 function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
     var spans = (data && data.color_spans && data.color_spans.length) ? data.color_spans : [];
     var fontSpans = (data && data.font_spans && data.font_spans.length) ? data.font_spans : [];
@@ -245,7 +276,7 @@ function applyTextColorSpans(doc, layer, data, photopea, sizeVal, fontPs) {
         }
         if (sp.size !== undefined && sp.size !== null && sp.size !== "") {
             var spSzPx = Number(sp.size);
-            if (!isNaN(spSzPx) && spSzPx >= 6 && spSzPx <= 220) {
+            if (!isNaN(spSzPx) && spSzPx >= 6 && spSzPx <= 1000) {
                 var spSzUnit = photopea ? spSzPx : (spSzPx * ptScale);
                 cleanSizes.push({ start: st, end: en, size: spSzUnit });
             }

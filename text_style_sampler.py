@@ -1,8 +1,14 @@
 """Conservative source lettering analysis. All colour distances are CIE76."""
 import copy
+import math
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
+MAX_FONT_SIZE = 1000.0
+MIN_FONT_SIZE = 6.0
+MOTION_BLUR_MIN_DISTANCE = 1
+MOTION_BLUR_MAX_DISTANCE = 150
 
 DEFAULTS = {
     'stroke': {
@@ -42,6 +48,11 @@ DEFAULTS = {
         'opacity': 75,
         'spread': 10,
         'size': 12,
+    },
+    'motion_blur': {
+        'enabled': False,
+        'angle': 0,
+        'distance': 16,
     },
 }
 
@@ -85,7 +96,7 @@ def _clean_span_size(val):
     fv = float(val)
     if not np.isfinite(fv):
         return None
-    clamped = max(6.0, min(220.0, fv))
+    clamped = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, fv))
     if abs(clamped - round(clamped)) < 1e-6:
         return int(round(clamped))
     return round(clamped, 2)
@@ -103,7 +114,7 @@ def normalize_color_spans(raw_spans, text_len=None):
 
     Each span stores `{start, end}` plus any subset of:
     - `color`: `'#rrggbb'`
-    - `size`: float/int canvas-pixel font size (`6..220`)
+    - `size`: float/int canvas-pixel font size (`6..1000`)
     - `font`: Studio font choice name (`str`)
 
     100% backward-compatible with legacy color-only `color_spans`.
@@ -293,6 +304,104 @@ def _normalize_stops(raw_stops, fallback_start, fallback_end):
     return cleaned[:24]
 
 
+def _normalize_motion_blur_angle(deg):
+    """Normalize Motion Blur angle to Photoshop's [-90, 90] degree convention (0°=horizontal, 90°=vertical)."""
+    a = float(deg)
+    while a > 90.0:
+        a -= 180.0
+    while a < -90.0:
+        a += 180.0
+    a_i = int(round(a))
+    if a_i > 90:
+        a_i -= 180
+    elif a_i < -90:
+        a_i += 180
+    return a_i
+
+
+def build_motion_blur_kernel(angle_deg, distance):
+    """Build a normalized 1D linear directional Motion Blur box kernel matching Photoshop MtnB.
+
+    Photoshop angle convention (in screen coordinates x-right, y-down):
+      - 0°   = horizontal (dx=+1, dy=0)
+      - 90°  = vertical   (dx=0, dy=-1)
+      - +45° = bottom-left to top-right `/` (dx=+cos45, dy=-sin45)
+      - -45° = top-left to bottom-right `\\` (dx=+cos45, dy=+sin45)
+    """
+    d = float(max(MOTION_BLUR_MIN_DISTANCE, min(MOTION_BLUR_MAX_DISTANCE, int(round(float(distance or 1))))))
+    if d <= 1.0:
+        return np.array([[1.0]], dtype=np.float32)
+    ang = _normalize_motion_blur_angle(angle_deg)
+    rad = math.radians(float(ang))
+    ux = math.cos(rad)
+    uy = -math.sin(rad)
+    half_len = (d - 1.0) * 0.5
+    hx = 0 if abs(ux) < 1e-6 else int(math.ceil(abs(ux) * half_len)) + 1
+    hy = 0 if abs(uy) < 1e-6 else int(math.ceil(abs(uy) * half_len)) + 1
+    kw = 2 * hx + 1
+    kh = 2 * hy + 1
+    kernel = np.zeros((kh, kw), dtype=np.float32)
+    n_samples = max(int(math.ceil(d * 8.0)), 32)
+    ts = np.linspace(-half_len, half_len, n_samples, dtype=np.float64)
+    xs = hx + ts * ux
+    ys = hy + ts * uy
+    x0 = np.clip(np.floor(xs).astype(np.int32), 0, kw - 1)
+    y0 = np.clip(np.floor(ys).astype(np.int32), 0, kh - 1)
+    x1 = np.minimum(kw - 1, x0 + 1)
+    y1 = np.minimum(kh - 1, y0 + 1)
+    fx = np.clip(xs - x0, 0.0, 1.0).astype(np.float32)
+    fy = np.clip(ys - y0, 0.0, 1.0).astype(np.float32)
+    w = np.float32(1.0 / float(n_samples))
+    np.add.at(kernel, (y0, x0), w * (1.0 - fx) * (1.0 - fy))
+    if kw > 1:
+        np.add.at(kernel, (y0, x1), w * fx * (1.0 - fy))
+    if kh > 1:
+        np.add.at(kernel, (y1, x0), w * (1.0 - fx) * fy)
+    if kw > 1 and kh > 1:
+        np.add.at(kernel, (y1, x1), w * fx * fy)
+    total = float(kernel.sum())
+    if total > 0.0:
+        kernel /= np.float32(total)
+    return kernel
+
+
+def apply_motion_blur_rgba(tile_rgba, angle_deg=0, distance=16):
+    """Apply Photoshop-parity 1D directional Motion Blur on Premultiplied RGBA with safe transparent padding.
+
+    Expands transparent border by at least `ceil(distance) + 8` px on all four sides so blur tails
+    and Thai diacritics are never clipped, and blurs in premultiplied RGBA to prevent dark edge fringes.
+    """
+    rgba = tile_rgba.convert('RGBA')
+    dist = max(0, min(MOTION_BLUR_MAX_DISTANCE, int(round(float(distance or 0)))))
+    if dist <= 0:
+        return rgba
+    pad = int(math.ceil(float(dist))) + 8
+    padded = ImageOps.expand(rgba, border=pad, fill=(0, 0, 0, 0))
+    if dist <= 1:
+        return padded
+    kernel = build_motion_blur_kernel(angle_deg, dist)
+    arr = np.asarray(padded, dtype=np.float32)
+    a = arr[:, :, 3] * (1.0 / 255.0)
+    pm = np.empty_like(arr, dtype=np.float32)
+    pm[:, :, 0] = arr[:, :, 0] * a
+    pm[:, :, 1] = arr[:, :, 1] * a
+    pm[:, :, 2] = arr[:, :, 2] * a
+    pm[:, :, 3] = a
+    blurred = cv2.filter2D(pm, cv2.CV_32F, kernel, borderType=cv2.BORDER_CONSTANT)
+    out_a = np.clip(blurred[:, :, 3], 0.0, 1.0)
+    mask = out_a > (0.25 / 255.0)
+    safe_a = np.where(mask, out_a, 1.0)
+    out = np.zeros_like(arr, dtype=np.uint8)
+    for ch in range(3):
+        out[:, :, ch] = np.where(
+            mask,
+            np.clip(np.round(blurred[:, :, ch] / safe_a), 0.0, 255.0),
+            0.0,
+        ).astype(np.uint8)
+    out[:, :, 3] = np.clip(np.round(out_a * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode='RGBA')
+
+
 def effects(layer=None):
     style = copy.deepcopy(DEFAULTS)
     src = layer or {}
@@ -395,6 +504,18 @@ def effects(layer=None):
         sz = og_in.get('size')
         if isinstance(sz, (int, float)) and not isinstance(sz, bool) and np.isfinite(sz):
             og['size'] = max(0, min(250, int(round(float(sz)))))
+
+    # Motion Blur Smart Filter (`MtnB`)
+    mb_in = src.get('motion_blur', {})
+    if isinstance(mb_in, dict):
+        mb = style['motion_blur']
+        mb['enabled'] = mb_in.get('enabled', mb['enabled']) is True
+        ang = mb_in.get('angle')
+        if isinstance(ang, (int, float)) and not isinstance(ang, bool) and np.isfinite(ang):
+            mb['angle'] = _normalize_motion_blur_angle(ang)
+        dist = mb_in.get('distance')
+        if isinstance(dist, (int, float)) and not isinstance(dist, bool) and np.isfinite(dist):
+            mb['distance'] = max(MOTION_BLUR_MIN_DISTANCE, min(MOTION_BLUR_MAX_DISTANCE, int(round(float(dist)))))
     return style
 
 
@@ -631,15 +752,39 @@ def _blend_solid_layer_onto_canvas(canvas_rgba, left, top, alpha_f, color_rgb, m
 
 
 def composite_styled_tile(canvas_rgba, tile, layer, center_xy, ssaa_scale=1):
-    """Composite a rendered text glyph tile with all 4 Photoshop FX onto `canvas_rgba` using true blend modes.
+    """Composite a rendered text glyph tile with all Photoshop FX onto `canvas_rgba` using true blend modes.
 
     When `ssaa_scale > 1`, `tile` is expected at `ssaa_scale`× resolution: Gradient Overlay, Color Overlay,
     Stroke, and Outer Glow are evaluated at `ssaa_scale`× and downsampled back to 1× via premultiplied-alpha
     LANCZOS before compositing onto `canvas_rgba`.
+    When Motion Blur is enabled (`distance > 0`), the complete styled tile (matching a Photoshop Smart Object)
+    is blurred directionally on premultiplied RGBA with safe transparent padding before compositing at `center_xy`.
     """
     style = effects(layer)
-    stroke, grad, co, og = style['stroke'], style['gradient'], style['color_overlay'], style['outer_glow']
+    stroke, grad, co, og, mb = (
+        style['stroke'],
+        style['gradient'],
+        style['color_overlay'],
+        style['outer_glow'],
+        style['motion_blur'],
+    )
     sc = max(1, int(ssaa_scale or 1))
+    if mb['enabled'] and mb['distance'] > 0:
+        styled_1x = _styled_tile_core(tile, style, sc, crop_result=False)
+        blurred = apply_motion_blur_rgba(styled_1x, angle_deg=mb['angle'], distance=mb['distance'])
+        cx, cy = float(center_xy[0]), float(center_xy[1])
+        left = int(round(cx - blurred.width / 2.0))
+        top = int(round(cy - blurred.height / 2.0))
+        cw, ch = canvas_rgba.size
+        dx0 = max(0, left)
+        dy0 = max(0, top)
+        dx1 = min(cw, left + blurred.width)
+        dy1 = min(ch, top + blurred.height)
+        if dx1 > dx0 and dy1 > dy0:
+            sx0 = dx0 - left
+            sy0 = dy0 - top
+            canvas_rgba.alpha_composite(blurred, (dx0, dy0), (sx0, sy0, sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)))
+        return
     if sc > 1:
         from windows_text import downsample_alpha_f32, downsample_rgba_premultiplied, pad_rgba_to_scale_multiple
         fill_tile, (w_1x, h_1x) = pad_rgba_to_scale_multiple(tile, sc, min_margin_1x=0)
@@ -795,8 +940,7 @@ def composite_styled_tile(canvas_rgba, tile, layer, center_xy, ssaa_scale=1):
         canvas_rgba.alpha_composite(fill_tile_1x, (dx0, dy0), (sx0, sy0, sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)))
 
 
-def styled_tile(tile, layer, ssaa_scale=1):
-    style = effects(layer)
+def _styled_tile_core(tile, style, ssaa_scale=1, crop_result=True):
     stroke, grad, co, og = style['stroke'], style['gradient'], style['color_overlay'], style['outer_glow']
     sc = max(1, int(ssaa_scale or 1))
     if sc > 1:
@@ -907,10 +1051,21 @@ def styled_tile(tile, layer, ssaa_scale=1):
             tile = glow_layer
     if sc > 1:
         tile = downsample_rgba_premultiplied(tile, (cur_w_1x, cur_h_1x))
-        bb = tile.getchannel('A').getbbox()
-        if bb:
-            tile = tile.crop(bb)
+        if crop_result:
+            bb = tile.getchannel('A').getbbox()
+            if bb:
+                tile = tile.crop(bb)
     return tile
+
+
+def styled_tile(tile, layer, ssaa_scale=1):
+    style = effects(layer)
+    mb = style['motion_blur']
+    has_mb = bool(mb['enabled'] and mb['distance'] > 0)
+    res = _styled_tile_core(tile, style, ssaa_scale=ssaa_scale, crop_result=not has_mb)
+    if has_mb:
+        return apply_motion_blur_rgba(res, angle_deg=mb['angle'], distance=mb['distance'])
+    return res
 
 
 def _wrap_ps_angle(deg):

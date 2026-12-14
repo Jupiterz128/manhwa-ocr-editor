@@ -610,7 +610,7 @@ def _extract_color_spans(
                 except (TypeError, ValueError):
                     raw_run_fs = 0.0
                 if raw_run_fs > 0.0:
-                    run_sz = round(max(6.0, min(220.0, raw_run_fs * sy)), 2)
+                    run_sz = round(max(6.0, min(1000.0, raw_run_fs * sy)), 2)
                     if abs(run_sz - base_sz) >= 0.45:
                         span_props['size'] = int(round(run_sz)) if abs(run_sz - round(run_sz)) < 0.05 else run_sz
             if base_fc is not None and 'Font' in ss:
@@ -804,7 +804,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
         # In PSD TySh EngineData, `FontSize * transform_scale_y` is stored in canvas-pixel units
         # (72-DPI reference space) across 72/96/150/300 DPI documents, matching Photoshop's UI
         # `size_pt = size_px * (72 / doc_dpi)` and Photopea's `UnitValue(size_px, 'px')` 1:1.
-        font_size = round(max(6.0, min(220.0, raw_font_size * scale_y)), 2)
+        font_size = round(max(6.0, min(1000.0, raw_font_size * scale_y)), 2)
         font_size_pt = round(font_size_px_to_pt(font_size, doc_dpi), 2)
 
         font_idx = int(_unwrap(ss.get('Font', 0)) or 0)
@@ -889,6 +889,7 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'gradient': fx_style['gradient'],
                 'color_overlay': fx_style['color_overlay'],
                 'outer_glow': fx_style['outer_glow'],
+                'motion_blur': fx_style['motion_blur'],
                 'manual_effects': bool(has_fx),
             }
             for ck, cv in CHARACTER_STYLE.items():

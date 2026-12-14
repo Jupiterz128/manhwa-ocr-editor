@@ -305,9 +305,18 @@
             item.antiAliasMethod=AntiAlias.SHARP;
             item.position=[targetCx,rect[1]+sizePx];
             // Strictly preserve the exact font size (px -> pt using document.resolution) without auto-shrinking.
+            var origSizePt=sizePt;
+            var sizeScaleFactor=1.0;
+            if(sizePt>1296.0) {
+                sizeScaleFactor=sizePt/1296.0;
+                sizePt=1296.0;
+            }
             item.size=new UnitValue(sizePt,'pt');
             if((data.color_spans && data.color_spans.length) || (data.font_spans && data.font_spans.length)) {
                 applyTextColorSpans(document,layer,data,false,sizePt,job.font);
+            }
+            if(sizeScaleFactor>1.0001) {
+                layer.resize(sizeScaleFactor*100.0,sizeScaleFactor*100.0,AnchorPosition.MIDDLECENTER);
             }
             var b=bounds(layer);
             if(b[2]>b[0] && b[3]>b[1]) {
@@ -334,12 +343,21 @@
             if(item.tracking!==0 || item.autoKerning!==AutoKernType.METRICS || item.antiAliasMethod!==AntiAlias.SHARP ||
                 item.horizontalScale!==100 || item.verticalScale!==100 || item.baselineShift.as('pt')!==0 || item.language!==Language.ENGLISHUK)
                 throw new Error('Character settings were not preserved: '+data.name);
-            applyTextFX(document,layer,data);
-            report.text_layers.push({id:data.id,name:layer.name,text:item.contents,font:item.font,
-                font_size:sizePx,font_size_pt:item.size.as('pt'),resolution:docRes,auto_leading:item.useAutoLeading,color:item.color.rgb.hexValue,bounds:b,box:rect,rotation:data.rotation || 0,
+            applyTextFX(document,layer,data,false);
+            var repEntry={id:data.id,name:layer.name,text:item.contents,font:item.font,
+                font_size:sizePx,font_size_pt:origSizePt,resolution:docRes,auto_leading:item.useAutoLeading,color:item.color.rgb.hexValue,bounds:b,box:rect,rotation:data.rotation || 0,
                 tracking:item.tracking,kerning:String(item.autoKerning),antialias:String(item.antiAliasMethod),
                 horizontal_scale:item.horizontalScale,vertical_scale:item.verticalScale,baseline_shift:item.baselineShift.as('pt'),
-                language:String(item.language),auto_leading_amount:item.autoLeadingAmount});
+                language:String(item.language),auto_leading_amount:item.autoLeadingAmount,
+                smart_object:false,motion_blur:null};
+            if(!data.defer_motion_blur) {
+                var mbInfo=applyTextMotionBlurSmartFilter(document,layer,data,false);
+                if(mbInfo) {
+                    repEntry.smart_object=true;
+                    repEntry.motion_blur=mbInfo;
+                }
+            }
+            report.text_layers.push(repEntry);
         }
         // Strictly enforce bottom-to-top Layer Stack Z-order:
         // 1) Bottom: Original Image (preserving original visibility)

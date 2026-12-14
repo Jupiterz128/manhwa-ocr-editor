@@ -2397,7 +2397,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                 pref_rot=raw_rot if abs(raw_rot)>=0.2 else None
                 if isinstance(tl.get('studioTextLayer'),dict):editor_layers[b_obj.id]=tl['studioTextLayer']
                 layer_hints[b_obj.id]=(pref_sz,pref_xy,pref_rot)
-                layer_styles[b_obj.id]={k:tl[k] for k in ('stroke','gradient','color_overlay','outer_glow','color_spans','manual_effects') if tl and k in tl}
+                layer_styles[b_obj.id]={k:tl[k] for k in ('stroke','gradient','color_overlay','outer_glow','motion_blur','color_spans','manual_effects') if tl and k in tl}
             page_bubbles.append(b_obj)
             if t_it.get('id') is not None:
                 mtp_id_to_bid[str(t_it.get('id'))]=b_obj.id
@@ -2431,7 +2431,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             raw_rot=float(tl.get('rot') or 0.0)
             pref_rot=raw_rot if abs(raw_rot)>=0.2 else None
             layer_hints[b_obj.id]=(pref_sz,(cx,cy),pref_rot)
-            layer_styles[b_obj.id]={k:tl[k] for k in ('stroke','gradient','color_overlay','outer_glow','color_spans','manual_effects') if tl and k in tl}
+            layer_styles[b_obj.id]={k:tl[k] for k in ('stroke','gradient','color_overlay','outer_glow','motion_blur','color_spans','manual_effects') if tl and k in tl}
             page_bubbles.append(b_obj)
 
         page_bubbles.sort(key=lambda b:(b.box[1],b.box[0]))
@@ -2621,7 +2621,7 @@ def write_mtp(path, tasks, preset_map, cancel, emit):
                 col='#FFFFFF' if (b.text_layer and b.text_layer.get('color')==[255,255,255]) else '#000000'
                 tl_list.append({
                     **({'studioTextLayer':b.text_layer} if b.text_layer and 'editor_box' in b.text_layer else {}),
-                    **{k:b.text_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','color_spans','manual_effects') if b.text_layer and k in b.text_layer},
+                    **{k:b.text_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','motion_blur','color_spans','manual_effects') if b.text_layer and k in b.text_layer},
                     **({'studioLockedFrameType':ft} if b.frame_type_locked else {}),
                     'id':layer_id,'type':'text','number':b_i,
                     'text':(b.text_layer.get('text') if b.text_layer else None) or b.translation,
@@ -4755,7 +4755,7 @@ class ManhwaOCRApp:
             atomic_json(path,data)
             for p in self.pages:
                 self.cache.put('text-effects:v1:'+p.id,{b.id:{k:b.text_layer[k] for k in
-                    ('stroke','gradient','color_overlay','outer_glow','color_spans','manual_effects') if k in b.text_layer} for b in p.bubbles if b.text_layer})
+                    ('stroke','gradient','color_overlay','outer_glow','motion_blur','color_spans','manual_effects') if k in b.text_layer} for b in p.bubbles if b.text_layer})
             self.project_path=path
             self.dirty=False
             self.status.set('บันทึกโปรเจกต์แล้ว: '+str(path))
@@ -5235,7 +5235,7 @@ class ManhwaOCRApp:
             messagebox.showinfo('เลือกกรอบก่อน','คลิกเลือกกรอบคำพูดก่อนปรับขนาดฟอนต์');return
         ref=targets[-1]
         cur=int(round(ref.text_layer.get('font_size',0))) if ref.text_layer else int(getattr(ref,'custom_size',0) or self.font_size_var.get() or 24)
-        new_sz=int(np.clip((cur if cur>=6 else 24)+int(delta),6,180))
+        new_sz=int(np.clip((cur if cur>=6 else 24)+int(delta),6,1000))
         self.font_size_var.set(new_sz)
         self._apply_text_style_to_targets(targets,custom_size=new_sz)
 
@@ -5245,7 +5245,7 @@ class ManhwaOCRApp:
         targets=self._selected_page_bubbles()
         if not targets:
             messagebox.showinfo('เลือกกรอบก่อน','คลิกเลือกกรอบคำพูดก่อนกำหนดขนาดฟอนต์');return
-        try:new_sz=int(np.clip(int(self.font_size_var.get()),6,180))
+        try:new_sz=int(np.clip(int(self.font_size_var.get()),6,1000))
         except (tk.TclError,ValueError):return
         self.font_size_var.set(new_sz)
         self._apply_text_style_to_targets(targets,custom_size=new_sz)

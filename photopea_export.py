@@ -553,12 +553,16 @@ def _photopea_build_pass2_script(payload):
                 }
                 b = bpx(lyr);
                 var colHex = hex2(data.color[0]) + hex2(data.color[1]) + hex2(data.color[2]);
+                var lyrName = lyr.name;
+                var lyrText = item.contents;
+                var lyrFont = item.font;
                 applyTextFX(doc,lyr,data,true);
+                var mbInfo = applyTextMotionBlurSmartFilter(doc,lyr,data,true);
                 report.text_layers.push({
                     id: data.id,
-                    name: lyr.name,
-                    text: item.contents,
-                    font: item.font,
+                    name: lyrName,
+                    text: lyrText,
+                    font: lyrFont,
                     font_size: size,
                     font_size_pt: sizePt,
                     resolution: docRes,
@@ -567,6 +571,8 @@ def _photopea_build_pass2_script(payload):
                     bounds: b,
                     box: rect,
                     rotation: data.rotation || 0,
+                    smart_object: Boolean(mbInfo),
+                    motion_blur: mbInfo,
                     tracking: 0,
                     kerning: 'AutoKernType.METRICS',
                     antialias: 'AntiAlias.SHARP',

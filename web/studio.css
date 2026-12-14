@@ -370,7 +370,7 @@ small,p{color:var(--muted)}
 .tb-size button{width:24px;height:24px;padding:0;border-color:transparent;background:transparent;color:#e5e7eb;font-weight:600;border-radius:5px;line-height:1;user-select:none;touch-action:none}
 .tb-size button:hover{background:rgba(255,255,255,.1);color:#fff}
 .tb-size button:active,.tb-size button.holding{background:var(--primary);color:#fff}
-#tbSize{width:40px;height:24px;padding:2px 3px;text-align:center;font:600 12px "JetBrains Mono",Consolas,monospace;background:transparent;border-color:transparent;-moz-appearance:textfield}
+#tbSize{width:46px;height:24px;padding:2px 3px;text-align:center;font:600 12px "JetBrains Mono",Consolas,monospace;background:transparent;border-color:transparent;-moz-appearance:textfield}
 #tbSize:focus{background:var(--card);border-color:var(--primary);outline:none}
 #tbSize::-webkit-inner-spin-button,#tbSize::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
 .tb-unit{font:11px "JetBrains Mono",Consolas,monospace;color:var(--muted);padding-right:3px;user-select:none}
@@ -413,6 +413,30 @@ small,p{color:var(--muted)}
 .fx-glow-meta{font:600 10.5px "JetBrains Mono",Consolas,monospace;color:#9aa3b2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fx-glow-color{flex:0 0 auto;margin-top:0}
 .fx-glow-color input[type=color]{width:30px;min-width:30px;flex:0 0 30px}
+.size-ctrl{display:flex;flex-direction:column;gap:4px;margin:8px 0}
+.size-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;color:var(--muted)}
+.size-head label{margin:0;color:inherit;font-size:inherit}
+.size-num-wrap{display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:5px;border:1px solid var(--border);background:var(--card)}
+.size-num-wrap:focus-within{border-color:var(--primary)}
+.size-num-input{width:48px;height:20px;padding:0 2px;margin:0;border:0;background:transparent;color:#f1f5f9;text-align:right;font:600 12px "JetBrains Mono",Consolas,monospace;-moz-appearance:textfield}
+.size-num-input:focus{outline:none;border:0}
+.size-num-input::-webkit-inner-spin-button,.size-num-input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.size-unit{font:11px "JetBrains Mono",Consolas,monospace;color:var(--muted);user-select:none}
+.size-ctrl input[type=range]{width:100%;margin:0}
+.fx-mb-block{margin:8px 0}
+.fx-mb-row{display:flex;align-items:center;gap:6px;margin:0}
+.fx-mb-row>input[type=checkbox]{flex:0 0 auto;width:15px;height:15px;margin:0;cursor:pointer;accent-color:var(--primary)}
+.fx-mb-head{flex:1 1 auto;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:7px;color:#e5e7eb}
+.fx-mb-label{font-size:12.5px;white-space:nowrap}
+.fx-mb-meta{font:600 10.5px "JetBrains Mono",Consolas,monospace;color:#9aa3b2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fx-mb-controls{display:flex;flex-direction:column;gap:4px;padding-left:21px;margin-top:5px}
+.fx-mb-ctl{display:grid;grid-template-columns:52px minmax(0,1fr) 44px 16px;align-items:center;gap:5px}
+.fx-mb-clbl{font-size:11px;color:var(--muted);white-space:nowrap}
+.fx-mb-ctl input[type=range]{width:100%;min-width:0;margin:0;accent-color:var(--primary)}
+.fx-mb-ctl input[type=number]{width:44px;height:22px;padding:1px 4px;margin:0;text-align:right;font:600 11px "JetBrains Mono",Consolas,monospace;background:var(--card);border:1px solid var(--border);border-radius:5px;color:#f1f5f9;-moz-appearance:textfield}
+.fx-mb-ctl input[type=number]:focus{border-color:var(--primary);outline:none}
+.fx-mb-ctl input[type=number]::-webkit-inner-spin-button,.fx-mb-ctl input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.fx-mb-unit{font:10.5px "JetBrains Mono",Consolas,monospace;color:var(--muted);text-align:left;user-select:none}
 #gradModal,#strokeModal,#outerGlowModal,#colorOverlayModal{position:fixed;top:0;left:0;z-index:26;width:368px;max-width:calc(100vw - 16px);border:1px solid rgba(255,255,255,.15);border-radius:11px;background:rgba(15,16,20,.97);box-shadow:0 18px 48px rgba(0,0,0,.68);visibility:hidden;opacity:0;pointer-events:none;overflow:hidden;user-select:none}
 #strokeModal,#outerGlowModal,#colorOverlayModal{width:348px}
 #gradModal.visible,#strokeModal.visible,#outerGlowModal.visible,#colorOverlayModal.visible{visibility:visible;opacity:1;pointer-events:auto;will-change:transform}

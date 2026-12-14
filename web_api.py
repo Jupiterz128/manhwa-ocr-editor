@@ -1909,6 +1909,7 @@ def _normalize_library_data(raw) -> dict:
             'gradient': norm_fx['gradient'],
             'color_overlay': norm_fx['color_overlay'],
             'outer_glow': norm_fx['outer_glow'],
+            'motion_blur': norm_fx['motion_blur'],
             'font_choice': fc,
             'frame_type': ft,
             'created_at': int(item.get('created_at') or 0),
@@ -2115,6 +2116,7 @@ def api_save_library_style(d: dict):
             'gradient': norm_fx['gradient'],
             'color_overlay': norm_fx['color_overlay'],
             'outer_glow': norm_fx['outer_glow'],
+            'motion_blur': norm_fx['motion_blur'],
             'font_choice': font_choice,
             'frame_type': frame_type,
             'created_at': int(now_ts()),
@@ -3181,7 +3183,7 @@ def text_update(im, page, b, d, font_preset=None):
                         pcy = (ped[1] + ped[3]) / 2.0
                         layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
             if previous.get('manual_effects'):
-                for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'manual_effects'):
+                for field in ('stroke', 'gradient', 'color_overlay', 'outer_glow', 'motion_blur', 'manual_effects'):
                     if field in previous:
                         layer[field] = previous[field]
             if previous and previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
@@ -3213,10 +3215,10 @@ def text_update(im, page, b, d, font_preset=None):
     angle = float(d.get('rotation', layer.get('rotation', 0)))
     size = float(d.get('font_size', layer['font_size']))
     align = d.get('alignment', layer.get('alignment', 'center'))
-    if not -180 <= angle <= 180 or not 6 <= size <= 220 or align not in ('left', 'center', 'right'):
+    if not -180 <= angle <= 180 or not 6 <= size <= 1000 or align not in ('left', 'center', 'right'):
         raise ValueError('รูปแบบข้อความไม่ถูกต้อง')
     w, h = r - x, bt - y
-    max_span = max(float(max(im.width, im.height)) * 4.0, 4000.0)
+    max_span = max(float(max(im.width, im.height)) * 8.0, 12000.0)
     if w > max_span or h > max_span:
         raise ValueError('ขนาดกรอบข้อความใหญ่เกินกำหนด')
     cs, sn = abs(math.cos(math.radians(angle))), abs(math.sin(math.radians(angle)))

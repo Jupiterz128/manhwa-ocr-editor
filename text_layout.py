@@ -1690,7 +1690,7 @@ def fast_direct_layer(image,bubble,translation,font_choice=None,preferred_size=0
     bx0,by0,bx1,by1=[float(v) for v in bubble.box]
     bw=max(24.0,bx1-bx0);bh=max(20.0,by1-by0)
     if preferred_size and preferred_size>=6:
-        size=int(np.clip(round(preferred_size),8,140))
+        size=int(np.clip(round(preferred_size),6,1000))
     else:
         body_r=_visual_body_ratio(info)
         est_body=max(9.0,min(20.0,min(bw,bh)*0.11))
@@ -1751,7 +1751,7 @@ def scale_text_layer(image,bubble,old_layer,sx,sy,shift_y):
     laid_text=str(old_layer.get('text') or raw_text).strip().replace('\r\n','\n').replace('\r','\n')
     render_text,info,chosen=_prepare_render_text_and_font(laid_text,chosen_req)
     old_sz=float(old_layer.get('font_size',24))
-    new_sz=int(np.clip(round(old_sz*min(sx,sy)),6,200))
+    new_sz=int(np.clip(round(old_sz*min(sx,sy)),6,1000))
     tile=rendered_tile(render_text,new_sz,chosen)
     old_b=old_layer.get('box') or bubble.box
     cx=((float(old_b[0])+float(old_b[2]))*0.5)*sx
@@ -1777,7 +1777,7 @@ def scale_text_layer(image,bubble,old_layer,sx,sy,shift_y):
     if c_size>0:out['custom_size']=c_size
     if c_width>0:out['custom_width']=c_width
     if c_off:out['text_offset']=c_off
-    out.update({k:old_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','manual_effects') if k in old_layer})
+    out.update({k:old_layer[k] for k in ('stroke','gradient','color_overlay','outer_glow','motion_blur','manual_effects') if k in old_layer})
     if old_layer.get('color_spans'):
         from text_style_sampler import remap_color_spans
         out['color_spans']=remap_color_spans(old_layer['color_spans'],old_layer.get('text',''),out.get('text',''))
@@ -3259,27 +3259,33 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     overflow_fallback=False
 
     if c_size>0 or c_width>0:
-        target_size=int(np.clip(c_size if c_size>0 else 24,6,220))
+        target_size=int(np.clip(c_size if c_size>0 else 24,6,1000))
         anchor=max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
         base_w=c_width if c_width>0 else max(int(round((bubble.box[2]-bubble.box[0])*.92)),anchor[2]-anchor[0],ed_w)
-        base_w=max(28,min(image.width-8,int(round(base_w))))
+        base_w=max(28,int(round(base_w)) if c_size>0 else min(image.width-8,int(round(base_w))))
         has_nl='\n' in render_text
-        while target_size>6:
-            with TextRenderer(target_size,info.path,info.family,info.weight,info.italic) as renderer:
-                if has_nl and c_width<=0:
-                    lines=[ln.strip() for ln in render_text.split('\n') if ln.strip()] or [render_text.strip()]
-                elif not has_nl and renderer.measure(render_text.strip())[0]<=base_w:
-                    lines=[render_text.strip()]
-                elif not has_nl and prefer_single_line and renderer.measure(render_text.strip())[0]<=min(image.width-12,int(round(base_w*1.12))):
-                    lines=[render_text.strip()]
-                else:
-                    lines=_force_wrap_text(render_text,base_w,renderer)
-                    if not has_nl and 2<=len(lines)<=8:
-                        shaped=manga_wrap(render_text,base_w,renderer,len(lines))
-                        if shaped:
-                            lines=shaped
-                tile=renderer.render(lines)
-            if tile.width<=image.width-6 and tile.height<=image.height-6:
+        while target_size>=6:
+            try:
+                with TextRenderer(target_size,info.path,info.family,info.weight,info.italic) as renderer:
+                    if has_nl and c_width<=0:
+                        lines=[ln.strip() for ln in render_text.split('\n') if ln.strip()] or [render_text.strip()]
+                    elif not has_nl and renderer.measure(render_text.strip())[0]<=base_w:
+                        lines=[render_text.strip()]
+                    elif not has_nl and prefer_single_line and renderer.measure(render_text.strip())[0]<=min(image.width-12,int(round(base_w*1.12))):
+                        lines=[render_text.strip()]
+                    else:
+                        lines=_force_wrap_text(render_text,base_w,renderer)
+                        if not has_nl and 2<=len(lines)<=8:
+                            shaped=manga_wrap(render_text,base_w,renderer,len(lines))
+                            if shaped:
+                                lines=shaped
+                    tile=renderer.render(lines)
+            except ValueError as exc:
+                if 'พื้นที่ข้อความใหญ่เกินไป' in str(exc) and target_size>6:
+                    target_size=max(6,int(round(target_size*0.85)))
+                    continue
+                raise
+            if c_size>0 or (tile.width<=image.width-6 and tile.height<=image.height-6) or target_size<=6:
                 break
             target_size=max(6,target_size-2)
         size=target_size
@@ -3345,7 +3351,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
         cap=min(120,max(comfortable_min,cap))
 
         # Preserve a valid PSD original font size whenever it already fits inside the bubble.
-        pref_size=int(np.clip(round(preferred_size),8,200)) if preferred_size and preferred_size>=8 else 0
+        pref_size=int(np.clip(round(preferred_size),8,1000)) if preferred_size and preferred_size>=8 else 0
         best=None
         used_w_scale=0.86;used_h_scale=0.76
         if pref_size>0:
@@ -3534,7 +3540,7 @@ def fast_wrap_existing_text(text, font_choice, font_size, max_width, *, prefer_s
         return None
     chosen_req=normalize_font_choice(font_choice or FONT_NAME)
     render_txt,info,chosen=_prepare_render_text_and_font(clean_text,chosen_req)
-    sz=max(6,min(220,int(round(float(font_size or 24)))))
+    sz=max(6,min(1000,int(round(float(font_size or 24)))))
     has_nl='\n' in render_txt
     target_w=max(24,int(round(float(max_width or 240))))
     with TextRenderer(sz,info.path,info.family,info.weight,info.italic) as renderer:
@@ -3568,7 +3574,7 @@ def validate_layer(layer):
         box=layer.get(key)
         if not isinstance(box,list) or len(box)!=4 or not all(isinstance(v,(int,float)) and np.isfinite(v) for v in box) or box[2]<=box[0] or box[3]<=box[1]:raise ValueError('พิกัด Text ไม่ถูกต้อง')
     size=layer.get('font_size')
-    if not isinstance(size,(int,float)) or not np.isfinite(size) or not 6<=size<=220:raise ValueError('ขนาด Text ไม่ถูกต้อง')
+    if not isinstance(size,(int,float)) or not np.isfinite(size) or not 6<=size<=1000:raise ValueError('ขนาด Text ไม่ถูกต้อง')
     choice=layer.get('font_choice',FONT_NAME)
     ps_font=layer.get('font')
     _,choices_set=_all_font_choices_cached()
@@ -3640,7 +3646,7 @@ def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
     raw_text=str(layer.get('text') or '').replace('\r\n','\n').replace('\r','\n')
     if not raw_text.strip():
         return None,1
-    size=max(6,min(220,round(float(layer.get('font_size') or 24))))
+    size=max(6,min(1000,round(float(layer.get('font_size') or 24))))
     font_choice=layer.get('font_choice',FONT_NAME)
     render_text,info,_=_prepare_render_text_and_font(raw_text,font_choice)
     lines=render_text.split('\n')
@@ -3706,7 +3712,7 @@ def _render_raw_rich_text_tile_hi(layer, ssaa='auto'):
                         line_spans[li].append(entry)
             pos=l_end+1
 
-    req_scale=choose_ssaa_scale(size) if (ssaa=='auto' or ssaa is None) else max(1,min(4,int(ssaa)))
+    req_scale=(1 if size>220 else choose_ssaa_scale(size)) if (ssaa=='auto' or ssaa is None) else max(1,min(4,int(ssaa)))
     tile=None
     used_scale=1
     for cand_sc in range(req_scale,0,-1):
@@ -3758,7 +3764,7 @@ def render_rich_text_tile(layer, ssaa='auto'):
     tile_hi,used_scale=_render_raw_rich_text_tile_hi(layer,ssaa=ssaa)
     if tile_hi is None:
         return None
-    if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow')):
+    if any((layer.get(k) or {}).get('enabled') for k in ('stroke','gradient','color_overlay','outer_glow','motion_blur')):
         return styled_tile(tile_hi,layer,ssaa_scale=used_scale)
     if used_scale>1:
         padded_hi,target_1x=pad_rgba_to_scale_multiple(tile_hi,used_scale,min_margin_1x=0)
@@ -3789,11 +3795,14 @@ def composite_text_crop(crop,bubbles,origin):
         layer=bubble.text_layer;b=layer['box']
         stroke_cfg=layer.get('stroke') or {}
         glow_cfg=layer.get('outer_glow') or {}
+        mb_cfg=layer.get('motion_blur') or {}
         pad=max(24,int(round(float(layer.get('font_size') or 24)*0.6)))
         if stroke_cfg.get('enabled'):
             pad+=max(1,min(20,int(stroke_cfg.get('size',3))))+4
         if glow_cfg.get('enabled'):
             pad+=min(220,max(6,int(round(int(glow_cfg.get('size',12))*1.5))+6))
+        if mb_cfg.get('enabled') and int(mb_cfg.get('distance',0) or 0)>0:
+            pad+=min(150,int(mb_cfg.get('distance',0)))+12
         if b[2]+pad<=x or b[0]-pad>=x+crop.width or b[3]+pad<=y or b[1]-pad>=y+crop.height:continue
         tile=rendered_tile(layer['text'],layer['font_size'],layer.get('font_choice',FONT_NAME))
         if layer.get('color')==[255,255,255]:
