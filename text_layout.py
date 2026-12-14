@@ -190,21 +190,12 @@ def _strip_edge_punct(tok):
     return (tok or '').strip().rstrip('?!~….,:;ๆฯ)]}”’—-–―～〜？！：；，。、）】」』"\'').lstrip('([{“‘（【「『"\'')
 
 
-def _measure_width_cached(renderer,text):
-    if not text:
-        return 0
+def _get_font_metrics_bucket(renderer):
     rpath=getattr(renderer,'path',None)
     rsize=getattr(renderer,'size',None)
     if rpath is None or rsize is None:
-        return int(renderer.measure(text)[0])
+        return None
     fkey=(str(rpath),str(getattr(renderer,'family','') or ''),int(getattr(renderer,'weight',400) or 400),int(bool(getattr(renderer,'italic',0))),int(rsize))
-    with _FONT_METRICS_LOCK:
-        bucket=_FONT_METRICS_CACHE.get(fkey)
-        if bucket is not None:
-            hit=bucket.get(text)
-            if hit is not None:
-                return hit
-    w=int(renderer.measure(text)[0])
     with _FONT_METRICS_LOCK:
         bucket=_FONT_METRICS_CACHE.get(fkey)
         if bucket is None:
@@ -212,8 +203,22 @@ def _measure_width_cached(renderer,text):
                 _FONT_METRICS_CACHE.pop(next(iter(_FONT_METRICS_CACHE)))
             bucket={}
             _FONT_METRICS_CACHE[fkey]=bucket
-        if len(bucket)<_MAX_FONT_METRICS_ENTRIES:
-            bucket[text]=w
+        return bucket
+
+
+def _measure_width_cached(renderer,text,bucket=None):
+    if not text:
+        return 0
+    if bucket is None:
+        bucket=_get_font_metrics_bucket(renderer)
+    if bucket is None:
+        return int(renderer.measure(text)[0])
+    hit=bucket.get(text)
+    if hit is not None:
+        return hit
+    w=int(renderer.measure(text)[0])
+    if len(bucket)<_MAX_FONT_METRICS_ENTRIES:
+        bucket[text]=w
     return w
 
 _SYSTEM_RE=re.compile(
@@ -3077,19 +3082,25 @@ def _force_wrap_text(text,width,renderer):
     return lines or [text.strip()]
 
 
-def _shape_target_profile(count,shape='oval'):
+@lru_cache(maxsize=32)
+def _shape_target_profile_tuple(count,shape='oval'):
     if count<=1:
-        return np.array([1.0],dtype=float)
+        return (1.0,)
     if shape=='box':
-        return np.ones(count,dtype=float)
+        return (1.0,)*count
     if count==2:
-        prof=np.array([0.96,1.04],dtype=float)
+        raw=(0.96,1.04)
     elif count==3:
-        prof=np.array([0.68,1.00,0.65],dtype=float)
+        raw=(0.68,1.00,0.65)
     else:
-        ys=np.linspace(-0.76,0.76,count)
-        prof=np.sqrt(np.maximum(0.28,1.0-ys*ys))
-    return prof/float(prof.mean())
+        step=1.52/max(1,count-1)
+        raw=tuple(float(max(0.28,1.0-(-0.76+i*step)**2)**0.5) for i in range(count))
+    avg=sum(raw)/float(count)
+    return tuple(v/avg for v in raw)
+
+
+def _shape_target_profile(count,shape='oval'):
+    return np.asarray(_shape_target_profile_tuple(count,shape),dtype=float)
 
 
 def _thai_break_cost(tokens,end_idx,is_last=False):
@@ -3143,64 +3154,55 @@ def _thai_break_cost(tokens,end_idx,is_last=False):
 
 
 def manga_line_score(widths,shape='oval'):
-    if len(widths)<2:return 0.0
-    values=np.asarray(widths,dtype=float);mean=max(1.0,float(values.mean()))
-    target=_shape_target_profile(len(values),shape=shape)
-    score=float(np.mean((values/mean-target)**2))
+    n=len(widths)
+    if n<2:return 0.0
+    mean=sum(widths)/float(n)
+    if mean<1.0:mean=1.0
+    inv_m=1.0/mean
+    target=_shape_target_profile_tuple(n,shape)
+    sq=0.0
+    w_min=widths[0];w_max=widths[0]
+    for i in range(n):
+        w=widths[i]
+        if w<w_min:w_min=w
+        if w>w_max:w_max=w
+        d=w*inv_m-target[i]
+        sq+=d*d
+    score=sq/float(n)
     if shape=='oval':
-        if len(values)==2:
-            # Gentle balance preference; allows slightly wider top OR bottom while rejecting extreme imbalance
-            score+=2.5*min(.15,max(0.0,(values[0]-values[1]+mean*.02)/mean))**2
-        elif len(values)==3:
-            # Strong diamond convexity: middle line MUST be widest
-            score+=14.0*max(0.0,(max(values[0],values[2])-values[1]+mean*.06)/mean)**2
+        if n==2:
+            t=min(.15,max(0.0,(widths[0]-widths[1]+mean*.02)*inv_m))
+            score+=2.5*t*t
+        elif n==3:
+            t=max(0.0,(max(widths[0],widths[2])-widths[1]+mean*.06)*inv_m)
+            score+=14.0*t*t
         else:
-            # 4+ oval lines: interior middle lines wider than top & bottom caps
-            mid_max=float(values[1:-1].max())
-            cap_max=float(max(values[0],values[-1]))
-            score+=8.0*max(0.0,(cap_max-mid_max+mean*.04)/mean)**2
-    score+=max(0.0,.32-float(values.min()/max(1.0,values.max())))**2*4.5
+            mid_max=max(widths[1:-1])
+            cap_max=max(widths[0],widths[-1])
+            t=max(0.0,(cap_max-mid_max+mean*.04)*inv_m)
+            score+=8.0*t*t
+    r=max(0.0,.32-float(w_min)/max(1.0,float(w_max)))
+    score+=r*r*4.5
     return score
 
 
-def _dp_wrap_exact_lines(tokens,width,renderer,count,*,shape='oval'):
-    """Optimal O(K * T^2) DP line-breaker with real pixel width cache, shape profile, and Thai break costs."""
+def _prepare_dp_segments(tokens,width,renderer):
     n_tok=len(tokens)
-    if n_tok<count or count<2:
-        return None
-    # Fast prefix-width upper bound for pruning impossible segments before calling exact renderer.measure()
-    tok_w=[_measure_width_cached(renderer,t) if not t.isspace() else max(2,_measure_width_cached(renderer,' ')) for t in tokens]
+    bucket=_get_font_metrics_bucket(renderer)
+    sp_w=max(2,_measure_width_cached(renderer,' ',bucket))
     pref=[0]*(n_tok+1)
-    for i,w in enumerate(tok_w):
-        pref[i+1]=pref[i]+w
+    pref_bc=[0]*(n_tok+1)
+    for i,t in enumerate(tokens):
+        if t.isspace():
+            pref[i+1]=pref[i]+sp_w
+            pref_bc[i+1]=pref_bc[i]
+        else:
+            pref[i+1]=pref[i]+_measure_width_cached(renderer,t,bucket)
+            pref_bc[i+1]=pref_bc[i]+_base_char_count(t)
     total_line_text=''.join(tokens).strip()
-    total=max(1,_measure_width_cached(renderer,total_line_text))
-    mean=total/float(count)
-    profile=_shape_target_profile(count,shape=shape)
+    total=max(1,_measure_width_cached(renderer,total_line_text,bucket))
     width_prune=int(width*1.35)+24
 
-    # Precompute valid trimmed segments (start, end) -> (trimmed_str, px_width)
-    segments={}
-    for start in range(n_tok):
-        if tokens[start].isspace():
-            continue
-        acc=''
-        for end in range(start+1,n_tok+1):
-            acc+=tokens[end-1]
-            # Skip redundant splits that only add trailing whitespace at end of a segment (except last token)
-            if tokens[end-1].isspace() and end<n_tok:
-                continue
-            if pref[end]-pref[start]>width_prune:
-                break
-            trimmed=acc.strip()
-            if not trimmed:
-                continue
-            sz=_measure_width_cached(renderer,trimmed)
-            if sz>width:
-                break
-            segments[start,end]=(trimmed,sz)
-
-    # Map starting index past leading spaces so transitions seamlessly skip inter-word whitespace
     next_non_ws=[n_tok]*(n_tok+1)
     cur_nw=n_tok
     for idx in range(n_tok-1,-1,-1):
@@ -3208,15 +3210,51 @@ def _dp_wrap_exact_lines(tokens,width,renderer,count,*,shape='oval'):
             cur_nw=idx
         next_non_ws[idx]=cur_nw
 
-    # Count non-space tokens remaining from each index to prune unreachable endings
     rem_words=[0]*(n_tok+1)
     for idx in range(n_tok-1,-1,-1):
         rem_words[idx]=rem_words[idx+1]+(0 if tokens[idx].isspace() else 1)
 
-    start0=next_non_ws[0]
+    brk_costs=[_thai_break_cost(tokens,e,is_last=False) for e in range(n_tok+1)]
+
+    seg_by_start={}
+    for start in range(n_tok):
+        if tokens[start].isspace():
+            continue
+        acc=''
+        row_segs=[]
+        p_s=pref[start]
+        bc_s=pref_bc[start]
+        for end in range(start+1,n_tok+1):
+            acc+=tokens[end-1]
+            if tokens[end-1].isspace() and end<n_tok:
+                continue
+            if pref[end]-p_s>width_prune:
+                break
+            trimmed=acc.strip()
+            if not trimmed:
+                continue
+            sz=_measure_width_cached(renderer,trimmed,bucket)
+            if sz>width:
+                break
+            bc=pref_bc[end]-bc_s
+            orp_mid=2.5 if bc<=1 else (1.0 if bc==2 else 0.0)
+            orp_last=4.0 if bc<=1 else (2.0 if bc==2 else 0.0)
+            row_segs.append((end,trimmed,sz,orp_mid,orp_last,next_non_ws[end],brk_costs[end]))
+        if row_segs:
+            seg_by_start[start]=row_segs
+    return total,next_non_ws[0],rem_words,seg_by_start
+
+
+def _dp_wrap_exact_lines(tokens,width,renderer,count,*,shape='oval',precomputed=None):
+    """Optimal O(K * T^2) DP line-breaker with real pixel width cache, shape profile, and Thai break costs."""
+    n_tok=len(tokens)
+    if n_tok<count or count<2:
+        return None
+    total,start0,rem_words,seg_by_start=precomputed if precomputed is not None else _prepare_dp_segments(tokens,width,renderer)
     if start0>=n_tok:
         return None
-    # Beam-free DP keeping best K=8 partial trajectories per (row, end) for exact full-sequence re-ranking
+    mean=total/float(count)
+    profile=_shape_target_profile(count,shape=shape)
     states={start0:[(0.0,[],[],0.0)]}
     for row in range(count):
         following={}
@@ -3224,36 +3262,40 @@ def _dp_wrap_exact_lines(tokens,width,renderer,count,*,shape='oval'):
         need_after=count-row-1
         prof_r=float(profile[row])
         for s_idx,options in states.items():
-            for end in range(s_idx+1,n_tok+1):
-                seg=segments.get((s_idx,end))
-                if seg is None:
-                    continue
-                nxt=next_non_ws[end]
+            row_segs=seg_by_start.get(s_idx)
+            if not row_segs:
+                continue
+            for end,line,sz,orp_mid,orp_last,nxt,brk_raw in row_segs:
                 if is_last:
                     if nxt<n_tok:
                         continue
+                    brk_cost=0.0
+                    orp_pen=orp_last
+                    dest_key=n_tok
                 else:
                     if rem_words[nxt]<need_after:
                         break
-                line,sz=seg
+                    brk_cost=brk_raw
+                    orp_pen=orp_mid
+                    dest_key=nxt
                 shape_err=(sz/mean-prof_r)**2
-                # For 3-line oval, reward keeping middle line near or above average and caps concise
-                brk_cost=_thai_break_cost(tokens,end,is_last=is_last)
-                orp_pen=_orphan_line_penalty(line,is_last=is_last)
-                step_cost=shape_err*1.85+brk_cost+orp_pen*0.85
-                dest_key=n_tok if is_last else nxt
+                sem_delta=brk_cost+orp_pen*0.85
+                step_cost=shape_err*1.85+sem_delta
                 bucket=following.setdefault(dest_key,[])
-                for cost,lines,widths,sem_sum in options:
-                    conv_pen=0.0
-                    if shape=='oval' and count==3:
+                if shape=='oval' and count==3 and (row==1 or row==2):
+                    for cost,lines,widths,sem_sum in options:
+                        conv_pen=0.0
                         if row==1 and widths and sz<=widths[0]:
                             conv_pen=10.0*((widths[0]-sz+mean*0.05)/mean)**2
                         elif row==2 and len(widths)>=2 and sz>=widths[1]:
                             conv_pen=10.0*((sz-widths[1]+mean*0.05)/mean)**2
-                    bucket.append((cost+step_cost+conv_pen,lines+[line],widths+[sz],sem_sum+brk_cost+orp_pen*0.85))
+                        bucket.append((cost+step_cost+conv_pen,lines+[line],widths+[sz],sem_sum+sem_delta))
+                else:
+                    for cost,lines,widths,sem_sum in options:
+                        bucket.append((cost+step_cost,lines+[line],widths+[sz],sem_sum+sem_delta))
         if not following:
             return None
-        states={k:sorted(opts,key=lambda x:x[0])[:24] for k,opts in following.items()}
+        states={k:sorted(opts,key=lambda x:x[0])[:16] for k,opts in following.items()}
 
     choices=states.get(n_tok,[])
     if not choices:
@@ -3307,9 +3349,10 @@ def smart_thai_wrap(text,width,renderer,*,shape='oval',max_lines=10,prefer_two_o
         return _force_wrap_text(clean_text,width,renderer)
     min_k=max(2,int(np.ceil(total_w/max(1.0,float(width)))))
     hi_k=min(max_lines,non_ws_count,max(min_k+1,3 if shape=='oval' else min_k+1))
+    precomp=_prepare_dp_segments(tokens,width,renderer)
     candidates=[]
     for k in range(min_k,hi_k+1):
-        res=_dp_wrap_exact_lines(tokens,width,renderer,k,shape=shape)
+        res=_dp_wrap_exact_lines(tokens,width,renderer,k,shape=shape,precomputed=precomp)
         if res is None:
             continue
         lines,widths,score=res

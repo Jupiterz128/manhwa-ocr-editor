@@ -156,34 +156,54 @@ class ThaiSmartDiamondWrapTests(unittest.TestCase):
 
             imp_page = psd_import.import_psd_file(psd_path, root / 'extracted')
             by_sub = {b.text_layer['psd_layer_name']: b for b in imp_page.bubbles}
-            # Layer 1 must NOT end any non-last line with dangling 'จะ'
-            l1_lines = by_sub['Layer 1'].text_layer['text'].splitlines()
-            for ln in l1_lines[:-1]:
-                self.assertFalse(ln.rstrip().endswith('จะ'), f'External PSD Layer 1 still dangles จะ: {l1_lines}')
-            # Layer 2 must NOT tear '5 โมงเย็น' / '5 ทุ่มน่ะ'
-            l2_txt = by_sub['Layer 2'].text_layer['text']
-            self.assertIn('5 โมงเย็น', l2_txt, f'External PSD Layer 2 tore 5 โมงเย็น: {l2_txt!r}')
-            self.assertIn('5 ทุ่มน่ะ', l2_txt, f'External PSD Layer 2 tore 5 ทุ่มน่ะ: {l2_txt!r}')
-            # Layer 3 (long single-line external PSD) must be wrapped into multi-line diamond
-            l3_lines = by_sub['Layer 3'].text_layer['text'].splitlines()
-            self.assertGreaterEqual(len(l3_lines), 2, f'External PSD Layer 3 was not wrapped: {l3_lines}')
+            # 1) On initial external .psd import: original line breaks MUST be preserved 100% untouched!
+            self.assertEqual(
+                by_sub['Layer 1'].text_layer['text'],
+                'น่าจะต้องให้เข้ากะดึกนะ จะ\nโอเคหรือเปล่า?',
+                'PSD import must preserve original line breaks verbatim',
+            )
+            self.assertEqual(
+                by_sub['Layer 2'].text_layer['text'],
+                'ตั้งแต่ 5\nโมงเย็นถึง 5\nทุ่มน่ะ',
+                'PSD import must preserve original line breaks verbatim',
+            )
+            self.assertEqual(
+                by_sub['Layer 3'].text_layer['text'],
+                'จริงเหรอ? งั้นวันนี้เข้ามาสัมภาษณ์เลยได้ไหม?',
+                'PSD import must not auto-wrap single-line text on import',
+            )
 
-            # 2) [จัดฟอนต์ตามโปรไฟล์] (apply_font_preset) + manual Enter protection
+            # 2) Clicking [จัดฟอนต์ตามโปรไฟล์] (apply_font_preset) on that .psd runs Thai Smart Diamond/Oval wrapping!
             with patch.object(studio, 'ROOT', root / 'studio_store'), patch.object(tl, 'presets_config_path', return_value=root / 'font_presets.json'):
                 res = studio.open_psd_project({'path': str(psd_path)})
                 key = res['key']
+                # Verify open_psd_project also keeps original PSD breaks before apply_font_preset
+                opened_pages, _ = studio.load(key)
+                opened_by_name = {b.text_layer['psd_layer_name']: b for b in opened_pages[0].bubbles}
+                self.assertEqual(opened_by_name['Layer 1'].text_layer['text'], 'น่าจะต้องให้เข้ากะดึกนะ จะ\nโอเคหรือเปล่า?')
+                self.assertEqual(opened_by_name['Layer 2'].text_layer['text'], 'ตั้งแต่ 5\nโมงเย็นถึง 5\nทุ่มน่ะ')
+                self.assertEqual(opened_by_name['Layer 3'].text_layer['text'], 'จริงเหรอ? งั้นวันนี้เข้ามาสัมภาษณ์เลยได้ไหม?')
+
                 apply_res = studio.apply_font_preset(key, {'preset': '1. มังฮวาเกาหลี', 'all_pages': True})
                 self.assertEqual(apply_res['laid_out'], 3)
                 loaded, _ = studio.load(key)
-                b_map = {b.text_layer.get('psd_layer_name') or b.id: b for b in loaded[0].bubbles}
                 for b in loaded[0].bubbles:
                     t = b.text_layer['text']
+                    lines = t.splitlines()
                     if '5 โมงเย็น' in b.translation.replace('\n', ' '):
-                        self.assertIn('5 โมงเย็น', t)
-                        self.assertIn('5 ทุ่มน่ะ', t)
-                    if 'เข้ากะดึก' in b.translation:
-                        for ln in t.splitlines()[:-1]:
+                        self.assertIn('5 โมงเย็น', t, f'Preset apply tore 5 โมงเย็น: {t!r}')
+                        self.assertIn('5 ทุ่มน่ะ', t, f'Preset apply tore 5 ทุ่มน่ะ: {t!r}')
+                        self.assertLessEqual(len(lines), 2, f'Expected <=2 balanced lines for time phrase: {lines}')
+                    elif 'เข้ากะดึก' in b.translation:
+                        self.assertGreaterEqual(len(lines), 2, f'Expected wrapped lines for Layer 1: {lines}')
+                        for ln in lines[:-1]:
                             self.assertFalse(ln.rstrip().endswith('จะ'), f'Preset apply left dangling จะ: {t!r}')
+                    elif 'สัมภาษณ์' in b.translation:
+                        self.assertGreaterEqual(len(lines), 2, f'Preset apply must wrap long Layer 3 into diamond lines: {lines}')
+                        if len(lines) == 3:
+                            with TextRenderer(int(round(b.text_layer['font_size'])), tl.find_font()[0]) as rr:
+                                ws = [rr.measure(ln)[0] for ln in lines]
+                            self.assertGreater(ws[1], max(ws[0], ws[2]), f'Layer 3 3-line diamond middle not widest: {lines} {ws}')
 
                 # User manually presses Enter in #thai / Mode T -> manual_newlines=True MUST be respected!
                 target_b = loaded[0].bubbles[0]
