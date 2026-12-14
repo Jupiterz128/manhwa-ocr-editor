@@ -171,8 +171,9 @@ article{grid-column:2;position:relative;overflow:hidden;background:var(--bg);bac
 #stage{position:relative;margin:0 auto;transform-origin:0 0;overflow:visible}
 #stage{isolation:isolate}
 #viewport>#stage{grid-column:2;grid-row:2;margin:0}
-#art,#artOrig,#imageOverlays,#paint{position:absolute;inset:0;width:100%;height:100%}
-#art{z-index:-3}
+#art,#artPatches,#artOrig,#imageOverlays,#paint{position:absolute;inset:0;width:100%;height:100%}
+#art{z-index:-4}
+#artPatches{z-index:-3;pointer-events:none;contain:strict}
 #artOrig{z-index:-2;pointer-events:none;visibility:hidden;opacity:0}
 #artOrig.visible{visibility:visible;opacity:1}
 #imageOverlays{z-index:-1;pointer-events:none;overflow:visible}
@@ -423,23 +424,15 @@ small,p{color:var(--muted)}
 .size-num-input::-webkit-inner-spin-button,.size-num-input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
 .size-unit{font:11px "JetBrains Mono",Consolas,monospace;color:var(--muted);user-select:none}
 .size-ctrl input[type=range]{width:100%;margin:0}
-.fx-mb-block{margin:8px 0}
-.fx-mb-row{display:flex;align-items:center;gap:6px;margin:0}
+.fx-mb-row{display:flex;align-items:center;gap:6px;margin:8px 0}
 .fx-mb-row>input[type=checkbox]{flex:0 0 auto;width:15px;height:15px;margin:0;cursor:pointer;accent-color:var(--primary)}
-.fx-mb-head{flex:1 1 auto;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:7px;color:#e5e7eb}
+.fx-mb-btn{flex:1 1 auto;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:7px;color:#e5e7eb;text-align:left}
+.fx-mb-btn:hover{background:#1f222c;border-color:rgba(94,106,210,.55)}
 .fx-mb-label{font-size:12.5px;white-space:nowrap}
 .fx-mb-meta{font:600 10.5px "JetBrains Mono",Consolas,monospace;color:#9aa3b2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fx-mb-controls{display:flex;flex-direction:column;gap:4px;padding-left:21px;margin-top:5px}
-.fx-mb-ctl{display:grid;grid-template-columns:52px minmax(0,1fr) 44px 16px;align-items:center;gap:5px}
-.fx-mb-clbl{font-size:11px;color:var(--muted);white-space:nowrap}
-.fx-mb-ctl input[type=range]{width:100%;min-width:0;margin:0;accent-color:var(--primary)}
-.fx-mb-ctl input[type=number]{width:44px;height:22px;padding:1px 4px;margin:0;text-align:right;font:600 11px "JetBrains Mono",Consolas,monospace;background:var(--card);border:1px solid var(--border);border-radius:5px;color:#f1f5f9;-moz-appearance:textfield}
-.fx-mb-ctl input[type=number]:focus{border-color:var(--primary);outline:none}
-.fx-mb-ctl input[type=number]::-webkit-inner-spin-button,.fx-mb-ctl input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
-.fx-mb-unit{font:10.5px "JetBrains Mono",Consolas,monospace;color:var(--muted);text-align:left;user-select:none}
-#gradModal,#strokeModal,#outerGlowModal,#colorOverlayModal{position:fixed;top:0;left:0;z-index:26;width:368px;max-width:calc(100vw - 16px);border:1px solid rgba(255,255,255,.15);border-radius:11px;background:rgba(15,16,20,.97);box-shadow:0 18px 48px rgba(0,0,0,.68);visibility:hidden;opacity:0;pointer-events:none;overflow:hidden;user-select:none}
-#strokeModal,#outerGlowModal,#colorOverlayModal{width:348px}
-#gradModal.visible,#strokeModal.visible,#outerGlowModal.visible,#colorOverlayModal.visible{visibility:visible;opacity:1;pointer-events:auto;will-change:transform}
+#gradModal,#strokeModal,#outerGlowModal,#colorOverlayModal,#motionBlurModal{position:fixed;top:0;left:0;z-index:26;width:368px;max-width:calc(100vw - 16px);border:1px solid rgba(255,255,255,.15);border-radius:11px;background:rgba(15,16,20,.97);box-shadow:0 18px 48px rgba(0,0,0,.68);visibility:hidden;opacity:0;pointer-events:none;overflow:hidden;user-select:none}
+#strokeModal,#outerGlowModal,#colorOverlayModal,#motionBlurModal{width:348px}
+#gradModal.visible,#strokeModal.visible,#outerGlowModal.visible,#colorOverlayModal.visible,#motionBlurModal.visible{visibility:visible;opacity:1;pointer-events:auto;will-change:transform}
 .sm-sec-title{font:600 11px "JetBrains Mono",Consolas,sans-serif;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);padding-top:2px;border-bottom:1px solid var(--border);padding-bottom:4px}
 .sm-color-wrap{display:flex;align-items:center;gap:8px;min-width:0}
 .sm-color-wrap input[type=color]{width:42px;min-width:42px;flex:0 0 42px;height:26px;padding:2px;cursor:pointer}
@@ -664,6 +657,7 @@ html[data-ui-scale="90"] #gradModal,html[data-ui-scale="85"] #gradModal,
 html[data-ui-scale="90"] #strokeModal,html[data-ui-scale="85"] #strokeModal,
 html[data-ui-scale="90"] #outerGlowModal,html[data-ui-scale="85"] #outerGlowModal,
 html[data-ui-scale="90"] #colorOverlayModal,html[data-ui-scale="85"] #colorOverlayModal,
+html[data-ui-scale="90"] #motionBlurModal,html[data-ui-scale="85"] #motionBlurModal,
 html[data-ui-scale="90"] #sfxMenu,html[data-ui-scale="85"] #sfxMenu{zoom:var(--ui-scale)}
 @media (max-width:1400px),(max-height:760px){
  :root{--left-w:210px;--right-w:260px}

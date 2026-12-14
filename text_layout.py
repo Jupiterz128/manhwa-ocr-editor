@@ -137,6 +137,84 @@ _THAI_DEPENDENT_START=frozenset(
     '\u0e30\u0e31\u0e32\u0e33\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e3a'
     '\u0e45\u0e46\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d\u0e4e'
 )
+_THAI_STRONG_CLITICS=frozenset({
+    'จะ','ถึง','ที่','ใน','กับ','ของ','ให้','ไม่','ตั้งแต่','เพราะ','แต่','และ','หรือ',
+    'ว่า','น่าจะ','ควร','เพื่อ','จาก','โดย','เมื่อ','ถ้า','หาก','ซึ่ง','อัน','ผู้','แห่ง',
+})
+_THAI_DANGLING_END_WORDS=_THAI_STRONG_CLITICS|frozenset({
+    'ได้','เป็น','อยู่','กำลัง','ก็','ยัง','คง','ต้อง','การ','ความ','อย่าง','แบบ','คือ','ด้วย','แก่','แด่','ต่อ',
+})
+_THAI_FINAL_PARTICLES=frozenset({
+    'นะ','น่ะ','เหรอ','ไหม','หรือเปล่า','ค่ะ','ครับ','ล่ะ','สิ','จ้ะ','จ๊ะ',
+    'เถอะ','เนอะ','นะคะ','นะครับ','นี่','ไง','เลย','แล้ว','ค่า','คร้าบ','ฮะ',
+})
+_THAI_CLAUSE_OPENERS=frozenset({
+    'จะ','ถึง','งั้น','แต่','เพราะ','และ','หรือ','ถ้า','หาก','เมื่อ','แล้ว','ทำไม','เดี๋ยว','แต่ว่า','หรือว่า',
+})
+_THAI_TIME_MODS=frozenset({'เช้า','เย็น','ตรง','ครึ่ง'})
+_THAI_UNIT_TAIL_PARTICLES=frozenset({'น่ะ','นะ','ล่ะ','สิ','ค่ะ','ครับ','เหรอ','ไหม','กว่า','เอง'})
+_THAI_STICKY_PARTICLES=frozenset({
+    'นะ','น่ะ','ล่ะ','สิ','ค่ะ','ครับ','เหรอ','ไหม','จ้ะ','จ๊ะ','ค่า','เนอะ','เถอะ','นะคะ','นะครับ','นะจ๊ะ','คร้าบ','ฮะ',
+})
+_THAI_COMPOUND_PAIRS=frozenset({
+    ('พี่','เขา'),('พี่','เค้า'),('น้อง','เขา'),('แม่','เขา'),('พ่อ','เขา'),('คุณ','เขา'),
+    ('เข้ากะ','ดึก'),('เข้า','กะ'),('ได้','ไหม'),('ใช่','ไหม'),('หรือ','เปล่า'),('เดี๋ยว','นี้'),
+})
+_THAI_NUM_UNITS=frozenset({
+    'โมง','โมงเช้า','โมงเย็น','ทุ่ม','นาฬิกา','นาที','วินาที','ชั่วโมง','วัน','สัปดาห์','อาทิตย์','เดือน','ปี','คืน',
+    'รอบ','ครั้ง','หน','ที','ตัว','คน','อัน','ชิ้น','ใบ','เล่ม','แผ่น','ขวด','แก้ว','จาน','ถ้วย','ช้อน','กล่อง','ถุง',
+    'ซอง','ห่อ','คู่','ชุด','ตอน','บท','หน้า','ข้อ','อย่าง','แบบ','ชนิด','ประเภท','สาย','เส้น','แท่ง','เม็ด','ลูก','ผล',
+    'ดอก','ต้น','กิ่ง','ห้อง','ชั้น','หลัง','ตึก','แห่ง','ที่','จุด','ก้าว','เมตร','เซนติเมตร','เซน','กิโลเมตร','กิโล',
+    'กรัม','ลิตร','บาท','สตางค์','วอน','เยน','ดอลลาร์','เหรียญ','แต้ม','คะแนน','เปอร์เซ็นต์','%','px','pt','kg','km','cm','mm','ml','hp','mp','xp','lv',
+})
+_THAI_RANK_PREFIXES=frozenset({
+    'ระดับ','แรงก์','แรงค์','แร้งก์','คลาส','เกรด','ชั้น','ขั้น','เลเวล','อันดับ','หมายเลข','ตอนที่','บทที่',
+    'rank','class','grade','level','lv','lv.','tier','no','no.',
+})
+_NUM_TOKEN_RE=re.compile(r'^(?:\d+(?:[.,:/]\d+)*|[๐-๙]+)$')
+_RANK_CODE_RE=re.compile(r'^(?:[A-Za-z]{1,3}[+-]?|\d+[+-]?|[๐-๙]+)[?!~….,:;]*$')
+_SENTENCE_END_PUNCT_RE=re.compile(r'(?:\.\.\.|…|[?!~？！])$')
+_BOX_FRAME_TYPES=frozenset({'narration','system','phone'})
+_FONT_METRICS_LOCK=threading.RLock()
+_FONT_METRICS_CACHE={}
+_MAX_FONT_METRICS_FONTS=64
+_MAX_FONT_METRICS_ENTRIES=4096
+
+
+def bubble_shape_for_frame(bubble_or_type):
+    ft=bubble_or_type if isinstance(bubble_or_type,str) else getattr(bubble_or_type,'frame_type','normal')
+    return 'box' if str(ft or 'normal').strip().lower() in _BOX_FRAME_TYPES else 'oval'
+
+
+def _strip_edge_punct(tok):
+    return (tok or '').strip().rstrip('?!~….,:;ๆฯ)]}”’—-–―～〜？！：；，。、）】」』"\'').lstrip('([{“‘（【「『"\'')
+
+
+def _measure_width_cached(renderer,text):
+    if not text:
+        return 0
+    rpath=getattr(renderer,'path',None)
+    rsize=getattr(renderer,'size',None)
+    if rpath is None or rsize is None:
+        return int(renderer.measure(text)[0])
+    fkey=(str(rpath),str(getattr(renderer,'family','') or ''),int(getattr(renderer,'weight',400) or 400),int(bool(getattr(renderer,'italic',0))),int(rsize))
+    with _FONT_METRICS_LOCK:
+        bucket=_FONT_METRICS_CACHE.get(fkey)
+        if bucket is not None:
+            hit=bucket.get(text)
+            if hit is not None:
+                return hit
+    w=int(renderer.measure(text)[0])
+    with _FONT_METRICS_LOCK:
+        bucket=_FONT_METRICS_CACHE.get(fkey)
+        if bucket is None:
+            if len(_FONT_METRICS_CACHE)>=_MAX_FONT_METRICS_FONTS:
+                _FONT_METRICS_CACHE.pop(next(iter(_FONT_METRICS_CACHE)))
+            bucket={}
+            _FONT_METRICS_CACHE[fkey]=bucket
+        if len(bucket)<_MAX_FONT_METRICS_ENTRIES:
+            bucket[text]=w
+    return w
 
 _SYSTEM_RE=re.compile(
     r'(?:\b(?:STATUS|STATE|LEVEL|LV\.?\s*\d|HP\s*[:/]|MP\s*[:/]|SP\s*[:/]|EXP\b|'
@@ -1696,11 +1774,15 @@ def fast_direct_layer(image,bubble,translation,font_choice=None,preferred_size=0
         est_body=max(9.0,min(20.0,min(bw,bh)*0.11))
         size=int(np.clip(round(est_body/body_r),12,64))
     wrap_w=max(36,min(image.width-12,int(round(bw*0.86))))
+    shape=bubble_shape_for_frame(bubble)
     with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
-        if '\n' in render_text:
+        if '\n' in render_text and not needs_thai_rewrap(render_text,frame_type=getattr(bubble,'frame_type','normal')):
             lines=[ln.strip() for ln in render_text.split('\n') if ln.strip()] or [render_text.strip()]
         else:
-            lines=_force_wrap_text(render_text,wrap_w,renderer)
+            flat_text=' '.join(ln.strip() for ln in render_text.split('\n') if ln.strip()) if '\n' in render_text else render_text
+            lines=smart_thai_wrap(flat_text,wrap_w,renderer,shape=shape)
+            if not lines:
+                lines=_force_wrap_text(flat_text,wrap_w,renderer)
         tile=renderer.render(lines)
     if center_xy is not None and len(center_xy)==2:
         cx,cy=float(center_xy[0]),float(center_xy[1])
@@ -2812,12 +2894,83 @@ def _merge_sticky_tokens(raw_tokens):
     return merged
 
 
+def _merge_semantic_glue_tokens(tokens):
+    """Glue Thai semantic units that must never split across lines:
+    numbers + units/time/classifiers (e.g. '5 โมงเย็น', '5 ทุ่มน่ะ', '2 ตัว', '100 บาท'),
+    and rank/level prefixes + grade/number (e.g. 'ระดับ B', 'คลาส S', 'เลเวล 99')."""
+    out=[]
+    i=0
+    n=len(tokens)
+    while i<n:
+        tok=tokens[i]
+        if tok.isspace():
+            out.append(tok)
+            i+=1
+            continue
+        stripped=tok.strip()
+        # 1) Number + [optional space] + unit/time/classifier (+ time mod + short trailing particle)
+        if _NUM_TOKEN_RE.match(stripped):
+            j=i+1
+            ws=''
+            if j<n and tokens[j].isspace():
+                ws=tokens[j]
+                j+=1
+            if j<n and not tokens[j].isspace():
+                unit_raw=tokens[j]
+                unit_core=_strip_edge_punct(unit_raw).lower()
+                if unit_core in _THAI_NUM_UNITS:
+                    glued=tok+ws+unit_raw
+                    k=j+1
+                    # Glue compound time modifiers e.g. '5 โมง' + 'เย็น' / 'เช้า' / 'ครึ่ง' / 'ตรง'
+                    if unit_core=='โมง' and k<n and not tokens[k].isspace() and _strip_edge_punct(tokens[k]) in _THAI_TIME_MODS:
+                        glued+=tokens[k]
+                        k+=1
+                    # Glue short attached final particle right after time/unit e.g. '5 ทุ่ม' + 'น่ะ'
+                    if k<n and not tokens[k].isspace() and _strip_edge_punct(tokens[k]) in _THAI_UNIT_TAIL_PARTICLES:
+                        glued+=tokens[k]
+                        k+=1
+                    out.append(glued)
+                    i=k
+                    continue
+        # 2) Rank/Level/Prefix + [optional space] + short rank/grade/number (e.g. 'ระดับ B', 'Lv. 10')
+        if _strip_edge_punct(stripped).lower() in _THAI_RANK_PREFIXES:
+            j=i+1
+            ws=''
+            if j<n and tokens[j].isspace():
+                ws=tokens[j]
+                j+=1
+            if j<n and not tokens[j].isspace() and _RANK_CODE_RE.match(tokens[j].strip()):
+                out.append(tok+ws+tokens[j])
+                i=j+1
+                continue
+        # 3) Glue tight Thai compound pairs without intervening space (e.g. 'พี่'+'เขา' -> 'พี่เขา', 'ได้'+'ไหม?' -> 'ได้ไหม?')
+        if i+1<n and not tokens[i+1].isspace():
+            pair_key=(_strip_edge_punct(stripped),_strip_edge_punct(tokens[i+1].strip()))
+            if pair_key in _THAI_COMPOUND_PAIRS:
+                glued=tok+tokens[i+1]
+                k=i+2
+                if k<n and not tokens[k].isspace() and _strip_edge_punct(tokens[k]) in _THAI_STICKY_PARTICLES:
+                    glued+=tokens[k]
+                    k+=1
+                out.append(glued)
+                i=k
+                continue
+        # 4) Glue trailing Thai final particles directly attached (no space) to preceding word (e.g. 'ดึก'+'นะ' -> 'ดึกนะ', 'จริง'+'เหรอ?' -> 'จริงเหรอ?')
+        if out and not out[-1].isspace() and _strip_edge_punct(stripped) in _THAI_STICKY_PARTICLES:
+            out[-1]=out[-1]+tok
+            i+=1
+            continue
+        out.append(tok)
+        i+=1
+    return out
+
+
 @lru_cache(maxsize=2048)
 def _cached_merged_tokens(paragraph):
     try:from pythainlp.tokenize import word_tokenize
     except ImportError as exc:raise RuntimeError('รัน install_text_psd_windows.bat ก่อนใช้ Text') from exc
     raw=word_tokenize(paragraph,engine='newmm',keep_whitespace=True)
-    return tuple(_merge_sticky_tokens(raw))
+    return tuple(_merge_semantic_glue_tokens(_merge_sticky_tokens(raw)))
 
 
 @lru_cache(maxsize=1024)
@@ -2924,61 +3077,300 @@ def _force_wrap_text(text,width,renderer):
     return lines or [text.strip()]
 
 
-def manga_line_score(widths):
-    if len(widths)<2:return 0.0
-    values=np.asarray(widths,dtype=float);mean=max(1,float(values.mean()))
-    if len(values)==2:target=np.array([.95,1.05])
-    elif len(values)==3:target=np.array([.88,1.24,.88])
+def _shape_target_profile(count,shape='oval'):
+    if count<=1:
+        return np.array([1.0],dtype=float)
+    if shape=='box':
+        return np.ones(count,dtype=float)
+    if count==2:
+        prof=np.array([0.96,1.04],dtype=float)
+    elif count==3:
+        prof=np.array([0.68,1.00,0.65],dtype=float)
     else:
-        target=.82+.26*np.sin(np.linspace(0,np.pi,len(values)));target/=target.mean()
+        ys=np.linspace(-0.76,0.76,count)
+        prof=np.sqrt(np.maximum(0.28,1.0-ys*ys))
+    return prof/float(prof.mean())
+
+
+def _thai_break_cost(tokens,end_idx,is_last=False):
+    """Return semantic cost for ending a line at tokens[:end_idx].
+    Negative = bonus (natural pause/punctuation/space/final particle);
+    large positive = heavy penalty (dangling connector/auxiliary)."""
+    if is_last or end_idx<=0 or end_idx>=len(tokens):
+        return 0.0
+    # Identify last non-space token on this line and first non-space token on next line
+    li=end_idx-1
+    has_space_sep=False
+    while li>=0 and tokens[li].isspace():
+        has_space_sep=True
+        li-=1
+    ri=end_idx
+    while ri<len(tokens) and tokens[ri].isspace():
+        has_space_sep=True
+        ri+=1
+    if li<0 or ri>=len(tokens):
+        return 0.0
+    last_tok=tokens[li].strip()
+    next_tok=tokens[ri].strip()
+    if not last_tok:
+        return 0.0
+    cost=0.0
+    ends_punct=bool(_SENTENCE_END_PUNCT_RE.search(last_tok))
+    last_word=_strip_edge_punct(last_tok)
+    next_word=_strip_edge_punct(next_tok)
+    # Detect whether the glued last token ends with a final particle (e.g. 'ดึกนะ', 'จริงเหรอ?', 'เลยค่ะ!')
+    ends_final_particle=(
+        last_word in _THAI_FINAL_PARTICLES
+        or any(last_word.endswith(p) and len(last_word)>len(p) for p in ('นะ','น่ะ','เหรอ','ไหม','หรือเปล่า','ค่ะ','ครับ','ล่ะ','สิ','นะคะ','นะครับ'))
+    )
+    if not ends_punct:
+        if last_word in _THAI_STRONG_CLITICS:
+            cost+=4.5
+        elif last_word in _THAI_DANGLING_END_WORDS:
+            cost+=2.6
+    # Never start a new line with an orphaned Thai final particle!
+    if next_word in _THAI_STICKY_PARTICLES:
+        cost+=5.5
+    if ends_punct:
+        cost-=0.75
+    if has_space_sep:
+        cost-=0.50
+    if ends_final_particle:
+        cost-=0.45
+    if (has_space_sep or ends_punct or ends_final_particle) and next_word in _THAI_CLAUSE_OPENERS:
+        cost-=0.30
+    return cost
+
+
+def manga_line_score(widths,shape='oval'):
+    if len(widths)<2:return 0.0
+    values=np.asarray(widths,dtype=float);mean=max(1.0,float(values.mean()))
+    target=_shape_target_profile(len(values),shape=shape)
     score=float(np.mean((values/mean-target)**2))
-    if len(values)==2:score+=6*min(.15,max(0,(values[0]-values[1]+mean*.02)/mean))**2
-    elif len(values)==3:score+=6*max(0,(max(values[0],values[2])-values[1]+mean*.02)/mean)**2
-    score+=max(0,.30-float(values.min()/max(1,values.max())))**2*4
+    if shape=='oval':
+        if len(values)==2:
+            # Gentle balance preference; allows slightly wider top OR bottom while rejecting extreme imbalance
+            score+=2.5*min(.15,max(0.0,(values[0]-values[1]+mean*.02)/mean))**2
+        elif len(values)==3:
+            # Strong diamond convexity: middle line MUST be widest
+            score+=14.0*max(0.0,(max(values[0],values[2])-values[1]+mean*.06)/mean)**2
+        else:
+            # 4+ oval lines: interior middle lines wider than top & bottom caps
+            mid_max=float(values[1:-1].max())
+            cap_max=float(max(values[0],values[-1]))
+            score+=8.0*max(0.0,(cap_max-mid_max+mean*.04)/mean)**2
+    score+=max(0.0,.32-float(values.min()/max(1.0,values.max())))**2*4.5
     return score
 
 
-def manga_wrap(text,width,renderer,count):
+def _dp_wrap_exact_lines(tokens,width,renderer,count,*,shape='oval'):
+    """Optimal O(K * T^2) DP line-breaker with real pixel width cache, shape profile, and Thai break costs."""
+    n_tok=len(tokens)
+    if n_tok<count or count<2:
+        return None
+    # Fast prefix-width upper bound for pruning impossible segments before calling exact renderer.measure()
+    tok_w=[_measure_width_cached(renderer,t) if not t.isspace() else max(2,_measure_width_cached(renderer,' ')) for t in tokens]
+    pref=[0]*(n_tok+1)
+    for i,w in enumerate(tok_w):
+        pref[i+1]=pref[i]+w
+    total_line_text=''.join(tokens).strip()
+    total=max(1,_measure_width_cached(renderer,total_line_text))
+    mean=total/float(count)
+    profile=_shape_target_profile(count,shape=shape)
+    width_prune=int(width*1.35)+24
+
+    # Precompute valid trimmed segments (start, end) -> (trimmed_str, px_width)
+    segments={}
+    for start in range(n_tok):
+        if tokens[start].isspace():
+            continue
+        acc=''
+        for end in range(start+1,n_tok+1):
+            acc+=tokens[end-1]
+            # Skip redundant splits that only add trailing whitespace at end of a segment (except last token)
+            if tokens[end-1].isspace() and end<n_tok:
+                continue
+            if pref[end]-pref[start]>width_prune:
+                break
+            trimmed=acc.strip()
+            if not trimmed:
+                continue
+            sz=_measure_width_cached(renderer,trimmed)
+            if sz>width:
+                break
+            segments[start,end]=(trimmed,sz)
+
+    # Map starting index past leading spaces so transitions seamlessly skip inter-word whitespace
+    next_non_ws=[n_tok]*(n_tok+1)
+    cur_nw=n_tok
+    for idx in range(n_tok-1,-1,-1):
+        if not tokens[idx].isspace():
+            cur_nw=idx
+        next_non_ws[idx]=cur_nw
+
+    # Count non-space tokens remaining from each index to prune unreachable endings
+    rem_words=[0]*(n_tok+1)
+    for idx in range(n_tok-1,-1,-1):
+        rem_words[idx]=rem_words[idx+1]+(0 if tokens[idx].isspace() else 1)
+
+    start0=next_non_ws[0]
+    if start0>=n_tok:
+        return None
+    # Beam-free DP keeping best K=8 partial trajectories per (row, end) for exact full-sequence re-ranking
+    states={start0:[(0.0,[],[],0.0)]}
+    for row in range(count):
+        following={}
+        is_last=(row==count-1)
+        need_after=count-row-1
+        prof_r=float(profile[row])
+        for s_idx,options in states.items():
+            for end in range(s_idx+1,n_tok+1):
+                seg=segments.get((s_idx,end))
+                if seg is None:
+                    continue
+                nxt=next_non_ws[end]
+                if is_last:
+                    if nxt<n_tok:
+                        continue
+                else:
+                    if rem_words[nxt]<need_after:
+                        break
+                line,sz=seg
+                shape_err=(sz/mean-prof_r)**2
+                # For 3-line oval, reward keeping middle line near or above average and caps concise
+                brk_cost=_thai_break_cost(tokens,end,is_last=is_last)
+                orp_pen=_orphan_line_penalty(line,is_last=is_last)
+                step_cost=shape_err*1.85+brk_cost+orp_pen*0.85
+                dest_key=n_tok if is_last else nxt
+                bucket=following.setdefault(dest_key,[])
+                for cost,lines,widths,sem_sum in options:
+                    conv_pen=0.0
+                    if shape=='oval' and count==3:
+                        if row==1 and widths and sz<=widths[0]:
+                            conv_pen=10.0*((widths[0]-sz+mean*0.05)/mean)**2
+                        elif row==2 and len(widths)>=2 and sz>=widths[1]:
+                            conv_pen=10.0*((sz-widths[1]+mean*0.05)/mean)**2
+                    bucket.append((cost+step_cost+conv_pen,lines+[line],widths+[sz],sem_sum+brk_cost+orp_pen*0.85))
+        if not following:
+            return None
+        states={k:sorted(opts,key=lambda x:x[0])[:24] for k,opts in following.items()}
+
+    choices=states.get(n_tok,[])
+    if not choices:
+        return None
+    best=min(
+        choices,
+        key=lambda x:manga_line_score(x[2],shape=shape)*2.2+x[3],
+    )
+    return best[1],best[2],manga_line_score(best[2],shape=shape)*2.2+best[3]
+
+
+def manga_wrap(text,width,renderer,count,*,shape='oval'):
     if '\n' in text or count<2:return wrap_text(text,width,renderer)
     tokens=_tokenize_for_wrap(text,width,renderer,force=False)
     if tokens is None:return None
     if len(tokens)>120 or count>12:return wrap_text(text,width,renderer)
     if len(tokens)<count:return None
-    total=max(1,renderer.measure(text)[0]);mean=total/count
-    profile=([.95,1.05] if count==2 else [.88,1.24,.88] if count==3 else
-             (.82+.26*np.sin(np.linspace(0,np.pi,count))).tolist())
-    profile=np.asarray(profile);profile/=profile.mean()
-    segments={}
-    for start in range(len(tokens)):
-        line=''
-        for end in range(start+1,len(tokens)+1):
-            line+=tokens[end-1];trimmed=line.strip()
-            size=renderer.measure(trimmed)[0]
-            if size>width:break
-            if trimmed:segments[start,end]=(trimmed,size)
-    states={0:[(0.,[],[])]}
-    for row in range(count):
-        following={}
-        is_last=(row==count-1)
-        for start,options in states.items():
-            for end in range(start+1,len(tokens)+1):
-                if len(tokens)-end<count-row-1:break
-                if is_last and end!=len(tokens):continue
-                segment=segments.get((start,end))
-                if segment is None:continue
-                line,size=segment
-                pen=_orphan_line_penalty(line,is_last=is_last)
-                for cost,lines,widths in options:
-                    candidate=(cost+(size/mean-profile[row])**2+pen,lines+[line],widths+[size])
-                    following.setdefault(end,[]).append(candidate)
-        states={end:sorted(options,key=lambda x:x[0])[:16] for end,options in following.items()}
-        if not states:return None
-    choices=states.get(len(tokens),[])
-    if not choices:return None
-    return min(
-        choices,
-        key=lambda x:manga_line_score(x[2])+sum(_orphan_line_penalty(ln,i==len(x[1])-1) for i,ln in enumerate(x[1]))
-    )[1]
+    res=_dp_wrap_exact_lines(tokens,width,renderer,count,shape=shape)
+    if res is None:
+        return None
+    return res[0]
+
+
+def smart_thai_wrap(text,width,renderer,*,shape='oval',max_lines=10,prefer_two_over_three=True,preserve_newlines=False):
+    """DP Optimal Thai Diamond/Oval (or Box) Line-Breaker choosing both optimal line count and breaks."""
+    clean_text=str(text or '').strip().replace('\r\n','\n').replace('\r','\n')
+    if not clean_text:
+        return ['']
+    if preserve_newlines and '\n' in clean_text:
+        return [ln.strip() for ln in clean_text.split('\n')]
+    if '\n' in clean_text:
+        out=[]
+        for para in clean_text.split('\n'):
+            sp=para.strip()
+            if not sp:
+                out.append('')
+            else:
+                out.extend(smart_thai_wrap(sp,width,renderer,shape=shape,max_lines=max_lines,prefer_two_over_three=prefer_two_over_three,preserve_newlines=False))
+        return out
+    width=max(24,int(round(width)))
+    total_w=_measure_width_cached(renderer,clean_text)
+    if total_w<=width:
+        return [clean_text]
+    tokens=_tokenize_for_wrap(clean_text,width,renderer,force=False)
+    if tokens is None:
+        tokens=_tokenize_for_wrap(clean_text,width,renderer,force=True)
+    if not tokens:
+        return [clean_text]
+    non_ws_count=sum(1 for t in tokens if not t.isspace())
+    if non_ws_count<=1 or len(tokens)>120:
+        return _force_wrap_text(clean_text,width,renderer)
+    min_k=max(2,int(np.ceil(total_w/max(1.0,float(width)))))
+    hi_k=min(max_lines,non_ws_count,max(min_k+1,3 if shape=='oval' else min_k+1))
+    candidates=[]
+    for k in range(min_k,hi_k+1):
+        res=_dp_wrap_exact_lines(tokens,width,renderer,k,shape=shape)
+        if res is None:
+            continue
+        lines,widths,score=res
+        # Line-count parsimony: strongly prefer 2 balanced lines over squeezing into 3 narrow lines when width allows!
+        count_bias=0.0
+        if prefer_two_over_three and k==2:
+            ratio=min(widths)/max(1.0,float(max(widths)))
+            if ratio>=0.52:
+                count_bias=-0.65
+        elif k>min_k:
+            count_bias=0.35*(k-min_k)
+        candidates.append((score+count_bias,k,lines))
+    if candidates:
+        return min(candidates,key=lambda item:item[0])[2]
+    return _force_wrap_text(clean_text,width,renderer)
+
+
+def needs_thai_rewrap(text,*,frame_type='normal'):
+    """Return True when existing multi-line Thai breaks have obvious wrapping defects
+    (dangling connectors, split number+unit/rank glue, orphan 1-2 char lines, or inverted diamond)."""
+    raw=str(text or '').strip().replace('\r\n','\n').replace('\r','\n')
+    if '\n' not in raw:
+        return False
+    lines=[ln.strip() for ln in raw.split('\n') if ln.strip()]
+    if len(lines)<2:
+        return False
+    # Check Thai content presence
+    if not any('\u0e00'<=ch<='\u0e7f' for ch in raw):
+        return False
+    for idx in range(len(lines)-1):
+        cur_ln=lines[idx]
+        nxt_ln=lines[idx+1]
+        if nxt_ln and nxt_ln[0] in _STICKY_TRAILING_CHARS:
+            return True
+        cur_toks=[t for t in _cached_merged_tokens(cur_ln) if not t.isspace()]
+        nxt_toks=[t for t in _cached_merged_tokens(nxt_ln) if not t.isspace()]
+        if not cur_toks or not nxt_toks:
+            continue
+        last_tok=cur_toks[-1].strip()
+        first_nxt=nxt_toks[0].strip()
+        last_word=_strip_edge_punct(last_tok)
+        nxt_word=_strip_edge_punct(first_nxt)
+        # 1) Dangling connector at end of a non-last line (without sentence-ending punctuation)
+        if not _SENTENCE_END_PUNCT_RE.search(last_tok) and last_word in _THAI_DANGLING_END_WORDS:
+            return True
+        # 2) Torn number+unit or rank+grade across newline!
+        if _NUM_TOKEN_RE.match(last_tok) and nxt_word.lower() in _THAI_NUM_UNITS:
+            return True
+        if last_word.lower() in _THAI_RANK_PREFIXES and _RANK_CODE_RE.match(first_nxt):
+            return True
+    # 3) Tiny orphan line (1-2 base chars) on a multi-line sentence
+    if any(_base_char_count(ln)<=2 for ln in lines) and _base_char_count(raw)>=10:
+        return True
+    # 4) Non-diamond 3+ line shape on oval frames (middle line noticeably narrower than outer lines)
+    if bubble_shape_for_frame(frame_type)=='oval' and len(lines)>=3:
+        counts=[_base_char_count(ln) for ln in lines]
+        mid_max=max(counts[1:-1])
+        cap_max=max(counts[0],counts[-1])
+        if mid_max<cap_max*0.85:
+            return True
+    return False
 
 
 def _lines_fit_contour_chords(lines,tile,renderer,row_hw,cy,pad_ratio=0.82,v_margin_ratio=0.16,max_block_h=0):
@@ -3143,7 +3535,7 @@ def _position_text(image,bubble,translation=None,font_choice=None,custom_size=No
 
 def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0,0),
                    w_scale=0.88,h_scale=0.78,oval_pad=0.88,oval_vmargin=0.10,max_block_w=0,max_block_h=0,
-                   single_line=False,preserve_newlines=False):
+                   single_line=False,preserve_newlines=False,shape='oval'):
     from windows_text import TextRenderer
     best=None
     oval_center=None;row_hw=None;belly_w=0
@@ -3163,7 +3555,7 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
         size=(lo+hi)//2
         fits=[]
         with TextRenderer(size,info.path,info.family,info.weight,info.italic) as renderer:
-            one_line_w=renderer.measure(one_line_text)[0] if one_line_text else 0
+            one_line_w=_measure_width_cached(renderer,one_line_text) if one_line_text else 0
             for box in boxes:
                 width=box[2]-box[0];height=box[3]-box[1];aspect=height/max(1,width)
                 max_width=int(width*(w_scale if aspect>1.35 else min(0.94,w_scale+0.03)))
@@ -3177,12 +3569,12 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
                 else:
                     lines=wrap_text(render_text,max_width,renderer,preserve_newlines=preserve_newlines)
                     if lines and not has_nl and 2<=len(lines)<=8:
-                        shaped=manga_wrap(render_text,max_width,renderer,len(lines))
+                        shaped=smart_thai_wrap(render_text,max_width,renderer,shape=shape)
                         if shaped:lines=shaped
                 tile=renderer.render(lines) if lines else None
                 if tile is not None and tile.width<=max_width and tile.height<=max_height:
-                    widths=[renderer.measure(line)[0] for line in lines if line]
-                    balance=float(np.std(widths)/max(1,np.mean(widths))) if widths else 0.0
+                    widths=[_measure_width_cached(renderer,line) for line in lines if line]
+                    balance=manga_line_score(widths,shape=shape) if len(widths)>=2 else 0.0
                     orphan=sum(_orphan_line_penalty(ln,i==len(lines)-1) for i,ln in enumerate(lines)) if len(lines)>1 else 0.0
                     fits.append((balance+len(lines)*.02+orphan*.2,lines,tile,box,max_width,max_height))
             if oval_center is not None and belly_w>=24:
@@ -3197,7 +3589,7 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
                         lines=wrap_text(render_text,cand_w,renderer,preserve_newlines=preserve_newlines)
                         if not lines:continue
                         if not has_nl and 2<=len(lines)<=8:
-                            shaped=manga_wrap(render_text,cand_w,renderer,len(lines))
+                            shaped=smart_thai_wrap(render_text,cand_w,renderer,shape=shape)
                             if shaped:lines=shaped
                     tile=renderer.render(lines)
                     if _lines_fit_contour_chords(lines,tile,renderer,row_hw,scy,
@@ -3208,9 +3600,9 @@ def _try_fit_boxes(render_text,boxes,info,low,high,safe_mask=None,safe_origin=(0
                         obox=[int(round(gx-pad_w/2.0)),int(round(gy-pad_h/2.0)),
                               int(round(gx+pad_w/2.0)),int(round(gy+pad_h/2.0))]
                         eb_h=max_block_h if max_block_h>0 else pad_h
-                        widths=[renderer.measure(line)[0] for line in lines if line]
+                        widths=[_measure_width_cached(renderer,line) for line in lines if line]
                         orphan=sum(_orphan_line_penalty(ln,i==len(lines)-1) for i,ln in enumerate(lines)) if len(lines)>1 else 0.0
-                        score=manga_line_score(widths)+len(lines)*.018+orphan*.2
+                        score=manga_line_score(widths,shape=shape)+len(lines)*.018+orphan*.2
                         fits.append((score,lines,tile,obox,cand_w,eb_h))
         if fits:
             _,lines,tile,box,max_width,max_height=min(fits,key=lambda v:v[0])
@@ -3248,6 +3640,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     c_size=int(custom_size or 0)
     c_width=int(custom_width or 0)
     ed_w=int(round(editor_width or 0))
+    shape=bubble_shape_for_frame(bubble)
     if visual_center is not None and len(visual_center)==2 and all(isinstance(v,(int,float)) and np.isfinite(v) for v in visual_center):
         cx=float(visual_center[0]);cy=float(visual_center[1])
     elif safe_mask is not None and np.count_nonzero(safe_mask)>=80:
@@ -3274,11 +3667,9 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                     elif not has_nl and prefer_single_line and renderer.measure(render_text.strip())[0]<=min(image.width-12,int(round(base_w*1.12))):
                         lines=[render_text.strip()]
                     else:
-                        lines=_force_wrap_text(render_text,base_w,renderer)
-                        if not has_nl and 2<=len(lines)<=8:
-                            shaped=manga_wrap(render_text,base_w,renderer,len(lines))
-                            if shaped:
-                                lines=shaped
+                        lines=smart_thai_wrap(render_text,base_w,renderer,shape=shape)
+                        if not lines:
+                            lines=_force_wrap_text(render_text,base_w,renderer)
                     tile=renderer.render(lines)
             except ValueError as exc:
                 if 'พื้นที่ข้อความใหญ่เกินไป' in str(exc) and target_size>6:
@@ -3360,7 +3751,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                 safe_mask=safe_mask,safe_origin=safe_origin,
                 w_scale=0.93,h_scale=0.88,oval_pad=0.92,oval_vmargin=0.05,
                 max_block_w=0,max_block_h=0,
-                single_line=single_line_cand,preserve_newlines=has_nl,
+                single_line=single_line_cand,preserve_newlines=has_nl,shape=shape,
             )
             if pref_fit is None and single_line_cand:
                 pref_fit=_try_fit_boxes(
@@ -3368,7 +3759,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                     safe_mask=safe_mask,safe_origin=safe_origin,
                     w_scale=0.93,h_scale=0.88,oval_pad=0.92,oval_vmargin=0.05,
                     max_block_w=0,max_block_h=0,
-                    single_line=False,preserve_newlines=has_nl,
+                    single_line=False,preserve_newlines=has_nl,shape=shape,
                 )
             if pref_fit is not None:
                 p_sz,p_lines,p_tile,p_box,p_mw,p_mh=pref_fit
@@ -3384,7 +3775,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                 safe_mask=safe_mask,safe_origin=safe_origin,
                 w_scale=0.86,h_scale=0.76,oval_pad=0.86,oval_vmargin=0.10,
                 max_block_w=max_block_w,max_block_h=max_block_h,
-                preserve_newlines=has_nl,
+                preserve_newlines=has_nl,shape=shape,
             )
             if best is None or best[0]<comfortable_min:
                 relaxed=_try_fit_boxes(
@@ -3392,7 +3783,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                     safe_mask=safe_mask,safe_origin=safe_origin,
                     w_scale=0.93,h_scale=0.87,oval_pad=0.92,oval_vmargin=0.05,
                     max_block_w=0,max_block_h=0,
-                    preserve_newlines=has_nl,
+                    preserve_newlines=has_nl,shape=shape,
                 )
                 if relaxed is not None and (best is None or relaxed[0]>best[0]):
                     best=relaxed;used_w_scale=0.93;used_h_scale=0.87;max_block_w=0;max_block_h=0
@@ -3403,7 +3794,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                     safe_mask=safe_mask,safe_origin=safe_origin,
                     w_scale=0.93,h_scale=0.87,oval_pad=0.92,oval_vmargin=0.05,
                     max_block_w=0,max_block_h=0,
-                    preserve_newlines=False,
+                    preserve_newlines=False,shape=shape,
                 )
                 if best is not None:
                     used_w_scale=0.93;used_h_scale=0.87;max_block_w=0;max_block_h=0
@@ -3477,12 +3868,12 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
                             if max_block_w>0:cw=min(cw,int(max_block_w))
                             if max_block_h>0:ch=min(ch,int(max_block_h))
                             if cw<18 or ch<14 or (count-1)*candidate_size*1.2>ch:continue
-                            candidate=manga_wrap(render_text,cw,renderer,count)
+                            candidate=manga_wrap(render_text,cw,renderer,count,shape=shape)
                             if not candidate or len(candidate)!=count:continue
                             candidate_tile=renderer.render(candidate)
                             if candidate_tile.width>cw or candidate_tile.height>ch:continue
                             orphan=sum(_orphan_line_penalty(ln,i==len(candidate)-1) for i,ln in enumerate(candidate))
-                            score=manga_line_score([renderer.measure(line)[0] for line in candidate])+orphan*.2+.25*(largest-candidate_size)/largest
+                            score=manga_line_score([_measure_width_cached(renderer,line) for line in candidate],shape=shape)+orphan*.2+.25*(largest-candidate_size)/largest
                             if choice is None or score<choice[0]:choice=(score,candidate_size,candidate,candidate_tile,candidate_box)
                     if choice is not None and .25*(largest-candidate_size+1)/largest>choice[0]:break
                 if choice is not None:
@@ -3532,7 +3923,7 @@ def _layout_text(image,bubble,translation=None,box_options=None,font_choice=None
     return out
 
 
-def fast_wrap_existing_text(text, font_choice, font_size, max_width, *, prefer_single_line=False):
+def fast_wrap_existing_text(text, font_choice, font_size, max_width, *, prefer_single_line=False, shape='oval'):
     """Fast text wrap + pixel bbox measurement for editing an existing text_layer without loading full page images."""
     from windows_text import TextRenderer
     clean_text=str(text or '').strip().replace('\r\n','\n').replace('\r','\n')
@@ -3549,10 +3940,10 @@ def fast_wrap_existing_text(text, font_choice, font_size, max_width, *, prefer_s
         elif prefer_single_line:
             lines=[render_txt]
         else:
-            lines=wrap_text(render_txt,target_w,renderer)
+            lines=smart_thai_wrap(render_txt,target_w,renderer,shape=shape)
             if not lines:
                 lines=_force_wrap_text(render_txt,target_w,renderer)
-        widths=[renderer.measure(ln)[0] for ln in lines if ln]
+        widths=[_measure_width_cached(renderer,ln) for ln in lines if ln]
         max_w=max(widths,default=sz)
         spacing=round(sz*1.2)
         block_h=max(sz,spacing*max(1,len(lines)))

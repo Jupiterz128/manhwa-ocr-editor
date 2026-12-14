@@ -185,11 +185,12 @@ function reconcileEditedPageInPlace(pageIdx,nextPage,editedIds){
  if(n!==pageIdx)return;
  const ov=$('overlay'), layersHost=$('layers');
  const prevBubbles=prevPage?.bubbles||[], nextBubbles=nextPage?.bubbles||[];
- const sameOrder=ov&&layersHost&&ov.children.length===nextBubbles.length&&layersHost.children.length===nextBubbles.length&&prevBubbles.length===nextBubbles.length&&nextBubbles.every((b,i)=>ov.children[i]?.dataset?.id===b.id);
- if(!sameOrder){
+ const sameOverlayOrder=!!(ov&&ov.children.length===nextBubbles.length&&prevBubbles.length===nextBubbles.length&&nextBubbles.every((b,i)=>ov.children[i]?.dataset?.id===b.id));
+ if(!sameOverlayOrder){
   sidebar();draw();syncTextBarValues();
   return;
  }
+ const sameSidebarOrder=!!(layersHost&&layersHost.children.length===nextBubbles.length);
  const idSet=new Set(editedIds||[]);
  if(!idSet.size){
   syncTextBarValues();
@@ -202,12 +203,13 @@ function reconcileEditedPageInPlace(pageIdx,nextPage,editedIds){
   const node=ov.children[i];
   if(!node||node.dataset.id!==b.id){allUpdated=false;break}
   applyLiveBubbleNodeStyle(node,b);
-  updateSidebarBubbleRow(b,i);
+  if(sameSidebarOrder)updateSidebarBubbleRow(b,i);
  }
  if(!allUpdated){
   sidebar();draw();syncTextBarValues();
   return;
  }
+ if(!sameSidebarOrder)sidebar();
  updateCoordInfo();
  syncTextBarValues();
 }
@@ -478,6 +480,7 @@ async function project(k,title){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();clearTextSelection();
  if(typeMode||typeEditor)await exitTypeMode(true,true);
  await flush();
@@ -485,7 +488,7 @@ async function project(k,title){
  if(cropMode)cancelCropMode(true);
  if(brushMode){await brushWriteChain.catch(()=>{});exitBrushMode(false,true)}
  if(eraserMode){await brushWriteChain.catch(()=>{});exitEraserMode(false,true)}
- let st=await api(k+'/state');key=k;localStorage.setItem('studio-project',k);pages=st.pages;
+ let st=await api(k+'/state');key=k;localStorage.setItem('studio-project',k);pages=st.pages;clearArtPatches();
  if(Array.isArray(pages))pages.forEach(normalizePageBubbleCoords);
  if(Array.isArray(st.fonts)&&st.fonts.length){availableFonts=[...st.fonts];fonts=[...st.fonts]}
  jsonPath=st.json_path||'';
@@ -652,6 +655,7 @@ async function selectPage(i){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();clearTextSelection();
  if(typeMode||typeEditor)await exitTypeMode(true,true);
  // Cancel stale image downloads & release old page GPU bitmaps immediately!
@@ -662,7 +666,7 @@ async function selectPage(i){
  if(cropMode)cancelCropMode(true);
  if(brushMode){await brushWriteChain.catch(()=>{});exitBrushMode(false,true)}
  if(eraserMode){await brushWriteChain.catch(()=>{});exitEraserMode(false,true)}
- n=i;selectedOverlayId='';hideOverlayBar();setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';eraserPattern=null;eraserPatternKey='';lastArtCacheKey='';
+ n=i;selectedOverlayId='';hideOverlayBar();setSingleSelection(page().bubbles[0]?.id||'');drawFrame=false;compareOriginal=false;origImgKey='';eraserPattern=null;eraserPatternKey='';lastArtCacheKey='';clearArtPatches();
  const origEl=$('artOrig');
  if(origEl&&origEl.getAttribute('src'))origEl.removeAttribute('src');
  normalizePageBubbleCoords(page());
@@ -710,6 +714,7 @@ function selectBubble(i,additive=false){
  if(strokeModalOpen&&i!==id)closeStrokeModal(false);
  if(outerGlowModalOpen&&i!==id)closeOuterGlowModal(false);
  if(colorOverlayModalOpen&&i!==id)closeColorOverlayModal(false);
+ if(motionBlurModalOpen&&i!==id)closeMotionBlurModal(false);
  if(i!==id){exitInlineSelectMode();clearTextSelection()}
  if(maskEdit){
   if(maskFreehand){
@@ -831,10 +836,34 @@ const MAX_BITMAP_CACHE=3;
 const bitmapCache=new Map();
 const bitmapInFlight=new Map();
 const bitmapAbortControllers=new Map();
+const activeDecodeUrls=new Set(), pendingRevokeUrls=new Set();
+function safeRevokeObjectUrl(url){
+ if(!url||!String(url).startsWith('blob:'))return;
+ if(activeDecodeUrls.has(url)||$('art')?.getAttribute('src')===url){
+  pendingRevokeUrls.add(url);
+  setTimeout(()=>{
+   if(!activeDecodeUrls.has(url)&&$('art')?.getAttribute('src')!==url){
+    pendingRevokeUrls.delete(url);
+    try{URL.revokeObjectURL(url)}catch{}
+   }
+  },400);
+  return;
+ }
+ pendingRevokeUrls.delete(url);
+ try{URL.revokeObjectURL(url)}catch{}
+}
+function flushPendingRevokes(){
+ for(const url of [...pendingRevokeUrls]){
+  if(!activeDecodeUrls.has(url)&&$('art')?.getAttribute('src')!==url){
+   pendingRevokeUrls.delete(url);
+   try{URL.revokeObjectURL(url)}catch{}
+  }
+ }
+}
 function releaseBitmapEntry(entry){
  if(!entry)return;
  try{if(entry.bitmap&&typeof entry.bitmap.close==='function')entry.bitmap.close()}catch{}
- try{if(entry.objectUrl)URL.revokeObjectURL(entry.objectUrl)}catch{}
+ if(entry.objectUrl)safeRevokeObjectUrl(entry.objectUrl);
 }
 function abortStaleImageFetches(keepPrefix=''){
  for(const [reqKey,ctrl] of [...bitmapAbortControllers.entries()]){
@@ -1210,51 +1239,195 @@ function onPageArtReady(curKey,curN){
  syncSmartGuidesBounds();
  schedulePageVisualCentersPrecompute(curN,0);
 }
-function setArtFromCacheOrFetch(cacheKey,fetchUrl,version,wantBitmap=false){
+let artPatchesCtx=null, artPatchesActive=false, artPatchesVersion=0, artPatchesPageKey='', artPatchesScaleX=1, artPatchesScaleY=1;
+let artSwapSerial=0;
+function getArtPatchesCtx(){
+ const c=$('artPatches');
+ if(!c)return null;
+ if(!artPatchesCtx||artPatchesCtx.canvas!==c)artPatchesCtx=c.getContext('2d');
+ return artPatchesCtx;
+}
+function ensureArtPatchesCanvasSize(p){
+ const c=$('artPatches');
+ if(!c||!p)return null;
+ const pk=key+':'+n+':'+p.width+'x'+p.height;
+ const {cw,ch,sx,sy}=computePaintCanvasSize(p.width,p.height);
+ const resized=(c.width!==cw||c.height!==ch||artPatchesPageKey!==pk);
+ if(resized){
+  c.width=cw;c.height=ch;
+  artPatchesPageKey=pk;
+ }
+ artPatchesScaleX=sx;
+ artPatchesScaleY=sy;
+ return {c,cw,ch,sx,sy,resized};
+}
+function clearArtPatches(){
+ const c=$('artPatches');
+ artPatchesActive=false;
+ artPatchesVersion++;
+ artPatchesPageKey='';
+ if(c){
+  if(c.width!==1||c.height!==1){c.width=1;c.height=1}
+  c.hidden=true;
+ }
+}
+function syncArtPatchesVisibility(){
+ const c=$('artPatches');
+ if(!c)return;
+ const v=activeImageView();
+ const p=page();
+ const show=artPatchesActive&&!!p&&artPatchesPageKey===(key+':'+n+':'+p.width+'x'+p.height)&&v!=='original'&&v!=='mask_preview'&&!(v==='mask_draft'&&!maskFreehand&&Array.isArray(p.cleaned_ids)&&p.cleaned_ids.includes(activeMaskBid()));
+ c.hidden=!show;
+}
+function decodeImageUrlOffscreen(srcUrl){
+ if(srcUrl&&String(srcUrl).startsWith('blob:'))activeDecodeUrls.add(srcUrl);
+ return new Promise((resolve,reject)=>{
+  const im=new Image();
+  im.decoding='async';
+  const cleanup=()=>{
+   if(srcUrl&&String(srcUrl).startsWith('blob:')){
+    activeDecodeUrls.delete(srcUrl);
+    if(pendingRevokeUrls.has(srcUrl)&&$('art')?.getAttribute('src')!==srcUrl){
+     setTimeout(flushPendingRevokes,120);
+    }
+   }
+  };
+  const done=()=>{cleanup();resolve(im)};
+  const fail=()=>{cleanup();reject(new Error('Image decode failed'))};
+  im.src=srcUrl;
+  if(typeof im.decode==='function'){
+   im.decode().then(done).catch(()=>{
+    if(im.complete&&im.naturalWidth>0)done();
+    else{im.onload=done;im.onerror=fail}
+   });
+  }else if(im.complete&&im.naturalWidth>0){
+   done();
+  }else{
+   im.onload=done;
+   im.onerror=fail;
+  }
+ });
+}
+async function decodeDirtyPatches(patches){
+ if(!Array.isArray(patches)||!patches.length)return [];
+ const jobs=[];
+ for(const pt of patches){
+  if(!pt||!Array.isArray(pt.box)||pt.box.length!==4||!pt.png)continue;
+  const src='data:image/png;base64,'+pt.png;
+  jobs.push(decodeImageUrlOffscreen(src).then(img=>({box:pt.box,img,opaque:!!pt.opaque})));
+ }
+ return Promise.all(jobs);
+}
+async function commitDirtyPatchesInRaf(patches,onSameRaf=null){
+ const decoded=await decodeDirtyPatches(patches);
+ const p=page();
+ if(!p)return false;
+ return new Promise(resolve=>{
+  requestAnimationFrame(()=>{
+   if(decoded.length){
+    const info=ensureArtPatchesCanvasSize(p);
+    const ctx=getArtPatchesCtx();
+    if(info&&ctx){
+     const {sx,sy}=info;
+     for(const item of decoded){
+      const [x0,y0,x1,y1]=item.box;
+      const dx=x0*sx, dy=y0*sy, dw=(x1-x0)*sx, dh=(y1-y0)*sy;
+      if(item.opaque)ctx.clearRect(dx,dy,dw,dh);
+      ctx.drawImage(item.img,dx,dy,dw,dh);
+     }
+     artPatchesActive=true;
+     artPatchesVersion++;
+     syncArtPatchesVisibility();
+    }
+   }
+   if(typeof onSameRaf==='function')onSameRaf();
+   resolve(true);
+  });
+ });
+}
+function commitArtSrcDecoded(srcUrl,version,curKey,curN,{cacheKey='',isMaskDraft=false,clearPatches=true,onCommitted=null}={}){
+ const artEl=$('art');
+ if(!artEl)return;
+ const swapId=++artSwapSerial;
+ const finalize=()=>{
+  if(maskSerial!==version||swapId!==artSwapSerial||key!==curKey||n!==curN)return;
+  requestAnimationFrame(()=>{
+   if(maskSerial!==version||swapId!==artSwapSerial||key!==curKey||n!==curN)return;
+   if(artEl.getAttribute('src')!==srcUrl){
+    artEl.src=srcUrl;
+    flushPendingRevokes();
+   }
+   if(cacheKey)lastArtCacheKey=cacheKey;
+   if(isMaskDraft)maskBaseArtUrl=srcUrl;
+   if(clearPatches)clearArtPatches();
+   else syncArtPatchesVisibility();
+   if(typeof onCommitted==='function')onCommitted();
+   onPageArtReady(curKey,curN);
+  });
+ };
+ decodeImageUrlOffscreen(srcUrl).then(finalize).catch(()=>{
+  if(maskSerial!==version||swapId!==artSwapSerial||key!==curKey||n!==curN)return;
+  artEl.src=srcUrl;
+  if(cacheKey)lastArtCacheKey=cacheKey;
+  if(clearPatches)clearArtPatches();
+  if(typeof onCommitted==='function')onCommitted();
+  onPageArtReady(curKey,curN);
+ });
+}
+function setArtFromCacheOrFetch(cacheKey,fetchUrl,version,wantBitmap=false,opts={}){
  const artEl=$('art');
  if(!artEl)return;
  const curKey=key, curN=n;
- const bindReady=()=>{
-  if(artEl.complete&&artEl.naturalWidth>0){onPageArtReady(curKey,curN);return}
-  artEl.addEventListener('load',()=>onPageArtReady(curKey,curN),{once:true});
- };
+ const clearPatches=opts.clearPatches!==false;
+ const isMaskDraft=!!(maskEdit&&activeImageView()==='mask_draft');
  if(lastArtCacheKey===cacheKey&&artEl.getAttribute('src')){
-  bindReady();
+  if(clearPatches&&artPatchesActive)clearArtPatches();
+  else syncArtPatchesVisibility();
+  if(typeof opts.onCommitted==='function')requestAnimationFrame(()=>opts.onCommitted());
+  if(artEl.complete&&artEl.naturalWidth>0)onPageArtReady(curKey,curN);
+  else artEl.addEventListener('load',()=>onPageArtReady(curKey,curN),{once:true});
   return;
  }
  const hit=bitmapCache.get(cacheKey);
  if(hit?.objectUrl){
-  artEl.src=hit.objectUrl;
-  lastArtCacheKey=cacheKey;
-  if(maskEdit)maskBaseArtUrl=hit.objectUrl;
-  bindReady();
+  commitArtSrcDecoded(hit.objectUrl,version,curKey,curN,{cacheKey,isMaskDraft,clearPatches,onCommitted:opts.onCommitted});
   return;
  }
  fetchCachedMedia(cacheKey,fetchUrl,wantBitmap).then(entry=>{
   if(maskSerial!==version)return;
-  artEl.src=entry.objectUrl;
-  lastArtCacheKey=cacheKey;
-  if(maskEdit&&activeImageView()==='mask_draft')maskBaseArtUrl=entry.objectUrl;
-  bindReady();
+  commitArtSrcDecoded(entry.objectUrl,version,curKey,curN,{cacheKey,isMaskDraft,clearPatches,onCommitted:opts.onCommitted});
  }).catch(()=>{});
 }
-function image(){
- if(!page())return;
+function image(opts={}){
+ const p=page();
+ if(!p)return;
  preloadOriginalImage();
  const v=activeImageView(),version=++maskSerial,c=$('paint'),draft=v==='mask_draft';
  const bid=activeMaskBid();
+ const isTallPreview=(Number(p.width)||0)*(Number(p.height)||0)>=2500000;
+ const previewParam=isTallPreview?'&preview=1':'';
  const baseQuery='/api/'+key+'/image/'+n+'?v='+revision+'&bid='+encodeURIComponent(bid)+'&view=';
  const sessionKey=currentMaskSessionKey();
  const cleanCacheKey=key+':'+n+':'+revision+':clean';
- const cleanUrl='/api/'+key+'/image/'+n+'?v='+revision+'&view=clean';
+ const cleanUrl='/api/'+key+'/image/'+n+'?v='+revision+'&view=clean'+previewParam;
+ const keepPaintUntilReady=!!opts.keepPaintUntilReady;
+ const clearPatches=opts.clearPatches!==false;
+ const clearPaintFn=()=>{
+  if(!c)return;
+  if(brushMode||eraserMode){
+   const curP=page();
+   if(curP)ensurePaintCanvasSize(curP);
+  }else if(!maskEdit){
+   c.width=1;c.dataset.ready='';
+  }
+ };
  if(draft){
-  const p=page();
   const needsSeparateBase=!maskFreehand&&Array.isArray(p.cleaned_ids)&&p.cleaned_ids.includes(bid);
   if(needsSeparateBase){
    const mbKey=key+':'+n+':'+revision+':mask_base:'+bid;
-   setArtFromCacheOrFetch(mbKey,baseQuery+'mask_base',version,false);
+   setArtFromCacheOrFetch(mbKey,baseQuery+'mask_base',version,false,{clearPatches:false});
   }else{
-   setArtFromCacheOrFetch(cleanCacheKey,cleanUrl,version,true);
+   setArtFromCacheOrFetch(cleanCacheKey,cleanUrl,version,true,{clearPatches});
   }
   c.style.opacity='.58';
   ensurePaintCanvasSize(p);
@@ -1290,22 +1463,28 @@ function image(){
   if(v==='mask_preview'){
    const artEl=$('art');
    const previewUrl=baseQuery+'mask_preview';
-   if(artEl)artEl.src=previewUrl;
-   lastArtCacheKey=key+':'+n+':'+revision+':mask_preview:'+bid+':'+version;
+   const previewKey=key+':'+n+':'+revision+':mask_preview:'+bid+':'+version;
+   if(opts.predecodedPreview){
+    if(artEl)artEl.src=previewUrl;
+    lastArtCacheKey=previewKey;
+   }else{
+    commitArtSrcDecoded(previewUrl,version,key,n,{cacheKey:previewKey,clearPatches:false,onCommitted:keepPaintUntilReady?clearPaintFn:null});
+   }
   }else{
    const normView=v==='thai'?'clean':v;
    const artKey=key+':'+n+':'+revision+':'+normView;
-   const fetchUrl='/api/'+key+'/image/'+n+'?v='+revision+'&view='+v;
-   setArtFromCacheOrFetch(artKey,fetchUrl,version,normView==='clean');
+   const fetchUrl='/api/'+key+'/image/'+n+'?v='+revision+'&view='+v+previewParam;
+   setArtFromCacheOrFetch(artKey,fetchUrl,version,normView==='clean'&&!isTallPreview,{
+    clearPatches:(normView==='clean'&&clearPatches),
+    onCommitted:keepPaintUntilReady?clearPaintFn:opts.onCommitted
+   });
   }
   c.style.opacity='1';
-  if(brushMode||eraserMode){
-   const p=page();
-   if(p)ensurePaintCanvasSize(p);
-  }else{
-   c.width=1;c.dataset.ready='';
+  if(!keepPaintUntilReady){
+   clearPaintFn();
   }
  }
+ syncArtPatchesVisibility();
  syncCompareButton();
  updateCursor()
 }
@@ -1486,7 +1665,7 @@ function getViewportRect(force=false){
  return vpRectCache;
 }
 function invalidateViewportRectCache(){vpRectCache=null;topBarBottomCache=0}
-window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleBrushBar();scheduleEraserBadge();scheduleOverlayBar()},{passive:true});
+window.addEventListener('resize',()=>{invalidateViewportRectCache();updateOverscrollPadding();scheduleMaskBar();scheduleTextBar();scheduleCropBar();scheduleBrushBar();scheduleEraserBadge();scheduleOverlayBar();if(motionBlurModalOpen)scheduleMotionBlurModalPos()},{passive:true});
 
 function positionTextBar(){
  textBarFrame=0;
@@ -1924,6 +2103,7 @@ function enterTypeMode(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  clearTextSelection();
  if(cropMode)cancelCropMode(true);
@@ -2167,7 +2347,8 @@ async function closeTypeEditor(commit=true){
     payload.alignment=b.text_layer.alignment||'center';
     payload.color=Array.isArray(b.text_layer.color)?b.text_layer.color:[0,0,0];
    }
-   if(val.trim().includes('\n'))payload.wrapped=val.trim();
+   if(val.trim().includes('\n')){payload.wrapped=val.trim();payload.manual_newlines=true}
+   else if(mergedToSingleLine){payload.manual_newlines=false}
    if(Array.isArray(b.text_layer.color_spans)&&b.text_layer.color_spans.length){
     payload.color_spans=b.text_layer.color_spans;
    }
@@ -2973,6 +3154,7 @@ async function startCropMode(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(typeMode||typeEditor)await exitTypeMode(true,true);
  if(maskEdit)cancelMaskEdit(true);
@@ -3154,6 +3336,7 @@ function startBrushMode(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(typeMode||typeEditor)exitTypeMode(true,true);
  if(maskEdit)cancelMaskEdit(true);
@@ -3299,6 +3482,7 @@ function startEraserMode(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(typeMode||typeEditor)exitTypeMode(true,true);
  if(maskEdit)cancelMaskEdit(true);
@@ -3669,22 +3853,36 @@ async function applyTransformSnap(snap,toastMsg){
   if(res?.page)pages[n]=res.page;
   clearBitmapCache(key,n);
   revision++;
-  if((brushMode||eraserMode)&&!maskEdit){
-   const c=$('paint');const ctx=getPaintCtx();
-   if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+  const clearP=()=>{
+   if((brushMode||eraserMode)&&!maskEdit){
+    const c=$('paint');const ctx=getPaintCtx();
+    if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+   }
+  };
+  if(res?.dirty_patch){
+   await commitDirtyPatchesInRaf([res.dirty_patch],clearP);
+  }else{
+   image({keepPaintUntilReady:true,onCommitted:clearP});
   }
-  image();info(toastMsg);return;
+  info(toastMsg);return;
  }
  if(snap.brushRedoPatchId){
   const res=await api(key+'/page/'+n+'/brush-redo',{patch_id:snap.brushRedoPatchId});
   if(res?.page)pages[n]=res.page;
   clearBitmapCache(key,n);
   revision++;
-  if((brushMode||eraserMode)&&!maskEdit){
-   const c=$('paint');const ctx=getPaintCtx();
-   if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+  const clearP=()=>{
+   if((brushMode||eraserMode)&&!maskEdit){
+    const c=$('paint');const ctx=getPaintCtx();
+    if(c&&ctx)ctx.clearRect(0,0,c.width,c.height);
+   }
+  };
+  if(res?.dirty_patch){
+   await commitDirtyPatchesInRaf([res.dirty_patch],clearP);
+  }else{
+   image({keepPaintUntilReady:true,onCommitted:clearP});
   }
-  image();info(toastMsg);return;
+  info(toastMsg);return;
  }
  if(snap.overlaySnap){
   const ov=snap.overlaySnap;
@@ -3887,7 +4085,7 @@ async function performRedo(){
  lastArrowPush={time:0,id:''};
  await applyTransformSnap(entry.after,'Redo: ทำซ้ำ'+entry.label)
 }
-const loadedFonts=new Map(), readyFonts=new Set(), textMetricsCache=new Map();
+const loadedFonts=new Map(), readyFonts=new Set(), fontLoadPromises=new Map(), textMetricsCache=new Map();
 let _metricsCtx=null, _rotCanvas=null, _rotCtx=null;
 function getMetricsCtx(){
  if(!_metricsCtx){
@@ -4036,6 +4234,7 @@ function measureActualTextSize(text,fontFamily,fontSize){
 }
 function expandBoxToFitActualText(b){
  if(!b||!b.text_layer)return false;
+ if(!isFontReady(b.font_choice))return false;
  const l=b.text_layer;
  const txt=String(l.text||b.translation||'');
  if(!txt.trim())return false;
@@ -4050,17 +4249,22 @@ function expandBoxToFitActualText(b){
  const needH=Math.ceil(measured.h+padY*2);
  if(needW<=curW&&needH<=curH)return false;
  const cx=(rect[0]+rect[2])/2, cy=(rect[1]+rect[3])/2;
+ // Preserve existing visual text center offset relative to editor_box so text never jumps on resize!
+ const prevBox=Array.isArray(l.box)&&l.box.length===4?l.box:rect;
+ const dxOff=((prevBox[0]+prevBox[2])/2)-cx;
+ const dyOff=((prevBox[1]+prevBox[3])/2)-cy;
  const nextW=Math.max(curW,needW);
  const nextH=Math.max(curH,needH);
  const nextRect=[cx-nextW/2,cy-nextH/2,cx+nextW/2,cy+nextH/2];
  l.editor_box=nextRect;
  const rot=Number(l.rotation)||0;
+ const tcx=cx+dxOff, tcy=cy+dyOff;
  if(Math.abs(rot)<1e-6){
-  l.box=[...nextRect];
+  l.box=[tcx-nextW/2,tcy-nextH/2,tcx+nextW/2,tcy+nextH/2];
  }else{
   const rad=rot*Math.PI/180, cs=Math.abs(Math.cos(rad)), sn=Math.abs(Math.sin(rad));
   const rw=nextW*cs+nextH*sn, rh=nextW*sn+nextH*cs;
-  l.box=[cx-rw/2,cy-rh/2,cx+rw/2,cy+rh/2];
+  l.box=[tcx-rw/2,tcy-rh/2,tcx+rw/2,tcy+rh/2];
  }
  l.text_size=[nextW,nextH];
  return true;
@@ -4137,13 +4341,33 @@ function scheduleFontLoadedRedraw(){
   if(!rescaleOverlayInPlace())draw();
  },40);
 }
+function isFontReady(font){
+ if(!font)return true;
+ const name=loadedFonts.get(font);
+ return !!name&&readyFonts.has(name);
+}
+function ensureFontLoaded(font){
+ if(!font)return Promise.resolve(SYMBOL_FONT_FALLBACK);
+ if(!loadedFonts.has(font)){
+  const name='studio'+loadedFonts.size;
+  loadedFonts.set(font,name);
+  const f=new FontFace(name,'url("/api/font/'+encodeURIComponent(font)+'")');
+  const prom=f.load().then(face=>{
+   document.fonts.add(face);
+   readyFonts.add(name);
+   scheduleFontLoadedRedraw();
+   return '"'+name+'", '+SYMBOL_FONT_FALLBACK;
+  }).catch(()=>SYMBOL_FONT_FALLBACK);
+  fontLoadPromises.set(font,prom);
+  return prom;
+ }
+ const name=loadedFonts.get(font);
+ if(readyFonts.has(name))return Promise.resolve('"'+name+'", '+SYMBOL_FONT_FALLBACK);
+ return fontLoadPromises.get(font)||Promise.resolve('"'+name+'", '+SYMBOL_FONT_FALLBACK);
+}
 function family(font){
  if(!font)return SYMBOL_FONT_FALLBACK;
- if(!loadedFonts.has(font)){
-  let name='studio'+loadedFonts.size;loadedFonts.set(font,name);
-  let f=new FontFace(name,'url("/api/font/'+encodeURIComponent(font)+'")');
-  f.load().then(face=>{document.fonts.add(face);readyFonts.add(name);scheduleFontLoadedRedraw()}).catch(()=>{})
- }
+ if(!loadedFonts.has(font))ensureFontLoaded(font);
  return '"'+loadedFonts.get(font)+'", '+SYMBOL_FONT_FALLBACK;
 }
 function rgbToHexUpper(c){
@@ -4879,11 +5103,16 @@ function applyLiveBubbleNodeStyle(node,b){
  const l=b.text_layer||{}, textMode=isTextTransform(b);
  const rect=textMode?bounds(b):b.box,[x,y,r,bt]=rect;
  const rotDeg=textMode?(l.rotation||0):0;
- Object.assign(node.style,{
+ const wantFont=b.font_choice||'';
+ const fontReady=isFontReady(wantFont);
+ const keepPrevFont=!fontReady&&!!node.style.fontFamily;
+ const nextStyle={
   left:x*zoom+'px',top:y*zoom+'px',width:Math.max(2,(r-x)*zoom)+'px',height:Math.max(2,(bt-y)*zoom)+'px',
-  fontSize:(l.font_size||24)*zoom+'px',fontFamily:family(b.font_choice),textAlign:l.alignment||'center',
+  fontSize:(l.font_size||24)*zoom+'px',textAlign:l.alignment||'center',
   color:rgb(l.color),transform:Math.abs(rotDeg)>=0.01?('rotate('+rotDeg+'deg)'):''
- });
+ };
+ if(!keepPrevFont)nextStyle.fontFamily=family(wantFont);
+ Object.assign(node.style,nextStyle);
  const sp=node.querySelector('.txt-fill')||node.querySelector('span');
  const spStroke=node.querySelector('.txt-stroke');
  const spGlow=node.querySelector('.txt-glow');
@@ -4891,7 +5120,23 @@ function applyLiveBubbleNodeStyle(node,b){
  node.dataset.textRendered=textMode?'1':'0';
  renderFillLabelContent(sp,txt,l,textMode,spStroke,spGlow);
  applyLabelEffects(sp,spStroke,spGlow,l,textMode,b.id);
- applyTextPlacement(sp,spStroke,spGlow,b,rect,textMode);
+ if(keepPrevFont){
+  // Preload new font in background and swap fontFamily + ink placement atomically in ONE rAF (zero FOUT flash!).
+  const reqFont=wantFont;
+  node.dataset.pendingFont=reqFont;
+  ensureFontLoaded(reqFont).then(()=>{
+   requestAnimationFrame(()=>{
+    if(!node.isConnected||node.dataset.pendingFont!==reqFont)return;
+    const curB=page()?.bubbles?.find(item=>item.id===b.id);
+    if(!curB||(curB.font_choice||'')!==reqFont)return;
+    delete node.dataset.pendingFont;
+    applyLiveBubbleNodeStyle(node,curB);
+   });
+  }).catch(()=>{});
+ }else{
+  if(node.dataset.pendingFont)delete node.dataset.pendingFont;
+  applyTextPlacement(sp,spStroke,spGlow,b,rect,textMode);
+ }
 }
 function applyLiveBubblesStyle(list){
  const ov=$('overlay');
@@ -5194,7 +5439,8 @@ function mountInspectorOnce(){
   const expanded=hadBox&&expandBoxToFitActualText(b);
   const payload=mergedToSingleLine?{translation:nextVal,prefer_single_line:true}:{translation:nextVal};
   if(expanded)payload.box=bounds(b);
-  if(hadBox&&nextVal.trim()&&nextVal.trim().includes('\n'))payload.wrapped=nextVal.trim();
+  if(hadBox&&nextVal.trim()&&nextVal.trim().includes('\n')){payload.wrapped=nextVal.trim();payload.manual_newlines=true}
+  else if(mergedToSingleLine){payload.manual_newlines=false}
   queueEdit(payload);
   // Targeted DOM update for ONLY the active bubble + its single sidebar row (zero full-page draw()/sidebar()!).
   const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
@@ -5235,13 +5481,19 @@ function mountInspectorOnce(){
  $('pageFont').onclick=()=>run(async()=>{
   const font=$('font').value;
   await flush();
-  const result=await api(key+'/page/'+n+'/page_font',{font});
+  const [result]=await Promise.all([api(key+'/page/'+n+'/page_font',{font}),ensureFontLoaded(font)]);
   const h=pageHistory();
   h.undo.push({before:{fonts:result.previous},after:{fonts:result.applied},label:'เปลี่ยนฟอนต์ทั้งหน้า'});
   if(h.undo.length>60)h.undo.shift();
   lastArrowPush={time:0,id:''};
   h.redo.length=0;
-  pages[n]=result.page;revision++;image();inspect();sidebar();draw();syncTextBarValues();info(result.note)
+  const allIds=(result.page?.bubbles||[]).map(item=>item.id);
+  requestAnimationFrame(()=>{
+   reconcileEditedPageInPlace(n,result.page,allIds);
+   inspect();
+   syncTextBarValues();
+  });
+  info(result.note);
  });
  $('font').onmousedown=()=>{markPreserveInlineSel(10000)};
  $('font').onchange=()=>{const b=bubble();if(b)applyTypographyFont(b,$('font').value)};
@@ -5269,10 +5521,10 @@ function mountInspectorOnce(){
     setFontSelectValue(tbFont,resolved.value);
    }
    pushHistoryEntry(before,captureGroupProps(list),'เปลี่ยนประเภทกรอบ ('+list.length+' กรอบ)');
-   draw();
+   applyLiveBubblesStyle(list);
    queueBatchEdit(items);
    await flush();
-   inspect();draw();syncTextBarValues();
+   inspect();syncTextBarValues();
    return;
   }
   b.frame_type=ft;$('frameBadge').textContent=FRAME_SHORT[ft]||ft;
@@ -5281,10 +5533,10 @@ function mountInspectorOnce(){
    setFontSelectValue($('font'),resolved.value);
    setFontSelectValue(tbFont,resolved.value);
   }
-  draw();
+  applyLiveBubbleStyle();
   queueEdit({frame_type:ft,font_preset:activeP});
   await flush();
-  inspect();draw();syncTextBarValues()
+  inspect();syncTextBarValues()
  });
  $('align').onchange=()=>{const b=bubble();if(b)applyTypographyAlign(b,$('align').value)};
  $('ink').onmousedown=()=>{markPreserveInlineSel(10000)};
@@ -5666,65 +5918,7 @@ function mountInspectorOnce(){
  $('gradDragPickBtn').onclick=()=>toggleGradDragPicker();
  $('openColorOverlayBtn').onclick=()=>openColorOverlayModal();
  $('openOuterGlowBtn').onclick=()=>openOuterGlowModal();
- let mbBeforeStyle=null, mbDraftBase=null;
- const ensureMbSession=()=>{
-  const b=bubble();
-  if(!b)return null;
-  const targets=getSelectedBubbles();
-  const list=targets.length>1?targets:[b];
-  if(!mbBeforeStyle){
-   mbBeforeStyle=list.length>1?captureGroupProps(list):captureStyle(b);
-   mbDraftBase=resolveMotionBlurForEnable((b.text_layer||{}).motion_blur);
-  }
-  return {b,list};
- };
- const liveUpdateMb=(patch)=>{
-  const sess=ensureMbSession();
-  if(!sess)return;
-  const {b,list}=sess;
-  const mb=cloneMotionBlur({...mbDraftBase,...patch,enabled:true});
-  mbDraftBase=mb;
-  if($('motionBlur')&&!$('motionBlur').checked)$('motionBlur').checked=true;
-  saveLastFxMotionBlur(mb);
-  syncInspectorMotionBlurUi(mb,{skipActive:true});
-  if(view!=='thai'&&!compareOriginal&&list.some(t=>t.translation?.trim())){
-   for(const item of list){
-    const il=item.text_layer||(item.text_layer={});
-    il.motion_blur=cloneMotionBlur(mb);
-   }
-   view='thai';image();draw();bars();
-   return;
-  }
-  applyLiveMotionBlurOnly(mb,list);
- };
- const commitMb=()=>{
-  const b=bubble();
-  const targets=getSelectedBubbles();
-  const list=targets.length>1?targets:(b?[b]:[]);
-  if(b&&mbBeforeStyle&&mbDraftBase){
-   const mb=cloneMotionBlur({...mbDraftBase,enabled:true});
-   saveLastFxMotionBlur(mb);
-   syncInspectorMotionBlurUi(mb);
-   if(list.length>1){
-    const items=list.map(item=>{
-     const il=item.text_layer||(item.text_layer={});
-     const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow),motion_blur:cloneMotionBlur(mb)};
-     Object.assign(il,st);
-     return {id:item.id,style:st};
-    });
-    pushHistoryEntry(mbBeforeStyle,captureGroupProps(list),'การปรับ Motion Blur ('+list.length+' กรอบ)');
-    queueBatchEdit(items);run(flush);
-   }else{
-    const l=b.text_layer||(b.text_layer={});
-    const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow),motion_blur:mb};
-    Object.assign(l,style);
-    pushStyleHistory(mbBeforeStyle,captureStyle(b),'การปรับ Motion Blur');
-    queueEdit({style});run(flush);
-   }
-   updateSidebarBubbleRows(list);
-  }
-  mbBeforeStyle=null;mbDraftBase=null;
- };
+ $('openMotionBlurBtn').onclick=()=>openMotionBlurModal();
  $('motionBlur').onchange=()=>{
   const b=bubble();if(!b)return;
   const targets=getSelectedBubbles();
@@ -5757,22 +5951,6 @@ function mountInspectorOnce(){
   }
   updateSidebarBubbleRows(list);
  };
- $('mbAngle').onpointerdown=()=>{sliderDragging=true;ensureMbSession()};
- $('mbAngle').oninput=()=>{liveUpdateMb({angle:normalizeMotionBlurAngle(+$('mbAngle').value)})};
- $('mbAngle').onchange=()=>{sliderDragging=false;commitMb()};
- $('mbAngle').onpointerup=$('mbAngle').onpointercancel=()=>{sliderDragging=false};
- $('mbAngleNum').onfocus=()=>{ensureMbSession()};
- $('mbAngleNum').oninput=()=>{const v=Number($('mbAngleNum').value);if(Number.isFinite(v)&&v>=-180&&v<=180)liveUpdateMb({angle:normalizeMotionBlurAngle(v)})};
- $('mbAngleNum').onchange=()=>{const v=Number($('mbAngleNum').value);if(Number.isFinite(v))liveUpdateMb({angle:normalizeMotionBlurAngle(v)});commitMb()};
- $('mbAngleNum').onkeydown=e=>{const c=shortcutCode(e);if(c==='Enter'||c==='NumpadEnter')$('mbAngleNum').blur()};
- $('mbDistance').onpointerdown=()=>{sliderDragging=true;ensureMbSession()};
- $('mbDistance').oninput=()=>{liveUpdateMb({distance:Math.max(1,Math.min(150,Math.round(+$('mbDistance').value)))})};
- $('mbDistance').onchange=()=>{sliderDragging=false;commitMb()};
- $('mbDistance').onpointerup=$('mbDistance').onpointercancel=()=>{sliderDragging=false};
- $('mbDistanceNum').onfocus=()=>{ensureMbSession()};
- $('mbDistanceNum').oninput=()=>{const v=Number($('mbDistanceNum').value);if(Number.isFinite(v)&&v>=1&&v<=150)liveUpdateMb({distance:Math.round(v)})};
- $('mbDistanceNum').onchange=()=>{const v=Number($('mbDistanceNum').value);if(Number.isFinite(v))liveUpdateMb({distance:Math.max(1,Math.min(150,Math.round(v)))});commitMb()};
- $('mbDistanceNum').onkeydown=e=>{const c=shortcutCode(e);if(c==='Enter'||c==='NumpadEnter')$('mbDistanceNum').blur()};
 }
 function syncInspectorStrokeUi(s){
  const ns=normalizeStroke(s);
@@ -6017,6 +6195,7 @@ function openGradModal(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -6253,6 +6432,7 @@ function openStrokeModal(){
  if(gradModalOpen)closeGradModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -6436,6 +6616,7 @@ function openOuterGlowModal(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -6622,6 +6803,7 @@ function openColorOverlayModal(){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
  const l=b.text_layer||(b.text_layer={});
  const targets=getSelectedBubbles();
@@ -6738,6 +6920,201 @@ coOpacityNum.onchange=()=>{if(colorOverlayDraft)coOpacityNum.value=colorOverlayD
 
 coColor.oninput=()=>applyColorOverlayModalColor(coColor.value);
 
+// === Photoshop Classic Floating Motion Blur Modal (Mount Once, 60fps) ===
+const motionBlurModal=$('motionBlurModal'), motionBlurHeader=$('motionBlurHeader'), mbClose=$('mbClose'), mbCancel=$('mbCancel'), mbOk=$('mbOk');
+const mbAngle=$('mbAngle'), mbAngleNum=$('mbAngleNum'), mbDistance=$('mbDistance'), mbDistanceNum=$('mbDistanceNum');
+
+let motionBlurModalOpen=false, motionBlurDraft=null, motionBlurSnapshot=null, motionBlurBeforeStyle=null;
+let motionBlurPos={x:0,y:0}, motionBlurWinDrag=null, motionBlurWinFrame=0;
+
+function scheduleMotionBlurModalPos(){
+ if(motionBlurWinFrame)return;
+ motionBlurWinFrame=requestAnimationFrame(()=>{
+  motionBlurWinFrame=0;
+  if(!motionBlurModal||!motionBlurModalOpen)return;
+  const w=motionBlurWinDrag?.width??motionBlurModal.offsetWidth, h=motionBlurWinDrag?.height??motionBlurModal.offsetHeight;
+  const x=Math.max(8,Math.min(innerWidth-w-8,motionBlurPos.x));
+  const y=Math.max(8,Math.min(innerHeight-h-8,motionBlurPos.y));
+  motionBlurPos={x,y};
+  motionBlurModal.style.transform='translate3d('+Math.round(x)+'px,'+Math.round(y)+'px,0)';
+ });
+}
+function applyLiveMotionBlurDraft(){
+ const b=bubble();
+ if(!b||!motionBlurDraft)return;
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ applyLiveMotionBlurOnly(motionBlurDraft,list);
+ syncInspectorMotionBlurUi(motionBlurDraft,{skipActive:true});
+}
+function openMotionBlurModal(){
+ const b=bubble();
+ if(!b||maskEdit)return;
+ if(!b.translation?.trim()){info('กรุณาใส่คำแปลไทยก่อนตั้งค่า Motion Blur');return}
+ if(gradModalOpen)closeGradModal(false);
+ if(strokeModalOpen)closeStrokeModal(false);
+ if(outerGlowModalOpen)closeOuterGlowModal(false);
+ if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(view!=='thai'){view='thai';compareOriginal=false;image();draw();bars()}
+ const l=b.text_layer||(b.text_layer={});
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ motionBlurBeforeStyle=list.length>1?captureGroupProps(list):captureStyle(b);
+ motionBlurSnapshot=list.length>1?new Map(list.map(x=>[x.id,x.text_layer?.motion_blur?cloneMotionBlur(x.text_layer.motion_blur):null])):(l.motion_blur?cloneMotionBlur(l.motion_blur):null);
+ motionBlurDraft=resolveMotionBlurForEnable(l.motion_blur);
+ motionBlurModalOpen=true;
+ mbAngle.value=String(motionBlurDraft.angle);
+ mbAngleNum.value=String(motionBlurDraft.angle);
+ mbDistance.value=String(motionBlurDraft.distance);
+ mbDistanceNum.value=String(motionBlurDraft.distance);
+ const rightRect=$('right').getBoundingClientRect();
+ const trigRect=$('openMotionBlurBtn')?.getBoundingClientRect();
+ const mw=motionBlurModal.offsetWidth||348, mh=motionBlurModal.offsetHeight||230;
+ motionBlurPos={
+  x:Math.max(8,rightRect.left-mw-14),
+  y:Math.max(52,Math.min(innerHeight-mh-16,(trigRect?trigRect.top-90:90)))
+ };
+ motionBlurModal.inert=false;
+ motionBlurModal.style.transform='translate3d('+Math.round(motionBlurPos.x)+'px,'+Math.round(motionBlurPos.y)+'px,0)';
+ motionBlurModal.classList.add('visible');
+ if($('motionBlur'))$('motionBlur').checked=true;
+ applyLiveMotionBlurDraft();
+}
+function closeMotionBlurModal(commit){
+ if(!motionBlurModalOpen)return;
+ motionBlurModalOpen=false;
+ motionBlurWinDrag=null;
+ motionBlurModal.inert=true;
+ motionBlurModal.classList.remove('visible');
+ const b=bubble();
+ if(!b){motionBlurDraft=null;motionBlurSnapshot=null;motionBlurBeforeStyle=null;return}
+ const targets=getSelectedBubbles();
+ const list=targets.length>1?targets:[b];
+ const l=b.text_layer||(b.text_layer={});
+ if(commit&&motionBlurDraft){
+  const motion_blur=cloneMotionBlur({...motionBlurDraft,enabled:true});
+  saveLastFxMotionBlur(motion_blur);
+  if($('motionBlur'))$('motionBlur').checked=true;
+  syncInspectorMotionBlurUi(motion_blur);
+  if(list.length>1){
+   const items=list.map(item=>{
+    const il=item.text_layer||(item.text_layer={});
+    const st={stroke:cloneStroke(il.stroke),gradient:cloneGradient(il.gradient),color_overlay:cloneColorOverlay(il.color_overlay),outer_glow:cloneOuterGlow(il.outer_glow),motion_blur:cloneMotionBlur(motion_blur)};
+    Object.assign(il,st);
+    return {id:item.id,style:st};
+   });
+   pushHistoryEntry(motionBlurBeforeStyle,captureGroupProps(list),'การปรับ Motion Blur ('+list.length+' กรอบ)');
+   queueBatchEdit(items);run(flush);
+   updateSidebarBubbleRows(list);applyLiveMotionBlurOnly(motion_blur,list);
+  }else{
+   const style={stroke:cloneStroke(l.stroke),gradient:cloneGradient(l.gradient),color_overlay:cloneColorOverlay(l.color_overlay),outer_glow:cloneOuterGlow(l.outer_glow),motion_blur};
+   Object.assign(l,style);
+   pushStyleHistory(motionBlurBeforeStyle,captureStyle(b),'การปรับ Motion Blur');
+   queueEdit({style});run(flush);
+   updateSidebarBubbleRow(b);applyLiveMotionBlurOnly(motion_blur,[b]);
+  }
+ }else{
+  if(motionBlurSnapshot instanceof Map){
+   for(const item of list){
+    const il=item.text_layer||(item.text_layer={});
+    const prevMb=motionBlurSnapshot.get(item.id);
+    il.motion_blur=prevMb?cloneMotionBlur(prevMb):cloneMotionBlur(null);
+    applyLiveMotionBlurOnly(il.motion_blur,[item]);
+   }
+   const primaryRestored=motionBlurSnapshot.get(b.id)?cloneMotionBlur(motionBlurSnapshot.get(b.id)):cloneMotionBlur(null);
+   if($('motionBlur'))$('motionBlur').checked=!!primaryRestored.enabled;
+   syncInspectorMotionBlurUi(primaryRestored);
+  }else{
+   const restored=motionBlurSnapshot?cloneMotionBlur(motionBlurSnapshot):cloneMotionBlur(null);
+   l.motion_blur=restored;
+   if($('motionBlur'))$('motionBlur').checked=!!restored.enabled;
+   syncInspectorMotionBlurUi(restored);
+   applyLiveMotionBlurOnly(restored,[b]);
+  }
+ }
+ motionBlurDraft=null;motionBlurSnapshot=null;motionBlurBeforeStyle=null;
+}
+
+motionBlurHeader.onpointerdown=e=>{
+ if(e.button!==0||e.target.closest('button')||!motionBlurModalOpen)return;
+ const r=motionBlurModal.getBoundingClientRect();
+ motionBlurWinDrag={id:e.pointerId,dx:e.clientX-r.left,dy:e.clientY-r.top,width:r.width,height:r.height};
+ motionBlurPos={x:r.left,y:r.top};
+ try{motionBlurHeader.setPointerCapture(e.pointerId)}catch{}
+ e.preventDefault();
+};
+motionBlurHeader.onpointermove=e=>{
+ if(!motionBlurWinDrag||motionBlurWinDrag.id!==e.pointerId)return;
+ motionBlurPos={x:e.clientX-motionBlurWinDrag.dx,y:e.clientY-motionBlurWinDrag.dy};
+ scheduleMotionBlurModalPos();
+};
+motionBlurHeader.onpointerup=motionBlurHeader.onlostpointercapture=()=>{motionBlurWinDrag=null};
+
+mbClose.onclick=()=>closeMotionBlurModal(false);
+mbCancel.onclick=()=>closeMotionBlurModal(false);
+mbOk.onclick=()=>closeMotionBlurModal(true);
+
+mbAngle.onpointerdown=()=>{sliderDragging=true};
+mbAngle.onpointerup=mbAngle.onpointercancel=()=>{sliderDragging=false};
+mbAngle.oninput=()=>{
+ if(!motionBlurDraft)return;
+ const v=normalizeMotionBlurAngle(+mbAngle.value);
+ motionBlurDraft.angle=v;
+ mbAngleNum.value=String(v);
+ applyLiveMotionBlurDraft();
+};
+mbAngleNum.oninput=()=>{
+ if(!motionBlurDraft)return;
+ const v=Number(mbAngleNum.value);
+ if(Number.isFinite(v)&&v>=-180&&v<=180){
+  const c=normalizeMotionBlurAngle(v);
+  motionBlurDraft.angle=c;
+  mbAngle.value=String(c);
+  applyLiveMotionBlurDraft();
+ }
+};
+mbAngleNum.onchange=()=>{
+ if(!motionBlurDraft)return;
+ const v=Number(mbAngleNum.value);
+ if(Number.isFinite(v)){
+  const c=normalizeMotionBlurAngle(v);
+  motionBlurDraft.angle=c;
+  mbAngle.value=String(c);
+ }
+ mbAngleNum.value=String(motionBlurDraft.angle);
+ applyLiveMotionBlurDraft();
+};
+mbDistance.onpointerdown=()=>{sliderDragging=true};
+mbDistance.onpointerup=mbDistance.onpointercancel=()=>{sliderDragging=false};
+mbDistance.oninput=()=>{
+ if(!motionBlurDraft)return;
+ const v=Math.max(1,Math.min(150,Math.round(+mbDistance.value)));
+ motionBlurDraft.distance=v;
+ mbDistanceNum.value=String(v);
+ applyLiveMotionBlurDraft();
+};
+mbDistanceNum.oninput=()=>{
+ if(!motionBlurDraft)return;
+ const v=Number(mbDistanceNum.value);
+ if(Number.isFinite(v)&&v>=1&&v<=150){
+  const c=Math.round(v);
+  motionBlurDraft.distance=c;
+  mbDistance.value=String(c);
+  applyLiveMotionBlurDraft();
+ }
+};
+mbDistanceNum.onchange=()=>{
+ if(!motionBlurDraft)return;
+ const v=Number(mbDistanceNum.value);
+ if(Number.isFinite(v)){
+  const c=Math.max(1,Math.min(150,Math.round(v)));
+  motionBlurDraft.distance=c;
+  mbDistance.value=String(c);
+ }
+ mbDistanceNum.value=String(motionBlurDraft.distance);
+ applyLiveMotionBlurDraft();
+};
+
 // === Custom In-App Eyedropper (Offscreen Canvas Pixel Sampler + 60fps Loupe + Alt-Hold) ===
 const eyedropLoupe=$('eyedropLoupe'), edZoom=$('edZoom'), edSwatch=$('edSwatch'), edHex=$('edHex'), edTarget=$('edTarget');
 const edZoomCtx=edZoom?edZoom.getContext('2d',{alpha:false}):null;
@@ -6755,7 +7132,9 @@ function getVisibleArtImage(){
 function ensureSamplerCanvas(imgEl){
  if(!imgEl||!imgEl.complete||!imgEl.naturalWidth||!imgEl.naturalHeight)return null;
  const w=imgEl.naturalWidth, h=imgEl.naturalHeight;
- const srcKey=(imgEl.currentSrc||imgEl.src||'')+'@'+w+'x'+h;
+ const patchEl=$('artPatches');
+ const includePatches=(imgEl.id==='art'&&artPatchesActive&&patchEl&&!patchEl.hidden&&patchEl.width>1&&patchEl.height>1);
+ const srcKey=(imgEl.currentSrc||imgEl.src||'')+'@'+w+'x'+h+(includePatches?('#p'+artPatchesVersion):'');
  let entry=artSamplerCache.get(imgEl);
  if(!entry){
   const canvas=document.createElement('canvas');
@@ -6770,6 +7149,7 @@ function ensureSamplerCanvas(imgEl){
   entry.w=cw;entry.h=ch;
   entry.ctx.clearRect(0,0,cw,ch);
   entry.ctx.drawImage(imgEl,0,0,cw,ch);
+  if(includePatches)entry.ctx.drawImage(patchEl,0,0,cw,ch);
   entry.srcKey=srcKey;
  }
  return entry;
@@ -8087,6 +8467,7 @@ async function startGradDragPicker(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  drawFrame=false;
  gradDragPickMode=true;
  gradDragSession=null;
@@ -8240,6 +8621,7 @@ function enterMaskModeInstant(freehand=false){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(typeMode||typeEditor)exitTypeMode(true,true);
  if(!page()){info('เปิดโปรเจกต์ก่อนใช้งาน','','error');return}
@@ -8407,6 +8789,7 @@ async function runSfxMaskCurrentPage(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(maskEdit)await cancelMaskEdit(true);
  const projKey=key, pageIdx=n;
@@ -8481,6 +8864,7 @@ async function runSfxCleanAllPages(){
  if(strokeModalOpen)closeStrokeModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  exitInlineSelectMode();
  if(maskEdit)await cancelMaskEdit(true);
  const projKey=key;
@@ -8576,12 +8960,50 @@ async function applyMaskEdit(){
     isFreehand?'การคลีนอิสระ (J)':'การคลีนช่อง (M)'
    );
   }
-  maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
-  resetMaskStrokeState();
-  invalidateCurrentPageMaskCache(bid);
-  clearBitmapCache(projKey,pageIdx);
-  document.body.classList.remove('mask-editing','mask-painting');
-  revision++;refresh();
+  const dirtyPatches=Array.isArray(res?.dirty_patches)?res.dirty_patches:[];
+  const finalizeMaskExit=()=>{
+   maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
+   resetMaskStrokeState();
+   invalidateCurrentPageMaskCache(bid);
+   clearBitmapCache(projKey,pageIdx);
+   document.body.classList.remove('mask-editing','mask-painting');
+   const c=$('paint');
+   if(c){c.style.opacity='1';c.width=1;c.dataset.ready=''}
+   bars();
+   sidebar();inspect();
+   if(!syncOverlayModeState())draw();
+   updateCursor();
+  };
+  revision++;
+  const curP=page();
+  const isTallPage=!!curP&&(Number(curP.width)||0)*(Number(curP.height)||0)>=2500000;
+  if(dirtyPatches.length&&isTallPage){
+   // Tall page (>=2.5MP): decode small dirty-rect patches offscreen first while #paint remains intact,
+   // paint patch + clear #paint in ONE rAF (instant commit!), then swap pre-decoded #art in background.
+   await commitDirtyPatchesInRaf(dirtyPatches,finalizeMaskExit);
+   image({keepPaintUntilReady:false,clearPatches:true});
+  }else{
+   // Standard page: pre-fetch & pre-decode clean #art offscreen while #paint stays visible,
+   // then swap #art + clear #paint + hide #cleanPanel atomically in ONE rAF (zero flash!).
+   const artKey=projKey+':'+pageIdx+':'+revision+':clean';
+   const fetchUrl='/api/'+projKey+'/image/'+pageIdx+'?v='+revision+'&view=thai'+(isTallPage?'&preview=1':'');
+   try{
+    const entry=await fetchCachedMedia(artKey,fetchUrl,!isTallPage);
+    await decodeImageUrlOffscreen(entry.objectUrl).catch(()=>{});
+    await new Promise(resolve=>requestAnimationFrame(()=>{
+     const artEl=$('art');
+     if(artEl)artEl.src=entry.objectUrl;
+     lastArtCacheKey=artKey;
+     clearArtPatches();
+     finalizeMaskExit();
+     onPageArtReady(projKey,pageIdx);
+     resolve();
+    }));
+   }catch{
+    finalizeMaskExit();
+    image({keepPaintUntilReady:true,clearPatches:true});
+   }
+  }
   info(res.note||(isFreehand?'คลีนอิสระเรียบร้อย':'บันทึกผล Clean แล้ว'),'','success');
  }catch(e){
   info(e?.message||'บันทึกผล Clean ไม่สำเร็จ','','error');
@@ -8626,7 +9048,11 @@ async function previewMaskEdit(engine="lama"){
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,engine,method:methodVal,color:colorVal,auto_expand_glow:autoHalo};
   const res=await api(projKey+'/page/'+pageIdx+'/mask_preview',payload,{timeoutMs:120000});
   hasMaskPreview=!!res.has_preview;maskPreviewOn=hasMaskPreview;
-  bars();image();draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success');
+  if(hasMaskPreview){
+   const previewUrl='/api/'+projKey+'/image/'+pageIdx+'?v='+revision+'&bid='+encodeURIComponent(bid)+'&view=mask_preview';
+   await decodeImageUrlOffscreen(previewUrl).catch(()=>{});
+  }
+  bars();image({predecodedPreview:hasMaskPreview});if(!syncOverlayModeState())draw();info(res.note||'ประมวลผล Preview เรียบร้อย','','success');
  }catch(e){
   info(e?.message||'ประมวลผล Preview ไม่สำเร็จ','','error');
   throw e;
@@ -10171,9 +10597,8 @@ $('viewport').onpointerup=e=>{
      }
      clearBitmapCache(projKey,pageIdx);
      revision++;
-     const artEl=$('art');
-     const clearAfterLoad=()=>{
-      if(brushInFlightWrites===0&&!drag){
+     const clearPaintNow=()=>{
+      if(brushInFlightWrites<=1&&!drag){
        const c=$('paint');
        if(c&&(brushMode||eraserMode)&&!maskEdit){
         const ctx=getPaintCtx();
@@ -10183,8 +10608,11 @@ $('viewport').onpointerup=e=>{
        }
       }
      };
-     if(artEl)artEl.addEventListener('load',clearAfterLoad,{once:true});
-     image();
+     if(res.dirty_patch){
+      await commitDirtyPatchesInRaf([res.dirty_patch],clearPaintNow);
+     }else{
+      image({keepPaintUntilReady:true,onCommitted:clearPaintNow});
+     }
     }
    }catch(err){
     info(err?.message||'บันทึกเส้นแปรงไม่สำเร็จ','','error');
@@ -10221,9 +10649,8 @@ $('viewport').onpointerup=e=>{
      }
      clearBitmapCache(projKey,pageIdx);
      revision++;
-     const artEl=$('art');
-     const clearAfterLoad=()=>{
-      if(brushInFlightWrites===0&&!drag){
+     const clearPaintNow=()=>{
+      if(brushInFlightWrites<=1&&!drag){
        const c=$('paint');
        if(c&&(brushMode||eraserMode)&&!maskEdit){
         const ctx=getPaintCtx();
@@ -10233,8 +10660,11 @@ $('viewport').onpointerup=e=>{
        }
       }
      };
-     if(artEl)artEl.addEventListener('load',clearAfterLoad,{once:true});
-     image();
+     if(res.dirty_patch){
+      await commitDirtyPatchesInRaf([res.dirty_patch],clearPaintNow);
+     }else{
+      image({keepPaintUntilReady:true,onCommitted:clearPaintNow});
+     }
     }
    }catch(err){
     info(err?.message||'บันทึกเส้นยางลบไม่สำเร็จ','','error');
@@ -11782,6 +12212,10 @@ document.onkeydown=e=>{
  if(code==='Escape'&&(eyedropMode==='button'||eyedropDrag)){
   e.preventDefault();cancelEyedropper();return;
  }
+ if(motionBlurModalOpen){
+  if(code==='Escape'){e.preventDefault();closeMotionBlurModal(false);return}
+  if(code==='Enter'||code==='NumpadEnter'){e.preventDefault();closeMotionBlurModal(true);return}
+ }
  if(colorOverlayModalOpen){
   if(code==='Escape'){e.preventDefault();closeColorOverlayModal(false);return}
  }
@@ -11814,13 +12248,13 @@ document.onkeydown=e=>{
   if(maskEdit){e.preventDefault();run(()=>cancelMaskEdit());return}
  }
  if(code==='Tab'&&!mod&&!e.altKey&&!e.shiftKey&&hasActiveTextSelection()&&document.activeElement===$('thai')){
-  if(!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&page()&&!maskEdit&&!cropMode){
+  if(!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!motionBlurModalOpen&&page()&&!maskEdit&&!cropMode){
    e.preventDefault();
    if(!e.repeat)toggleCompareOriginal();
    return;
   }
  }
- if(mod&&!e.altKey&&!strokeModalOpen&&!gradModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
+ if(mod&&!e.altKey&&!strokeModalOpen&&!gradModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!motionBlurModalOpen&&!isTypingField(e.target)&&!isTypingField(document.activeElement)){
   if(code==='KeyZ'&&!e.shiftKey){e.preventDefault();run(maskEdit?undoMaskEdit:performUndo);return}
   if(code==='KeyY'||(code==='KeyZ'&&e.shiftKey)){e.preventDefault();if(!maskEdit)run(performRedo);return}
  }
@@ -11828,11 +12262,11 @@ document.onkeydown=e=>{
  if(cropMode&&!mod&&!e.altKey&&(code==='Enter'||code==='NumpadEnter')){
   e.preventDefault();if(!e.repeat)run(applyCropMode);return;
  }
- if(maskEdit&&!mod&&!e.altKey&&!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&(code==='Enter'||code==='NumpadEnter')){
+ if(maskEdit&&!mod&&!e.altKey&&!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!motionBlurModalOpen&&(code==='Enter'||code==='NumpadEnter')){
   e.preventDefault();if(!e.repeat)run(applyMaskEdit);return;
  }
  if(code==='Tab'&&!mod&&!e.altKey&&!e.shiftKey){
-  if(!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&page()&&!maskEdit&&!cropMode){
+  if(!gradModalOpen&&!strokeModalOpen&&!colorOverlayModalOpen&&!outerGlowModalOpen&&!motionBlurModalOpen&&page()&&!maskEdit&&!cropMode){
    e.preventDefault();
    if(!e.repeat)toggleCompareOriginal();
    return;
@@ -11862,7 +12296,7 @@ document.onkeydown=e=>{
   }
   return;
  }
- if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||colorOverlayModalOpen||outerGlowModalOpen))return;
+ if(code==='KeyC'&&(strokeModalOpen||gradModalOpen||colorOverlayModalOpen||outerGlowModalOpen||motionBlurModalOpen))return;
  if(code==='KeyC'&&e.shiftKey&&!mod&&!e.altKey){
   e.preventDefault();
   run(centerSelectedBubblesInVisualCenter);
@@ -12774,6 +13208,7 @@ async function applyLibraryStyle(st){
  if(gradModalOpen)closeGradModal(false);
  if(strokeModalOpen)closeStrokeModal(false);
  if(colorOverlayModalOpen)closeColorOverlayModal(false);
+ if(motionBlurModalOpen)closeMotionBlurModal(false);
  if(outerGlowModalOpen)closeOuterGlowModal(false);
  const targets=getSelectedBubbles();
  const list=targets.length>1?targets:[b];

@@ -28,16 +28,20 @@ from text_layout import (
     FONT_NAME,
     FONT_POSTSCRIPT,
     all_font_choices,
+    bubble_shape_for_frame,
+    needs_thai_rewrap,
     normalize_font_choice,
     resolve_font,
+    smart_thai_wrap,
     validate_layer,
 )
-from text_style_sampler import effects, normalize_color_spans
+from text_style_sampler import effects, normalize_color_spans, remap_color_spans
 
 COMPONENT_VERSION = '5.0'
 
 _THAI_RE = re.compile(r'[\u0e00-\u0e7f]')
 _CJK_HANGUL_RE = re.compile(r'[\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]')
+_STUDIO_LAYER_NAME_RE = re.compile(r'^TEXT\s+\d+\s*-')
 
 _JUSTIFICATION_MAP = {
     0: 'left',
@@ -759,6 +763,94 @@ def font_size_pt_to_px(size_pt: float, dpi: float = 72.0, transform_scale: float
     return float(size_pt) * (res / 72.0) * scale
 
 
+def _extract_paragraph_box_width(engine_dict: Any, scale_x: float = 1.0) -> float:
+    """Extract paragraph BoxBounds width (if Box Text ShapeType==1) in canvas pixels."""
+    if not _is_map(engine_dict):
+        return 0.0
+    try:
+        rendered = engine_dict.get('Rendered')
+        shapes = rendered.get('Shapes') if _is_map(rendered) else None
+        children = shapes.get('Children') if _is_map(shapes) else None
+        if not (_is_seq(children) and children):
+            return 0.0
+        ch0 = children[0]
+        cookie = ch0.get('Cookie') if _is_map(ch0) else None
+        ps = cookie.get('Photoshop') if _is_map(cookie) else None
+        if not _is_map(ps):
+            return 0.0
+        shape_type = int(_unwrap(ps.get('ShapeType', 0)) or 0)
+        if shape_type != 1:
+            return 0.0
+        bounds = ps.get('BoxBounds')
+        if _is_seq(bounds) and len(bounds) >= 4:
+            x0, x1 = float(_unwrap(bounds[1]) or 0.0), float(_unwrap(bounds[3]) or 0.0)
+            w = abs(x1 - x0) * max(0.1, float(scale_x))
+            return w if math.isfinite(w) and w >= 24.0 else 0.0
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def _smart_wrap_external_psd_thai(
+    text: str,
+    engine_dict: Any,
+    bbox: tuple[int, int, int, int],
+    scale_x: float,
+    font_choice: str,
+    font_size: float,
+    page_w: int,
+    *,
+    layer_name: str = '',
+    frame_type: str = 'normal',
+) -> tuple[str, bool]:
+    """Apply Thai Smart Diamond/Oval line-wrapping to external `.psd` Thai text layers
+    when they are long unwrapped lines or contain obvious wrapping flaws (dangling connectors,
+    split number+unit pairs, tiny orphan lines, or inverted diamond shape)."""
+    if not text or not _THAI_RE.search(text):
+        return text, False
+    if _STUDIO_LAYER_NAME_RE.match(str(layer_name or '').strip()):
+        return text, False
+    has_nl = '\n' in text
+    if has_nl and not needs_thai_rewrap(text, frame_type=frame_type):
+        return text, False
+    try:
+        from windows_text import TextRenderer
+        info = resolve_font(normalize_font_choice(font_choice or FONT_NAME))
+        sz = max(6, min(1000, int(round(float(font_size or 24)))))
+        flat_text = ' '.join(ln.strip() for ln in text.split('\n') if ln.strip()) if has_nl else text.strip()
+        if not flat_text:
+            return text, False
+        bbox_w = max(0.0, float(bbox[2] - bbox[0])) if len(bbox) == 4 else 0.0
+        para_w = _extract_paragraph_box_width(engine_dict, scale_x=scale_x)
+        with TextRenderer(sz, info.path, info.family, info.weight, info.italic) as renderer:
+            total_w = float(renderer.measure(flat_text)[0])
+            if para_w >= 40.0:
+                wrap_w = min(float(page_w) * 0.85, para_w)
+            elif has_nl:
+                # Re-wrap flawed multi-line external PSD text around the widest existing line / bubble span
+                orig_lines = [ln.strip() for ln in text.split('\n') if ln.strip()]
+                max_orig_w = max((float(renderer.measure(ln)[0]) for ln in orig_lines), default=0.0)
+                base_span = max(bbox_w, max_orig_w * 1.12, sz * 6.5)
+                wrap_w = min(float(page_w) * 0.82, max(base_span, total_w * 0.56))
+            else:
+                # Single-line external PSD text: only auto-wrap when noticeably long for a speech bubble
+                comfort_w = min(float(page_w) * 0.44, max(160.0, sz * 8.2))
+                if total_w <= comfort_w and (bbox_w <= 0.0 or total_w <= bbox_w * 1.05):
+                    return text, False
+                wrap_w = comfort_w
+            if total_w <= wrap_w:
+                return text, False
+            lines = smart_thai_wrap(flat_text, int(round(wrap_w)), renderer, shape=bubble_shape_for_frame(frame_type))
+            if not lines:
+                return text, False
+            wrapped = '\n'.join(lines)
+            if wrapped == text:
+                return text, False
+            return wrapped, True
+    except Exception:
+        return text, False
+
+
 def _extract_type_layers(psd) -> list[core.Bubble]:
     width, height = int(psd.width), int(psd.height)
     doc_dpi = _extract_psd_dpi(psd)
@@ -840,6 +932,27 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
         # Editable immediately in Text mode if Thai text (or non-CJK/Hangul translated text/punctuation)
         as_editable_text = has_thai or (not has_cjk_hangul and (any_thai or True))
 
+        layer_name_str = str(getattr(layer, 'name', '') or '')
+        scale_x = math.hypot(xx, xy)
+        if not math.isfinite(scale_x) or scale_x <= 1e-4:
+            scale_x = 1.0
+        display_text = text
+        did_smart_wrap = False
+        if as_editable_text and has_thai:
+            display_text, did_smart_wrap = _smart_wrap_external_psd_thai(
+                text,
+                engine_dict,
+                bbox,
+                scale_x,
+                font_choice,
+                font_size,
+                width,
+                layer_name=layer_name_str,
+                frame_type='normal',
+            )
+            if did_smart_wrap and color_spans:
+                color_spans = remap_color_spans(color_spans, text, display_text)
+
         custom_rot = angle_deg if abs(angle_deg) >= 0.05 else None
         b = core.Bubble(
             box=bubble_box,
@@ -859,7 +972,8 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
 
         if as_editable_text:
             text_layer: dict[str, Any] = {
-                'text': text,
+                'text': display_text,
+                'wrapped': display_text,
                 'translation': text.strip(),
                 'box': box_aabb,
                 'editor_box': editor_box,
@@ -879,11 +993,12 @@ def _extract_type_layers(psd) -> list[core.Bubble]:
                 'alignment': alignment,
                 'auto_leading': True,
                 'manual_font': matched_font,
+                'manual_newlines': bool(('\n' in text) and _STUDIO_LAYER_NAME_RE.match(layer_name_str.strip())),
                 'psd_imported': True,
                 'psd_font_size': font_size,
                 'psd_font_size_pt': font_size_pt,
                 'psd_dpi': round(doc_dpi, 2),
-                'psd_layer_name': str(getattr(layer, 'name', '') or ''),
+                'psd_layer_name': layer_name_str,
                 'psd_font_name': raw_font_name,
                 'stroke': fx_style['stroke'],
                 'gradient': fx_style['gradient'],

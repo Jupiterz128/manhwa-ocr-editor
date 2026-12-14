@@ -522,13 +522,33 @@ class MotionBlurAndSizeUnlockBrowserTests(unittest.TestCase):
                         tab.wait_for_timeout(120)
 
                         # ----------------------------------------------------------
-                        # 1) Motion Blur UI, 60fps drag perf, no full draw(), visual direction
+                        # 1) Motion Blur compact 1-row + Floating Modal UI, 60fps drag perf, no full draw(), visual direction
                         # ----------------------------------------------------------
-                        tab.locator('#motionBlur').check()
-                        tab.wait_for_timeout(80)
+                        # Verify Motion Blur is collapsed to a single compact row in #inspector (no inline sliders!)
+                        insp_mb = tab.evaluate("""() => {
+                            const insp = document.getElementById('inspector');
+                            const row = insp.querySelector('.fx-mb-row');
+                            const btn = document.getElementById('openMotionBlurBtn');
+                            return {
+                                hasRow: !!row,
+                                hasBtn: !!btn,
+                                rowHeight: row ? row.getBoundingClientRect().height : 0,
+                                inlineSliders: insp.querySelectorAll('#mbAngle, #mbDistance').length,
+                                modalHidden: !document.getElementById('motionBlurModal').classList.contains('visible'),
+                            };
+                        }""")
+                        self.assertTrue(insp_mb['hasRow'])
+                        self.assertTrue(insp_mb['hasBtn'])
+                        self.assertLessEqual(insp_mb['rowHeight'], 44, f'Motion Blur row not compact: {insp_mb}')
+                        self.assertEqual(insp_mb['inlineSliders'], 0, 'Angle/Distance sliders must live inside Modal, not #inspector')
+                        self.assertTrue(insp_mb['modalHidden'])
+
+                        # Click Motion Blur row -> opens floating #motionBlurModal
+                        tab.locator('#openMotionBlurBtn').click()
+                        tab.locator('#motionBlurModal.visible').wait_for(state='visible', timeout=5000)
                         self.assertEqual(tab.locator('#inspMotionBlurMeta').text_content(), '0° · 16px')
 
-                        # Measure 60fps while dragging Angle & Distance sliders and verify draw() is NOT called
+                        # Measure 60fps while dragging Angle & Distance sliders inside Modal and verify draw() is NOT called
                         perf = tab.evaluate("""async () => {
                             const origDraw = window.draw;
                             let drawCalls = 0;
@@ -550,10 +570,9 @@ class MotionBlurAndSizeUnlockBrowserTests(unittest.TestCase):
                             }
                             angEl.value = '45';
                             angEl.dispatchEvent(new Event('input', {bubbles: true}));
-                            angEl.dispatchEvent(new Event('change', {bubbles: true}));
                             dstEl.value = '40';
                             dstEl.dispatchEvent(new Event('input', {bubbles: true}));
-                            dstEl.dispatchEvent(new Event('change', {bubbles: true}));
+                            document.getElementById('mbOk').click();
                             window.draw = origDraw;
                             const avg = frames.reduce((a, b) => a + b, 0) / Math.max(1, frames.length);
                             const mbFilter = document.querySelector('#strokeSvgDefs filter[id^="mb_"]');
@@ -565,6 +584,7 @@ class MotionBlurAndSizeUnlockBrowserTests(unittest.TestCase):
                                 feOffsets: mbFilter ? mbFilter.querySelectorAll('feOffset').length : 0,
                                 fillFilter: fill ? fill.style.filter : '',
                                 dataMb: fill ? fill.dataset.motionBlur : '',
+                                modalClosed: !document.getElementById('motionBlurModal').classList.contains('visible'),
                             };
                         }""")
                         self.assertEqual(perf['drawCalls'], 0, 'Motion Blur drag must not trigger full-page draw()')
@@ -573,6 +593,20 @@ class MotionBlurAndSizeUnlockBrowserTests(unittest.TestCase):
                         self.assertGreaterEqual(perf['feOffsets'], 8)
                         self.assertIn('#mb_', perf['fillFilter'])
                         self.assertEqual(perf['dataMb'], '45:40')
+                        self.assertTrue(perf['modalClosed'])
+
+                        # Also verify Cancel restores previous values without persisting changes
+                        tab.locator('#openMotionBlurBtn').click()
+                        tab.locator('#motionBlurModal.visible').wait_for(state='visible', timeout=5000)
+                        tab.evaluate("""() => {
+                            const angEl = document.getElementById('mbAngle');
+                            angEl.value = '-60';
+                            angEl.dispatchEvent(new Event('input', {bubbles: true}));
+                        }""")
+                        self.assertEqual(tab.locator('#inspMotionBlurMeta').text_content(), '-60° · 40px')
+                        tab.locator('#mbCancel').click()
+                        tab.wait_for_timeout(80)
+                        self.assertEqual(tab.locator('#inspMotionBlurMeta').text_content(), '45° · 40px')
 
                         # Wait for debounced flush & verify SQLite persistence
                         tab.wait_for_timeout(350)
@@ -722,24 +756,30 @@ class MotionBlurAndSizeUnlockBrowserTests(unittest.TestCase):
                         self.assertGreater(resized_sz, 220, f'Corner resize must exceed 220px, got {resized_sz}')
 
                         # ----------------------------------------------------------
-                        # 3) Responsive check across 1280x720, 1366x768, 1920x1080
+                        # 3) Responsive check across 1280x720, 1366x768, 1920x1080 (including Motion Blur Modal)
                         # ----------------------------------------------------------
+                        tab.locator('#openMotionBlurBtn').click()
+                        tab.locator('#motionBlurModal.visible').wait_for(state='visible', timeout=5000)
                         for vw, vh in ((1280, 720), (1366, 768), (1920, 1080)):
                             tab.set_viewport_size({'width': vw, 'height': vh})
                             tab.wait_for_timeout(100)
                             geom = tab.evaluate("""() => {
                                 const right = document.getElementById('right');
-                                const mb = document.querySelector('.fx-mb-block');
+                                const mb = document.querySelector('.fx-mb-row');
+                                const mbModal = document.getElementById('motionBlurModal').getBoundingClientRect();
                                 const sz = document.getElementById('sizeValue');
                                 return {
                                     overflowX: right.scrollWidth > right.clientWidth + 2,
-                                    mbVisible: !!mb && mb.getBoundingClientRect().width > 120,
+                                    mbVisible: !!mb && mb.getBoundingClientRect().width > 120 && mb.getBoundingClientRect().height <= 44,
+                                    modalInBounds: mbModal.left >= 0 && mbModal.top >= 0 && mbModal.right <= window.innerWidth + 1 && mbModal.bottom <= window.innerHeight + 1,
                                     szVisible: !!sz && sz.getBoundingClientRect().width >= 36,
                                 };
                             }""")
                             self.assertFalse(geom['overflowX'], f'Inspector horizontal overflow at {vw}x{vh}')
-                            self.assertTrue(geom['mbVisible'], f'Motion Blur block missing at {vw}x{vh}')
+                            self.assertTrue(geom['mbVisible'], f'Motion Blur compact row missing at {vw}x{vh}')
+                            self.assertTrue(geom['modalInBounds'], f'Motion Blur modal clipped out of viewport at {vw}x{vh}')
                             self.assertTrue(geom['szVisible'], f'Inline size input missing at {vw}x{vh}')
+                        tab.locator('#mbClose').click()
 
                         browser.close()
                 finally:

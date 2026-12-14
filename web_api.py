@@ -43,6 +43,7 @@ from text_layout import (
     _bubble_interior_region,
     add_custom_font,
     all_font_choices,
+    bubble_shape_for_frame,
     classify_bubble_type,
     compute_bubble_visual_center,
     detect_and_parse_translations,
@@ -300,7 +301,9 @@ _PROJECT_CACHE: dict[tuple[str, str], dict] = {}
 _MAX_PROJECT_CACHE = 4
 _BASE_IMAGE_CACHE: dict[tuple[str, int, int], Image.Image] = {}
 _MAX_BASE_IMAGE_CACHE = 4
-_IMAGE_BYTES_CACHE: dict[tuple, bytes] = {}
+_CLEAN_COMPOSITE_CACHE: dict[tuple, Image.Image] = {}
+_MAX_CLEAN_COMPOSITE_CACHE = 4
+_IMAGE_BYTES_CACHE: dict[tuple, tuple[bytes, str]] = {}
 _MAX_IMAGE_BYTES_CACHE = 8
 _INTERIOR_REGION_CACHE: dict[tuple, tuple] = {}
 _MAX_INTERIOR_REGION_CACHE = 128
@@ -771,13 +774,65 @@ def _page_clean_base_image(page):
 
 
 def _page_clean_image_ro(page):
-    base = _page_clean_base_image_ro(page)
-    return compose_page(base, page.clean_patches) if page.clean_patches else base
+    if not page.clean_patches:
+        return _page_clean_base_image_ro(page)
+    sig = _page_image_state_sig(page, 'clean')
+    with _cache_lock:
+        hit = _CLEAN_COMPOSITE_CACHE.get(sig)
+        if hit is not None:
+            _CLEAN_COMPOSITE_CACHE[sig] = _CLEAN_COMPOSITE_CACHE.pop(sig)
+            return hit
+        # Incremental fast path: if the prefix patches[:-1] is cached, copy & paste ONLY the newly appended patch!
+        prev_im = None
+        if len(page.clean_patches) >= 1 and len(sig) == 3 and isinstance(sig[2], tuple) and len(sig[2]) >= 1:
+            prev_sig = (sig[0], sig[1], sig[2][:-1])
+            prev_hit = _CLEAN_COMPOSITE_CACHE.get(prev_sig)
+            if prev_hit is not None:
+                prev_im = prev_hit
+    if prev_im is not None:
+        im = compose_page(prev_im, [page.clean_patches[-1]])
+    else:
+        base = _page_clean_base_image_ro(page)
+        im = compose_page(base, page.clean_patches)
+    with _cache_lock:
+        _CLEAN_COMPOSITE_CACHE.pop(sig, None)
+        _CLEAN_COMPOSITE_CACHE[sig] = im
+        while len(_CLEAN_COMPOSITE_CACHE) > _MAX_CLEAN_COMPOSITE_CACHE:
+            _CLEAN_COMPOSITE_CACHE.pop(next(iter(_CLEAN_COMPOSITE_CACHE)))
+    return im
 
 
 def _page_clean_image(page):
-    base = _page_clean_base_image(page)
-    return compose_page(base, page.clean_patches) if page.clean_patches else base
+    return _page_clean_image_ro(page).copy()
+
+
+def _dirty_patch_payload(patch):
+    if not isinstance(patch, dict):
+        return None
+    box = patch.get('box')
+    png = patch.get('png') or ''
+    if not (isinstance(box, (list, tuple)) and len(box) == 4 and png):
+        return None
+    return {'box': [int(v) for v in box], 'png': str(png), 'opaque': False}
+
+
+def _dirty_region_patch_from_image(im: Image.Image, box):
+    if not (isinstance(box, (list, tuple)) and len(box) == 4):
+        return None
+    x0 = max(0, min(im.width, int(box[0])))
+    y0 = max(0, min(im.height, int(box[1])))
+    x1 = max(0, min(im.width, int(box[2])))
+    y1 = max(0, min(im.height, int(box[3])))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    crop = im.crop((x0, y0, x1, y1)).convert('RGB')
+    buf = io.BytesIO()
+    crop.save(buf, format='PNG', compress_level=1)
+    return {
+        'box': [x0, y0, x1, y1],
+        'png': base64.b64encode(buf.getvalue()).decode('ascii'),
+        'opaque': True,
+    }
 
 
 def _cached_interior_region(page, clean_im, b):
@@ -2580,9 +2635,20 @@ def apply_font_preset(key: str, d: dict):
                 candidate.visual_center = vc
                 if candidate.translation.strip():
                     try:
-                        layer = layout_text(work_im, candidate, original=raw_im, cleaned=work_im,
+                        has_manual_nl = bool(previous.get('manual_newlines'))
+                        raw_tr = str(candidate.translation or '').strip().replace('\r\n', '\n').replace('\r', '\n')
+                        if has_manual_nl and '\n' in raw_tr:
+                            layout_tr = raw_tr
+                        elif '\n' in raw_tr:
+                            layout_tr = ' '.join(ln.strip() for ln in raw_tr.split('\n') if ln.strip())
+                        else:
+                            layout_tr = raw_tr
+                        layer = layout_text(work_im, candidate, translation=layout_tr, original=raw_im, cleaned=work_im,
                                             page_bubbles=anchors, interior_region=region,
                                             preferred_size=psd_pref_size, visual_center=vc)
+                        layer['translation'] = raw_tr
+                        if has_manual_nl:
+                            layer['manual_newlines'] = True
                         layer['visual_center'] = vc
                         layer['editor_box'] = _default_editor_box(candidate, layer, raw_im)
                         if is_psd_bubble:
@@ -2881,28 +2947,35 @@ def _overlay_mask(im, reg):
 
 
 @app.get('/api/{key}/image/{n}')
-def image(key: str, n: int, view: str = 'original', bid: str = ''):
+def image(key: str, n: int, view: str = 'original', bid: str = '', preview: int = 0):
     pages, masks = load(key)
     page, _ = find(pages, n, None)
     headers = {'Cache-Control': 'no-store'}
     if view in ('original', 'thai', 'clean'):
         norm_view = 'original' if view == 'original' else 'clean'
-        img_ck = (str(ROOT.resolve()), key, n, norm_view, _page_image_state_sig(page, norm_view))
+        use_fast_jpeg = bool(preview) and (_page_image_size(page)[0] * _page_image_size(page)[1] >= 2_500_000)
+        fmt_tag = 'jpg' if use_fast_jpeg else 'png'
+        img_ck = (str(ROOT.resolve()), key, n, norm_view, fmt_tag, _page_image_state_sig(page, norm_view))
         with _cache_lock:
-            cached_bytes = _IMAGE_BYTES_CACHE.get(img_ck)
-            if cached_bytes is not None:
+            cached = _IMAGE_BYTES_CACHE.get(img_ck)
+            if cached is not None:
                 _IMAGE_BYTES_CACHE[img_ck] = _IMAGE_BYTES_CACHE.pop(img_ck)
-                return Response(cached_bytes, media_type='image/png', headers=headers)
+                return Response(cached[0], media_type=cached[1], headers=headers)
         im = _page_original_image_ro(page) if norm_view == 'original' else _page_clean_image_ro(page)
         buf = io.BytesIO()
-        im.save(buf, 'PNG', compress_level=1)
+        if use_fast_jpeg:
+            im.convert('RGB').save(buf, 'JPEG', quality=94, subsampling=0)
+            media_type = 'image/jpeg'
+        else:
+            im.save(buf, 'PNG', compress_level=1)
+            media_type = 'image/png'
         data = buf.getvalue()
         with _cache_lock:
             _IMAGE_BYTES_CACHE.pop(img_ck, None)
-            _IMAGE_BYTES_CACHE[img_ck] = data
+            _IMAGE_BYTES_CACHE[img_ck] = (data, media_type)
             while len(_IMAGE_BYTES_CACHE) > _MAX_IMAGE_BYTES_CACHE:
                 _IMAGE_BYTES_CACHE.pop(next(iter(_IMAGE_BYTES_CACHE)))
-        return Response(data, media_type='image/png', headers=headers)
+        return Response(data, media_type=media_type, headers=headers)
     if view == 'mask':
         im = _page_clean_base_image(page)
         for b in page.bubbles:
@@ -3104,6 +3177,7 @@ def text_update(im, page, b, d, font_preset=None):
                 cur_fs,
                 max_w_hint,
                 prefer_single_line=merged_to_single_line,
+                shape=bubble_shape_for_frame(b),
             )
             if wrapped_res is not None:
                 info = wrapped_res['info']
@@ -3226,11 +3300,31 @@ def text_update(im, page, b, d, font_preset=None):
     tw_fit, th_fit = w, h
     # Preserve exact user-dragged coordinates even when extending outside image edges (Photoshop-style).
     rect = [x, y, r, bt]
+    # Keep visual text center anchor invariant when editing font_choice / font_size / styles
+    # without moving the box center (prevents zero-offset snap / warp on /edit response!).
+    anchor_dx = 0.0
+    anchor_dy = 0.0
+    prev_box_raw = previous.get('box') if isinstance(previous, dict) else None
+    prev_ed_raw = previous.get('editor_box') if isinstance(previous, dict) else None
+    if (
+        isinstance(prev_box_raw, (list, tuple)) and len(prev_box_raw) == 4
+        and isinstance(prev_ed_raw, (list, tuple)) and len(prev_ed_raw) == 4
+        and 'translation' not in d
+    ):
+        old_ed_cx = (float(prev_ed_raw[0]) + float(prev_ed_raw[2])) * 0.5
+        old_ed_cy = (float(prev_ed_raw[1]) + float(prev_ed_raw[3])) * 0.5
+        new_ed_cx = (x + r) * 0.5
+        new_ed_cy = (y + bt) * 0.5
+        if ('box' not in d) or (abs(new_ed_cx - old_ed_cx) < 0.5 and abs(new_ed_cy - old_ed_cy) < 0.5):
+            old_bx_cx = (float(prev_box_raw[0]) + float(prev_box_raw[2])) * 0.5
+            old_bx_cy = (float(prev_box_raw[1]) + float(prev_box_raw[3])) * 0.5
+            anchor_dx = old_bx_cx - old_ed_cx
+            anchor_dy = old_bx_cy - old_ed_cy
     if abs(angle) < 1e-6:
-        box_aabb = list(rect)
+        box_aabb = [x + anchor_dx, y + anchor_dy, r + anchor_dx, bt + anchor_dy]
     else:
-        cx = (x + r) / 2.0
-        cy = (y + bt) / 2.0
+        cx = (x + r) / 2.0 + anchor_dx
+        cy = (y + bt) / 2.0 + anchor_dy
         box_aabb = [
             cx - rw / 2.0,
             cy - rh / 2.0,
@@ -3252,6 +3346,14 @@ def text_update(im, page, b, d, font_preset=None):
         layer['manual_position'] = True
     if 'font_size' in d:
         layer['manual_size'] = True
+    if 'manual_newlines' in d:
+        layer['manual_newlines'] = bool(d['manual_newlines'])
+    elif 'translation' in d:
+        tr_clean = str(b.translation or '').strip().replace('\r\n', '\n').replace('\r', '\n')
+        if '\n' in tr_clean:
+            layer['manual_newlines'] = True
+        elif d.get('prefer_single_line'):
+            layer['manual_newlines'] = False
     if 'wrapped' in d and d['wrapped'] is not None:
         wrapped = str(d['wrapped'])
         w_compact = ''.join(wrapped.split())
@@ -4247,6 +4349,7 @@ def _apply_eraser_restore_stroke(key: str, n: int, points, size):
             page=summary(p),
             patch_id=patch['patch_id'],
             box=patch['box'],
+            dirty_patch=_dirty_patch_payload(patch),
             applied=True,
             mode='restore_original',
             note='คืนภาพต้นฉบับบริเวณที่ลบเรียบร้อย',
@@ -4287,6 +4390,7 @@ def brush_stroke_page(key: str, n: int, d: dict = None):
             page=summary(p),
             patch_id=patch['patch_id'],
             box=patch['box'],
+            dirty_patch=_dirty_patch_payload(patch),
             applied=True,
             note='ระบายสีเรียบร้อย',
         )
@@ -4319,8 +4423,9 @@ def brush_undo_page(key: str, n: int, d: dict = None):
             while len(brush_redo_store) > MAX_BRUSH_REDO_CACHE:
                 brush_redo_store.pop(next(iter(brush_redo_store)))
         save(key, '', pages, masks, dirty_page_idx=n)
+        dirty_undo = _dirty_region_patch_from_image(_page_clean_image_ro(p), removed_patch.get('box'))
         note = 'ย้อนเส้นยางลบ Eraser แล้ว' if removed_patch.get('method') == 'eraser' else 'ย้อนเส้นแปรง Brush แล้ว'
-        return dict(page=summary(p), removed=True, patch_id=patch_id, note=note)
+        return dict(page=summary(p), removed=True, patch_id=patch_id, dirty_patch=dirty_undo, note=note)
 
 
 @app.post('/api/{key}/page/{n}/brush-redo')
@@ -4338,7 +4443,7 @@ def brush_redo_page(key: str, n: int, d: dict = None):
         p.clean_patches.append(copy.deepcopy(cached))
         save(key, '', pages, masks, dirty_page_idx=n)
         note = 'ทำซ้ำเส้นยางลบ Eraser แล้ว' if cached.get('method') == 'eraser' else 'ทำซ้ำเส้นแปรง Brush แล้ว'
-        return dict(page=summary(p), restored=True, patch_id=patch_id, note=note)
+        return dict(page=summary(p), restored=True, patch_id=patch_id, dirty_patch=_dirty_patch_payload(cached), note=note)
 
 
 @app.post('/api/{key}/page/{n}/sfx-mask')
@@ -5301,6 +5406,7 @@ def action(key: str, n: int, action: str, d: dict):
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
             extra_out['before_clean_snap_id'] = before_clean_snap_id
             extra_out['after_clean_snap_id'] = after_clean_snap_id
+            extra_out['dirty_patches'] = [dp for dp in (_dirty_patch_payload(pt) for pt in patches) if dp is not None]
             extra_out['applied'] = True
             note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
         elif action == 'mask_cancel' and is_freehand:
@@ -5438,6 +5544,8 @@ def action(key: str, n: int, action: str, d: dict):
             mask_sessions.pop((key, n, b.id), None)
             extra_out['before_clean_snap_id'] = before_clean_snap_id
             extra_out['after_clean_snap_id'] = after_clean_snap_id
+            dp_one = _dirty_patch_payload(patch)
+            extra_out['dirty_patches'] = [dp_one] if dp_one is not None else []
             extra_out['applied'] = True
             note = 'บันทึกผล Clean ของกรอบนี้แล้ว'
         elif action == 'mask_cancel':
