@@ -23,6 +23,7 @@ ALL_FRAME_KEYS = (
     'system',
     'narration',
     'floating',
+    'sfx',
     'happy',
     'phone',
     'terrible',
@@ -53,9 +54,10 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
             'system': 'TH Baijam Bold',
             'narration': 'TF LANNA',
             'floating': 'JS Toomtam',
+            'sfx': 'iannnnn-TIGER',
             'happy': 'Layiji JaRaKeFadHang',
             'phone': 'IrisUPC Bold',
-            'terrible': 'iannnnn-TIGER',
+            'terrible': 'MN KRASIP',
         }
         profile_2 = {
             'normal': 'JS Toomtam',
@@ -64,6 +66,7 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
             'system': 'TF PHETAI',
             'narration': 'TF Phethai Italic',
             'floating': 'TH Baijam Bold',
+            'sfx': 'Layiji JaRaKeFadHang',
             'happy': 'Itim',
             'phone': 'EDMuzazhi',
             'terrible': 'TF MANIWIKA',
@@ -114,6 +117,7 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
                 'system': 'TH Sarabun New',
                 'narration': '  js toomtam ',
                 'floating': 'MN Krasip Regular',
+                'sfx': 'iannnnn-tiger',
                 'happy': 'CustomUnlistedHappy',
                 'phone': '  FC Lamoon Bold  ',
                 'terrible': 'tf phethai italic',
@@ -125,6 +129,7 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
                 'system': 'IrisUPC Bold',
                 'narration': 'TH Baijam Bold',
                 'floating': 'iannnnn-TIGER',
+                'sfx': 'Layiji JaRaKeFadHang',
                 'happy': 'Layiji JaRaKeFadHang',
                 'phone': 'Layiji TaMaiTine1',
                 'terrible': 'MN KRASIP',
@@ -143,6 +148,7 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
                 self.assertEqual(p1['system'], 'TH Sarabun New Bold')
                 self.assertEqual(p1['narration'], 'JS Toomtam')
                 self.assertEqual(p1['floating'], 'MN KRASIP')
+                self.assertEqual(p1['sfx'], 'iannnnn-TIGER')
                 self.assertEqual(p1['happy'], 'CustomUnlistedHappy')
                 self.assertEqual(p1['phone'], 'FC Lamoon Bold')
                 self.assertEqual(p1['terrible'], 'TF Phethai Italic')
@@ -171,9 +177,10 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
             'system': 'TH Baijam Bold',
             'narration': 'TF LANNA',
             'floating': 'JS Toomtam',
+            'sfx': 'iannnnn-TIGER',
             'happy': 'Layiji JaRaKeFadHang',
             'phone': 'IrisUPC Bold',
-            'terrible': 'iannnnn-TIGER',
+            'terrible': 'MN KRASIP',
         }
         p2_custom = {
             'normal': 'JS Toomtam',
@@ -182,6 +189,7 @@ class FontProfilePersistenceUnitTests(unittest.TestCase):
             'system': 'TF PHETAI',
             'narration': 'TF Phethai Italic',
             'floating': 'TH Baijam Bold',
+            'sfx': 'Layiji JaRaKeFadHang',
             'happy': 'Itim',
             'phone': 'EDMuzazhi',
             'terrible': 'TF MANIWIKA',
@@ -247,9 +255,10 @@ class FontProfileBrowserTests(unittest.TestCase):
             'system': 'TH Baijam Bold',
             'narration': 'TF LANNA',
             'floating': 'JS Toomtam',
+            'sfx': 'iannnnn-TIGER',
             'happy': 'Layiji JaRaKeFadHang',
             'phone': 'IrisUPC Bold',
-            'terrible': 'iannnnn-TIGER',
+            'terrible': 'MN KRASIP',
         }
         profile_2 = {
             'normal': 'JS Toomtam',
@@ -258,6 +267,7 @@ class FontProfileBrowserTests(unittest.TestCase):
             'system': 'TF PHETAI',
             'narration': 'TF Phethai Italic',
             'floating': 'TH Baijam Bold',
+            'sfx': 'Layiji JaRaKeFadHang',
             'happy': 'Itim',
             'phone': 'EDMuzazhi',
             'terrible': 'TF MANIWIKA',
@@ -395,6 +405,7 @@ class FontProfileBrowserTests(unittest.TestCase):
                                     'system': 'TH Sarabun New',
                                     'narration': '  js toomtam  ',
                                     'floating': 'MN Krasip Regular',
+                                    'sfx': 'iannnnn-tiger',
                                     'happy': 'UnlistedMangaFont',
                                     'phone': '  CustomChatFont Pro  ',
                                     'terrible': 'tf phethai italic',
@@ -436,6 +447,7 @@ class FontProfileBrowserTests(unittest.TestCase):
                                 'system': 'TH Sarabun New Bold',
                                 'narration': 'JS Toomtam',
                                 'floating': 'MN KRASIP',
+                                'sfx': 'iannnnn-TIGER',
                                 'happy': 'UnlistedMangaFont',
                                 'phone': 'CustomChatFont Pro',
                                 'terrible': 'TF Phethai Italic',

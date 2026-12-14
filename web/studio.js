@@ -13,12 +13,13 @@ const FRAME_OPTIONS=[
  ['thought','thought — ความคิดในใจ'],
  ['system','system — หน้าต่างระบบ'],
  ['narration','narration — กล่องบรรยาย'],
- ['floating','floating — ข้อความลอย / เสียงประกอบ'],
+ ['floating','floating — คำลอย'],
+ ['sfx','sfx — เสียงประกอบ (SFX)'],
  ['happy','happy — ดีใจ / สดใส'],
  ['phone','phone — โทรศัพท์ / แชต'],
  ['terrible','terrible — น่ากลัว / กดดัน / สยองขวัญ']
 ];
-const FRAME_SHORT={normal:'normal · ปกติ',shout:'shout · ตะโกน',thought:'thought · ความคิด',system:'system · ระบบ',narration:'narration · บรรยาย',floating:'floating · ลอย/SFX',happy:'happy · สดใส',phone:'phone · แชต',terrible:'terrible · กดดัน'};
+const FRAME_SHORT={normal:'normal · ปกติ',shout:'shout · ตะโกน',thought:'thought · ความคิด',system:'system · ระบบ',narration:'narration · บรรยาย',floating:'floating · คำลอย',sfx:'sfx · เสียงประกอบ',happy:'happy · สดใส',phone:'phone · แชต',terrible:'terrible · กดดัน'};
 const page=()=>pages[n], bubble=()=>page()?.bubbles.find(b=>b.id===id), layer=()=>bubble()?.text_layer||{};
 const activeMaskBid=()=>maskFreehand?FREEHAND_MASK_ID:id;
 const hasMaskTarget=()=>maskFreehand||!!bubble();

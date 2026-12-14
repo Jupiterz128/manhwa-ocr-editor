@@ -19,10 +19,10 @@ class BubbleTypeProfiles(unittest.TestCase):
             path.write_text(json.dumps({'Custom': {'normal': 'Itim'}}))
             with patch.object(layout, 'presets_config_path', return_value=path):
                 saved = layout.load_font_presets()['Custom']
-        self.assertEqual(len(saved), 9)
+        self.assertEqual(len(saved), 10)
         self.assertEqual(saved['normal'], 'Itim')
-        self.assertEqual([saved[k] for k in ('terrible','happy','phone')],
-                         ['MN KRASIP','JS Toomtam','TH Baijam Bold'])
+        self.assertEqual([saved[k] for k in ('floating','sfx','terrible','happy','phone')],
+                         ['Itim','iannnnn-TIGER','MN KRASIP','JS Toomtam','TH Baijam Bold'])
 
     def test_tag_overrides_existing_lock_before_inference(self):
         b = SimpleNamespace(translation='[ข่มขู่] ระวัง',frame_type_locked=True,frame_type='normal')

@@ -45,6 +45,7 @@ from text_layout import (
     all_font_choices,
     bubble_shape_for_frame,
     classify_bubble_type,
+    classify_floating_vs_sfx,
     compute_bubble_visual_center,
     detect_and_parse_translations,
     detect_sfx_boxes,
@@ -4034,6 +4035,10 @@ def import_txt(key: str, d: dict):
                 if b.id in frame_tags:
                     b.frame_type = frame_tags[b.id]
                     b.frame_type_locked = True
+                elif not b.frame_type_locked and (b.frame_type or b.detected_frame_type) in ('floating', 'sfx'):
+                    refined_ft = classify_floating_vs_sfx(b.translation, b.text)
+                    b.frame_type = refined_ft
+                    b.detected_frame_type = refined_ft
                 if not was_manual_font:
                     b.font_choice, _ = resolve_preset_font(active_preset, b.frame_type or 'normal')
                 # Imported geometry is provisional until the user moves the text with V (or imported from PSD).

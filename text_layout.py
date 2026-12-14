@@ -41,7 +41,8 @@ FRAME_TYPES=(
     ('shout','ตะโกน / แอ็กชัน'),
     ('system','กล่องระบบ / สเตตัส'),
     ('thought','คิดในใจ'),
-    ('floating','คำลอยนอกกรอบ'),
+    ('floating','คำลอย'),
+    ('sfx','เสียงประกอบ (SFX)'),
     ('narration','ช่องบรรยาย'),
     ('terrible','บับเบิ้ลออร่ามืด / ข่มขู่'),
     ('happy','บับเบิ้ลดอกไม้ / สดใส'),
@@ -56,6 +57,7 @@ DEFAULT_FONT_PRESETS={
         'system':'IrisUPC Bold',
         'thought':'TF Phethai Italic',
         'floating':'Itim',
+        'sfx':'iannnnn-TIGER',
         'narration':'IrisUPC Bold',
         'terrible':'MN KRASIP',
         'happy':'JS Toomtam',
@@ -67,6 +69,7 @@ DEFAULT_FONT_PRESETS={
         'system':'IrisUPC Bold',
         'thought':'TF MANIWIKA',
         'floating':'Itim',
+        'sfx':'Layiji JaRaKeFadHang',
         'narration':'TF PHETAI',
         'terrible':'MN KRASIP',
         'happy':'JS Toomtam',
@@ -451,7 +454,8 @@ _PRESETS_MEM_CACHE=(None,None)
 _LEGACY_FRAME_KEY_ALIASES={
     'thought':('think',),
     'narration':('narr_in','narr_out'),
-    'floating':('small','sfx'),
+    'floating':('small',),
+    'sfx':(),
     'shout':('scream',),
 }
 
@@ -525,10 +529,13 @@ def save_font_presets(presets):
         _PRESETS_MEM_CACHE=(None,None)
 
 
-_TYPE_CLASSES=('normal','shout','thought','system','narration','floating')
-_TAG_TYPES=dict(zip(('พูด','ตะโกน','คิด','ระบบ','บรรยาย','ลอย'),_TYPE_CLASSES))
+_TYPE_CLASSES=('normal','shout','thought','system','narration','floating','sfx')
+_TAG_TYPES=dict(zip(('พูด','ตะโกน','คิด','ระบบ','บรรยาย','ลอย','เสียงประกอบ'),_TYPE_CLASSES))
 _TAG_TYPES.update({key:key for key in FRAME_TYPE_LABELS})
-_TAG_TYPES.update({'มืด':'terrible','ข่มขู่':'terrible','สดใส':'happy','แชท':'phone'})
+_TAG_TYPES.update({
+    'คำลอย':'floating','เอฟเฟกต์':'sfx','เสียงเอฟเฟกต์':'sfx',
+    'มืด':'terrible','ข่มขู่':'terrible','สดใส':'happy','แชท':'phone',
+})
 
 
 def extract_frame_tag(text):
@@ -540,10 +547,194 @@ def extract_frame_tag(text):
 
 _MODEL_TYPES={
     'Box bubble':'narration','Connected bubble':'normal','Happy bubble':'happy',
-    'OT':'floating','Phone bubble':'phone','SFX':'floating','ST':'floating',
+    'OT':'floating','Phone bubble':'phone','SFX':'sfx','ST':'floating',
     'Shout bubble':'shout','Speech bubble':'normal','System Panel':'system',
     'Terriable bubble':'terrible','Thought bubble':'thought',
 }
+
+_SFX_STRIP_PUNCT_RE=re.compile(r'[?!~….,:;'"'"'"“”‘’()\[\]{}—\-–―～〜？！：；，。、）】」』*♪★♡♥•·\s]+')
+_SFX_SENTENCE_PUNCT_RE=re.compile(r'[?？\'"“”‘’]')
+_SFX_THAI_COMBINING_RE=re.compile(r'[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]')
+_SFX_DIALOGUE_WORDS=(
+    'ฉัน','ผม','เขา','เค้า','เธอ','มัน','นี่','นั่น','หนู','พี่','น้อง','คุณ','นาย','กู','มึง','เรา','พวก',
+    'ใคร','อะไร','ทำไม','เหรอ','ไหม','มั้ย','นะ','น่ะ','ค่ะ','ครับ','ค่า','คร้าบ','จ้ะ','จ๊ะ','ล่ะ','สิ',
+    'ว่า','ในเมื่อ','เป็น','อยู่','คือ','แล้ว','หรือ','เพราะ','แต่','และ','ถ้า','หาก','เมื่อ','ต้อง','น่าจะ',
+    'ไม่','ได้','รู้','อยาก','คิด','จริง','ชีวิต','โค้ช','แอป','ใฝ่ฝัน',
+)
+_SFX_DIALOGUE_EXACT=frozenset({'แก'})
+_SFX_DIALOGUE_RE=re.compile('|'.join(re.escape(w) for w in _SFX_DIALOGUE_WORDS))
+_SFX_HUMAN_INTERJECTIONS_TH=frozenset({
+    'เฮ้อ','เห้อ','เฮอะ','หึ','ฮึ','ฮึ่ม','อึ่ม','อืม','อื้ม','เอ๊ะ','เอ๋','อ๊ะ','อ่ะ','อ่า','อ้า','อ๊า',
+    'อึก','อุก','อุ๊บ','อึกอัก','โอ๊ะ','โอ๊ย','โอย','โอ้','โอ้โห','ว้าว','หือ','ห๊ะ','หา','ฮะ','ฮ่า','ฮิ',
+    'ฮุ','คิก','ชิ','เชอะ','แหวะ','แฮ่ก','แฮก','เฮือก','อ๊อก','กรี๊ด','อ๊าก','ว๊าก','ว้าย','เอ่อ','อ๋อ',
+    'เหวอ','ว้า','ฮือ','แง','ซิก','แค่ก','จุ๊','ชู่ว','ชู่','หาว','ฮัดชิ้ว','ฮึบ','อึ้ก','ฟืด',
+})
+_SFX_HUMAN_INTERJECTIONS_KO=frozenset({
+    '하아','후우','흥','흐음','어','앗','억','윽','헉','하하','후후','키득','피식','풋','에이','쳇',
+    '켁','콜록','훌쩍','흑흑','으윽','으아','아악','꺄악','으음','응','어라','어머','헐','에휴','휴','하','허',
+})
+_SFX_PHYSICAL_TH=frozenset({
+    'ฟึ่บ','ฟึบ','ฟุบ','ฟุ่บ','พรึ่บ','พรึบ','พึ่บ','พึบ','พั่บ','พับ','ผับ','ฟับ',
+    'ปัง','ปั้ก','ปัก','ปึ้ง','ปึง','ปึ้ก','ปึก','ป๊อก','ปอก','ปุ๊บ','ปั๊บ',
+    'เปรี้ยง','เปรี๊ยง','เปรี๊ยะ','เปรี้ยะ','ครืน','ครืด','ครึก','โครม','โคร่ม','โคลม',
+    'ตึกตัก','ตึ้กตั้ก','ตึก','ตัก','ตุบ','ตุ้บ','ตุบตับ','ตับ','ตึ้บ','ตึ้ง','ตึง','ตึ้ม','ตู้ม','ตูม','บึ้ม','บูม','บึม',
+    'แกร๊ก','แกรก','แก๊ก','แก็ก','กริ๊ก','กริ๊ง','กริ้ง','กร๊อบ','กรอบ','กร๊วบ','กร้วม',
+    'หมับ','ควับ','ขวับ','วูบ','วู๊บ','วูบวาบ','แวบ','แว้บ','ว๊าบ','วาบ','วับ',
+    'พลั่ก','พลัก','ผัวะ','ผวัะ','เพียะ','เพี๊ยะ','เพี้ยะ','เผียะ',
+    'ซ่า','ซู่','ซู้ด','ซวบ','ซึบ','สวบ','สวบสาบ','กึก','กึ้ก','กึ๊ด','กัก','กั้ก',
+    'ฉับ','ฉึบ','ฉึก','ฉัวะ','ฉวัด','ชวิ้ง','ชวับ','ชัวะ','วิ้ง','วิ๊ง',
+    'แปะ','แป๊ะ','เป๊าะ','เปาะ','โป๊ะ','โป๊ก','ก๊อก','กอก','ก็อก',
+    'ติ๊ง','ติ้ง','ติ๊งต่อง','ติ๊ด','ตื้ด','ตืด','ปิ๊บ','ปี๊บ',
+    'ฟิ้ว','ฟิ๊ว','ฟู่','ฟู่ว','ฟื้ด','วืด','วื้ด','วี้ด','หวีด','หวือ','หวิว','บรื้น','บรืน',
+    'แกร่ง','เคร้ง','แคร้ง','เกร้ง','เพล้ง','เพล๊ง','โพล๊ะ','โพละ','แผละ','จ๋อม','จ๋ม',
+    'จี๊ด','จิ๊ด','จึก','จึ้ก','แควก','แคว่ก','ดึ๋ง','เด้ง','ผึง','ผ่าง','พรวด','พรืด',
+    'ปรี๊ด','ปรี้ด','กุกกัก','กรุ๊งกริ๊ง','ต๊อกแต๊ก','ติ๊กต็อก','เอี๊ยด','เอี๊ยดอ๊าด','ครืดคราด',
+    'งับ','ซิบ','ซิ่ว','อั่ก','ตึงตัง','ตูมตาม',
+})
+_SFX_PHYSICAL_KO=frozenset({
+    '슥','쓱','스윽','스르륵','탁','딱','툭','뚝','톡','똑','쾅','꽝','쿵','꿍','쿠웅',
+    '두둥','두근','두근두근','척','착','짝','퍽','팍','빡','푹','휙','휘익','휘이익',
+    '부스럭','바스락','달칵','달깍','딸깍','철컥','철컹','덜컥','덜컹','찌릿','짜릿',
+    '쨍그랑','챙그랑','쨍','챙','우르릉','쿠르릉','쿠구궁','우당탕','와장창','파직','치지직','지직',
+    '띠링','띠리링','띵동','딩동','띵','삐','삐익','삐빅','똑똑','콩콩','쿵쾅','사락','스샥','스삭','샤악',
+    '쉭','쉬익','슈욱','슈웅','붕','부웅','부릉','끼익','끼이이익','드르륵','찌익','찍','짝짝','찰싹','철썩',
+    '풍덩','첨벙','쏴아','쏴아아','주르륵','또르륵','덥석','덥썩','꽉','움찔','화들짝','번쩍','반짝',
+    '휘청','털썩','풀썩','펄럭','팔랑','사뿐','성큼','뚜벅','저벅','다다닥','타닥','타다닥','후다닥',
+    '휙휙','찰칵','찰깍','찌이익','삐걱','삐그덕','콰앙','콰직','우지직','으드득','빠직','파삭','바삭','아삭',
+    '톡톡','콩','통','탱','땡','뿅','뽕','펑','뻥','빵','팡','뱅','왱','윙','위잉',
+})
+
+
+def _collapse_repeated_tail(word):
+    if len(word)<=1:
+        return word
+    # Collapse consecutive identical characters (e.g. 'ฟึ่บบบ' -> 'ฟึ่บ', 'ครืนนน' -> 'ครืน', 'เฮ้อออ' -> 'เฮ้อ')
+    out=[word[0]]
+    for ch in word[1:]:
+        if ch!=out[-1]:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _sfx_core_char_count(text):
+    cleaned=_SFX_STRIP_PUNCT_RE.sub('',text)
+    cleaned=_SFX_THAI_COMBINING_RE.sub('',cleaned)
+    return len(cleaned)
+
+
+def _strip_thai_repeat_mark(tok):
+    return tok.rstrip('ๆ')
+
+
+def _matches_lexicon_token(tok,lexicon):
+    if not tok:
+        return False
+    t=_strip_thai_repeat_mark(tok)
+    if not t:
+        return False
+    if t in lexicon:
+        return True
+    col=_collapse_repeated_tail(t)
+    if col in lexicon:
+        return True
+    # Also try trimming trailing repeated final consonant only (e.g. 'ฟึ่บบ' -> 'ฟึ่บ' while keeping double vowel if any)
+    trimmed=t
+    while len(trimmed)>=2 and trimmed[-1]==trimmed[-2]:
+        trimmed=trimmed[:-1]
+        if trimmed in lexicon:
+            return True
+    return False
+
+
+def _matches_thai_sfx(text):
+    # Remove punctuation except internal spaces to split into 1-2 tokens
+    parts=[p for p in re.split(r'[\s\-—–~….,!]+',text.strip()) if p]
+    if not parts or len(parts)>2:
+        return False
+    for p in parts:
+        clean_p=_SFX_STRIP_PUNCT_RE.sub('',p)
+        if not clean_p:
+            continue
+        if _matches_lexicon_token(clean_p,_SFX_PHYSICAL_TH):
+            continue
+        # Allow concatenated 2-part Thai SFX (e.g. 'ตึกตัก', 'ฟึ่บฟั่บ', 'ตุบตับ')
+        matched_split=False
+        if len(clean_p)>=4:
+            for cut in range(2,len(clean_p)-1):
+                if _matches_lexicon_token(clean_p[:cut],_SFX_PHYSICAL_TH) and _matches_lexicon_token(clean_p[cut:],_SFX_PHYSICAL_TH):
+                    matched_split=True
+                    break
+        if not matched_split:
+            return False
+    return True
+
+
+def _matches_korean_sfx(src):
+    parts=[p for p in re.split(r'[\s\-—–~….,!]+',src.strip()) if p]
+    if not parts or len(parts)>2:
+        return False
+    for p in parts:
+        clean_p=_SFX_STRIP_PUNCT_RE.sub('',p)
+        if not clean_p:
+            continue
+        if _matches_lexicon_token(clean_p,_SFX_PHYSICAL_KO):
+            continue
+        return False
+    return True
+
+
+def classify_floating_vs_sfx(translation='',source_text=''):
+    """Fast (< 0.1 ms) classifier distinguishing outside-bubble 'floating' text from physical 'sfx'.
+    Defaults to 'floating'; returns 'sfx' ONLY when all 3 strict criteria pass:
+      1) Short (<= 12 base chars, single line, 1-2 words) and no dialogue/sentence structure
+      2) Not a human sigh / vocal interjection / exclamation
+      3) Matches physical/motion Thai SFX or Korean SFX lexicon/pattern."""
+    trn=str(translation or '').strip().replace('\r\n','\n').replace('\r','\n')
+    src=str(source_text or '').strip().replace('\r\n','\n').replace('\r','\n')
+    if not trn and not src:
+        return 'floating'
+    # Rule 1: Must be single-line, short (<= 12 base chars), 1-2 words, no dialogue structure
+    if '\n' in trn:
+        return 'floating'
+    if trn:
+        if _SFX_SENTENCE_PUNCT_RE.search(trn):
+            return 'floating'
+        if _sfx_core_char_count(trn)>12:
+            return 'floating'
+        words=[w for w in trn.split() if w]
+        if len(words)>2:
+            return 'floating'
+        if _SFX_DIALOGUE_RE.search(trn):
+            return 'floating'
+        # Rule 2: Reject human sighs / vocal interjections & standalone pronouns
+        for w in re.split(r'[\s\-—–~….,!]+',trn):
+            cw=_SFX_STRIP_PUNCT_RE.sub('',w)
+            if not cw:
+                continue
+            if cw in _SFX_DIALOGUE_EXACT or _matches_lexicon_token(cw,_SFX_HUMAN_INTERJECTIONS_TH):
+                return 'floating'
+        # Rule 3: Match Thai physical SFX lexicon (or Korean SFX source when Thai translation is short SFX)
+        if _matches_thai_sfx(trn):
+            return 'sfx'
+        if src and '\n' not in src and _matches_korean_sfx(src):
+            # Guard against Korean human interjection
+            for sw in src.split():
+                if _matches_lexicon_token(_SFX_STRIP_PUNCT_RE.sub('',sw),_SFX_HUMAN_INTERJECTIONS_KO):
+                    return 'floating'
+            return 'sfx'
+        return 'floating'
+    # No Thai translation yet: classify from source Korean text under the same 3 strict rules
+    if '\n' in src or _SFX_SENTENCE_PUNCT_RE.search(src) or _sfx_core_char_count(src)>12:
+        return 'floating'
+    swords=[w for w in src.split() if w]
+    if len(swords)>2:
+        return 'floating'
+    for sw in swords:
+        if _matches_lexicon_token(_SFX_STRIP_PUNCT_RE.sub('',sw),_SFX_HUMAN_INTERJECTIONS_KO):
+            return 'floating'
+    if _matches_korean_sfx(src):
+        return 'sfx'
+    return 'floating'
 
 
 @lru_cache(maxsize=2)
@@ -746,6 +937,8 @@ def classify_bubble_type(image,bubble,gpu=False,*,refresh=False):
         return bubble.detected_frame_type
     prediction=_BUBBLE_TYPE_DETECTOR.match(image,bubble.box,gpu)
     if prediction:
+        if prediction in ('floating','sfx') and ((bubble.translation or '').strip() or (bubble.text or '').strip()):
+            return classify_floating_vs_sfx(bubble.translation,bubble.text)
         return prediction
     speech=getattr(bubble,'detector_class',-1)==0
     texts=[(value or '').strip() for value in (bubble.text,bubble.translation)]
@@ -756,9 +949,9 @@ def classify_bubble_type(image,bubble,gpu=False,*,refresh=False):
     bw=max(1,x1-x0);bh=max(1,y1-y0)
     roi=bounded_box(bubble.box,image.size,round(.4*max(bw,bh)))
     if roi[2]<=roi[0] or roi[3]<=roi[1]:
-        return 'normal' if speech else 'floating'
+        return 'normal' if speech else classify_floating_vs_sfx(bubble.translation,bubble.text)
     gray=np.asarray(image.crop(roi).convert('L'))
-    if gray.size<16:return 'normal' if speech else 'floating'
+    if gray.size<16:return 'normal' if speech else classify_floating_vs_sfx(bubble.translation,bubble.text)
     cx=(x0+x1)/2-roi[0];cy=(y0+y1)/2-roi[1]
     edges=cv2.Canny(gray,45,130)
     closed_edges=cv2.morphologyEx(edges,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
@@ -835,13 +1028,16 @@ def classify_bubble_type(image,bubble,gpu=False,*,refresh=False):
         if len(sectors)>=8 or (dot_count>=8 and len(dots)>=6):return 'thought'
         if rect:return 'narration'
     if spikes or len(sectors)>=8 or (re.search(r'!!|!\?|\?!|！！|！？|？！',joined) and heights and
-            np.median(heights)>=max(28,image.width*.045,bh*.35)):return 'shout'
+            np.median(heights)>=max(28,image.width*.045,bh*.35) and
+            (c is not None or speech or classify_floating_vs_sfx(bubble.translation,bubble.text)!='sfx')):return 'shout'
     if rect:return 'narration'
     ring=(radius>.70)&(radius<1.45)
     soft=(c is None and inner.size and outer.size and np.median(inner)>np.median(outer)+22 and np.any(ring)
           and np.mean(edges[ring]>0)<.012 and np.ptp(np.percentile(gray[ring],[20,80]))>12)
     if any(re.fullmatch(r'\(.+\)|（.+）',v,re.S) for v in texts) or (dot_count>=8 and len(dots)>=6) or soft:return 'thought'
-    return 'normal' if speech or c is not None else 'floating'
+    if speech or c is not None:
+        return 'normal'
+    return classify_floating_vs_sfx(bubble.translation,bubble.text)
 
 
 def bubble_seg_model_path():
@@ -2481,7 +2677,7 @@ def compute_bubble_visual_center(clean_img, bubble, *, page_bubbles=(), interior
         if not isinstance(bubble, dict)
         else bool(bubble.get('frame_type_locked', False))
     )
-    if frame_type == 'floating' and frame_locked:
+    if frame_type in ('floating', 'sfx') and frame_locked:
         return fallback
 
     rbox = None

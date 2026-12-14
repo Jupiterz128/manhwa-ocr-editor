@@ -54,7 +54,7 @@ MTP_TYPE_TO_FRAME = {
     'narr_out': 'narration',
     'narration': 'narration',
     'small': 'floating',
-    'sfx': 'floating',
+    'sfx': 'sfx',
     'floating': 'floating',
 }
 
@@ -1907,8 +1907,12 @@ class LocalPipeline:
         for b in sorted(text_regions, key=area):
             if not any(intersection(b, v.box)/max(1, min(area(b), area(v.box))) > .5 for v in bubbles):
                 bubbles.append(Bubble(box=b, engine='detected / unread',detector_class=detector_labels.get(tuple(b),-1)))
+        from text_layout import classify_floating_vs_sfx
         for b in bubbles:
-            b.detected_frame_type=typed_regions.get(tuple(b.box),'')
+            ft_det=typed_regions.get(tuple(b.box),'')
+            if ft_det in ('floating','sfx') and ((b.translation or '').strip() or (b.text or '').strip()):
+                ft_det=classify_floating_vs_sfx(b.translation, b.text)
+            b.detected_frame_type=ft_det
             if b.detected_frame_type:b.frame_type=b.detected_frame_type
             _apply_trailing_ellipsis(image, b)
         if self.retry:
@@ -2026,7 +2030,11 @@ class LocalPipeline:
                 continue
             for line in ls:
                 move_line(line,translation(box[0],box[1]))
-            bubble = Bubble(box=box, detector_class=label, frame_type=kind, detected_frame_type=kind, text=join_lines([l.text for l in ls]),
+            ocr_text=join_lines([l.text for l in ls])
+            if kind in ('floating','sfx') and ocr_text.strip():
+                from text_layout import classify_floating_vs_sfx
+                kind=classify_floating_vs_sfx('', ocr_text)
+            bubble = Bubble(box=box, detector_class=label, frame_type=kind, detected_frame_type=kind, text=ocr_text,
                             score=min((l.score for l in ls),default=0),
                             engine=engine.name if ls else 'detected / unread',
                             lines=[asdict(l) for l in ls])
@@ -2272,8 +2280,10 @@ def _normalize_mtp_box(raw_b, W, H, tl_center=None):
 def read_mtp(mtp_file, cancel, emit, extract_dir=None):
     from text_layout import (
         FRAME_TYPE_LABELS,
+        classify_floating_vs_sfx,
         extract_frame_tag,
         fast_direct_layer,
+        load_font_presets,
         normalize_font_choice,
         resolve_font,
         resolve_safe_thai_font_choice,
@@ -2298,6 +2308,8 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
     ocr_all=data.get('ocrData') if isinstance(data.get('ocrData'),dict) else {}
     tl_all=data.get('textLayersData') if isinstance(data.get('textLayersData'),dict) else {}
     ov_all=data.get('studioImageOverlays') if isinstance(data.get('studioImageOverlays'),dict) else {}
+    presets_loaded=load_font_presets()
+    default_preset_map=presets_loaded.get('1. มังฮวาเกาหลี') or next(iter(presets_loaded.values()),{})
 
     def safe_font(raw_name, text=''):
         try:
@@ -2310,6 +2322,26 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                 return cand
             except Exception:
                 return DEFAULT_FONT_CHOICE
+
+    def _resolve_mtp_frame_and_font(ft_raw, locked_type, tl_font, trn_txt, src_txt):
+        if locked_type in FRAME_TYPE_LABELS:
+            ftype=locked_type
+            raw_font=tl_font or font_reg.get(ftype) or font_reg.get(ft_raw) or default_preset_map.get(ftype) or DEFAULT_FONT_CHOICE
+            return ftype, True, safe_font(raw_font, trn_txt)
+        mapped=MTP_TYPE_TO_FRAME.get(ft_raw,'normal')
+        ftype=mapped
+        if ftype in ('floating','sfx') and (trn_txt or src_txt):
+            ftype=classify_floating_vs_sfx(trn_txt, src_txt)
+        reg_for_raw=font_reg.get(ft_raw)
+        if ftype!=mapped:
+            reg_for_type=font_reg.get(ftype) or (font_reg.get('small') if ftype=='floating' else None)
+            if reg_for_type and reg_for_type!=reg_for_raw:
+                raw_font=reg_for_type
+            else:
+                raw_font=default_preset_map.get(ftype) or reg_for_type or DEFAULT_FONT_CHOICE
+        else:
+            raw_font=tl_font or font_reg.get(ftype) or (font_reg.get('small') if ftype=='floating' else None) or reg_for_raw or default_preset_map.get(ftype) or DEFAULT_FONT_CHOICE
+        return ftype, False, safe_font(raw_font, trn_txt)
 
     pages_out=[]
     total_bubbles=0;total_patches=0;total_laid=0
@@ -2374,9 +2406,9 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             trn_txt=str(t_it.get('translation') or (tl.get('text') if tl else '') or '').strip()
             ft_raw=str(t_it.get('fontType') or (tl.get('fontType') if tl else '') or 'normal').lower()
             locked_type=t_it.get('studioLockedFrameType') or (tl.get('studioLockedFrameType') if tl else None)
-            ftype=locked_type if locked_type in FRAME_TYPE_LABELS else MTP_TYPE_TO_FRAME.get(ft_raw,'normal')
-            raw_font=(tl.get('fontFamily') if tl else None) or font_reg.get(ft_raw) or DEFAULT_FONT_CHOICE
-            f_choice=safe_font(raw_font, trn_txt)
+            ftype,is_locked,f_choice=_resolve_mtp_frame_and_font(
+                ft_raw, locked_type, (tl.get('fontFamily') if tl else None), trn_txt, src_txt
+            )
 
             b_obj=Bubble(
                 box=bbox,
@@ -2389,7 +2421,7 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                 quad=q,
                 font_choice=f_choice,
                 frame_type=ftype,
-                frame_type_locked=locked_type in FRAME_TYPE_LABELS,
+                frame_type_locked=is_locked,
             )
             if tl is not None:
                 pref_sz=int(round(float(tl.get('fontSize') or tl.get('size') or 0)))
@@ -2415,6 +2447,9 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
             bbox=clip_box([cx-bw_l/2.0,cy-bh_l/2.0,cx+bw_l/2.0,cy+bh_l/2.0],W,H)
             if area(bbox)<=16:continue
             ft_raw=str(tl.get('fontType') or 'normal').lower()
+            ftype,is_locked,f_choice=_resolve_mtp_frame_and_font(
+                ft_raw, tl.get('studioLockedFrameType'), tl.get('fontFamily'), trn_txt, ''
+            )
             b_obj=Bubble(
                 box=bbox,
                 text='',
@@ -2423,9 +2458,9 @@ def read_mtp(mtp_file, cancel, emit, extract_dir=None):
                 score=0.99,
                 engine='MTP',
                 reviewed=True,
-                font_choice=safe_font(tl.get('fontFamily') or DEFAULT_FONT_CHOICE, trn_txt),
-                frame_type=tl['studioLockedFrameType'] if tl.get('studioLockedFrameType') in FRAME_TYPE_LABELS else MTP_TYPE_TO_FRAME.get(ft_raw,'normal'),
-                frame_type_locked=tl.get('studioLockedFrameType') in FRAME_TYPE_LABELS,
+                font_choice=f_choice,
+                frame_type=ftype,
+                frame_type_locked=is_locked,
             )
             pref_sz=int(round(float(tl.get('fontSize') or tl.get('size') or 0)))
             raw_rot=float(tl.get('rot') or 0.0)
@@ -2681,8 +2716,9 @@ def write_mtp(path, tasks, preset_map, cancel, emit):
             'narration':preset_map.get('narration',DEFAULT_FONT_CHOICE),
             'system':preset_map.get('system',DEFAULT_FONT_CHOICE),
             'small':preset_map.get('floating',DEFAULT_FONT_CHOICE),
+            'floating':preset_map.get('floating',DEFAULT_FONT_CHOICE),
             'scream':preset_map.get('shout',DEFAULT_FONT_CHOICE),
-            'sfx':preset_map.get('floating',DEFAULT_FONT_CHOICE),
+            'sfx':preset_map.get('sfx',preset_map.get('floating',DEFAULT_FONT_CHOICE)),
         },
         'fontRealNameMap':{},'fontPresetStyles':{},'fontFilesData':{},
         'files':files_arr,'bannerData':{'top':None,'bottom':None},
