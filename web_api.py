@@ -40,6 +40,7 @@ from text_layout import (
     FONT_NAME,
     FRAME_TYPE_LABELS,
     FRAME_TYPES,
+    TranslationFormatError,
     _bubble_interior_region,
     add_custom_font,
     all_font_choices,
@@ -410,6 +411,24 @@ def _page_to_dict(p):
     }
 
 
+def _page_to_light_dict(p):
+    """Lightweight page dict for projects.state (clean_patches stored separately in project_page_patches)."""
+    return {
+        'path': p.path,
+        'bubbles': [_bubble_to_dict(b) for b in p.bubbles] if p.bubbles else [],
+        'error': p.error,
+        'processed': p.processed,
+        'id': p.id,
+        'clean_patches': [],
+        'clean_path': p.clean_path,
+        'source_psd_path': p.source_psd_path,
+        'inpaint_layer_name': p.inpaint_layer_name,
+        'inpaint_base_hash': p.inpaint_base_hash,
+        'image_overlays': p.image_overlays,
+        'psd_crop_rect': p.psd_crop_rect,
+    }
+
+
 def _db_file_sig():
     db_path = ROOT / 'projects.sqlite3'
     wal_path = ROOT / 'projects.sqlite3-wal'
@@ -451,7 +470,15 @@ def _clone_pages(pages):
 
 
 def _clone_masks(masks):
-    return {k: (dict(v) if isinstance(v, dict) else copy.deepcopy(v)) for k, v in masks.items()}
+    out = {}
+    for k, v in masks.items():
+        if isinstance(v, dict):
+            out[k] = dict(v)
+        elif isinstance(v, list):
+            out[k] = [dict(x) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
 
 
 def _project_cache_get(key: str):
@@ -466,7 +493,21 @@ def _project_cache_get(key: str):
     return None
 
 
-def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pages, masks, page_jsons=None, dirty_page_idx=None, prev_cached=None):
+def _project_cache_put(
+    key: str,
+    name: str,
+    json_path: str,
+    font_preset: str,
+    pages,
+    masks,
+    page_jsons=None,
+    dirty_page_idx=None,
+    prev_cached=None,
+    *,
+    dirty_masks=True,
+    dirty_patches=True,
+    storage_v=2,
+):
     ck = (os.path.normcase(os.path.abspath(str(ROOT))), str(key))
     sig = _db_file_sig()
     if (
@@ -476,17 +517,26 @@ def _project_cache_put(key: str, name: str, json_path: str, font_preset: str, pa
         and 0 <= dirty_page_idx < len(pages)
     ):
         cached_pages = list(prev_cached['pages'])
-        cached_pages[dirty_page_idx] = _clone_single_page(pages[dirty_page_idx])
+        cloned_pg = _clone_single_page(pages[dirty_page_idx])
+        if not dirty_patches:
+            cloned_pg.clean_patches = prev_cached['pages'][dirty_page_idx].clean_patches
+        cached_pages[dirty_page_idx] = cloned_pg
     else:
         cached_pages = _clone_pages(pages)
+    cached_masks = (
+        prev_cached['masks']
+        if (not dirty_masks and prev_cached is not None and 'masks' in prev_cached)
+        else _clone_masks(masks)
+    )
     ent = dict(
         sig=sig,
         name=name,
         json_path=json_path,
         font_preset=font_preset,
         pages=cached_pages,
-        masks=_clone_masks(masks),
+        masks=cached_masks,
         page_jsons=list(page_jsons) if page_jsons is not None else None,
+        storage_v=int(storage_v),
     )
     with _cache_lock:
         _PROJECT_CACHE.pop(ck, None)
@@ -509,11 +559,22 @@ def store():
     except sqlite3.DatabaseError:
         pass
     if not is_init:
-        db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT,updated_at REAL DEFAULT 0)')
+        db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,state TEXT,updated_at REAL DEFAULT 0,masks_json TEXT DEFAULT NULL)')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS project_masks('
+            'project_id TEXT PRIMARY KEY, masks_json TEXT NOT NULL)'
+        )
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS project_page_patches('
+            'project_id TEXT NOT NULL, page_idx INTEGER NOT NULL, patches_json TEXT NOT NULL, '
+            'PRIMARY KEY(project_id, page_idx))'
+        )
         try:
             cols = {r[1] for r in db.execute('PRAGMA table_info(projects)').fetchall()}
             if 'updated_at' not in cols:
                 db.execute('ALTER TABLE projects ADD COLUMN updated_at REAL DEFAULT 0')
+            if 'masks_json' not in cols:
+                db.execute('ALTER TABLE projects ADD COLUMN masks_json TEXT DEFAULT NULL')
         except sqlite3.DatabaseError:
             pass
         _INITIALIZED_SQLITE_DBS.add(db_key)
@@ -525,14 +586,30 @@ def _load_full_record(key: str):
     if ent is not None:
         return ent
     with closing(store()) as db:
-        row = db.execute('SELECT name, state FROM projects WHERE id=?', (key,)).fetchone()
-    if not row:
-        raise HTTPException(404, 'ไม่พบโปรเจกต์')
-    name = row[0] or 'manhwa'
-    data = json.loads(row[1])
+        row = db.execute('SELECT name, state, masks_json FROM projects WHERE id=?', (key,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'ไม่พบโปรเจกต์')
+        name = row[0] or 'manhwa'
+        data = json.loads(row[1])
+        storage_v = int(data.get('storage_v') or 1)
+        patch_rows = {}
+        raw_masks_json = row[2]
+        if storage_v >= 2:
+            for pidx, pjson in db.execute(
+                'SELECT page_idx, patches_json FROM project_page_patches WHERE project_id=?', (key,)
+            ).fetchall():
+                try:
+                    patch_rows[int(pidx)] = json.loads(pjson) if pjson else []
+                except Exception:
+                    patch_rows[int(pidx)] = []
+            mrow = db.execute('SELECT masks_json FROM project_masks WHERE project_id=?', (key,)).fetchone()
+            if mrow is not None and mrow[0] is not None:
+                raw_masks_json = mrow[0]
     pages = []
-    for record in data['pages']:
+    for idx_pg, record in enumerate(data['pages']):
         record['bubbles'] = [core.Bubble(**b) for b in record['bubbles']]
+        if storage_v >= 2 and idx_pg in patch_rows:
+            record['clean_patches'] = patch_rows[idx_pg]
         raw_ovs = record.get('image_overlays') or []
         norm_ovs = []
         for raw_ov in raw_ovs:
@@ -550,12 +627,15 @@ def _load_full_record(key: str):
         else:
             record['psd_crop_rect'] = []
         pages.append(core.Page(**record))
-    masks = data.get('masks') or {}
+    if storage_v >= 2 and raw_masks_json is not None:
+        masks = json.loads(raw_masks_json) if raw_masks_json else {}
+    else:
+        masks = data.get('masks') or {}
     jpath = str(data.get('json_path') or '')
     fpreset = str(data.get('font_preset') or '').strip()
-    _project_cache_put(key, name, jpath, fpreset, pages, masks)
+    _project_cache_put(key, name, jpath, fpreset, pages, masks, storage_v=storage_v)
     return _project_cache_get(key) or dict(
-        sig=_db_file_sig(), name=name, json_path=jpath, font_preset=fpreset, pages=pages, masks=masks
+        sig=_db_file_sig(), name=name, json_path=jpath, font_preset=fpreset, pages=pages, masks=masks, storage_v=storage_v
     )
 
 
@@ -636,7 +716,18 @@ def resolve_preset_font(preset_name, frame_type='normal'):
     return info.choice, info.postscript
 
 
-def save(key, name, pages, masks, json_path=None, font_preset=None, dirty_page_idx=None):
+def save(
+    key,
+    name,
+    pages,
+    masks,
+    json_path=None,
+    font_preset=None,
+    dirty_page_idx=None,
+    *,
+    dirty_masks=True,
+    dirty_patches=True,
+):
     cached = _project_cache_get(key)
     if json_path is None:
         json_path = cached['json_path'] if cached is not None else project_json_path(key)
@@ -644,7 +735,14 @@ def save(key, name, pages, masks, json_path=None, font_preset=None, dirty_page_i
         font_preset = (cached['font_preset'] if (cached is not None and cached.get('font_preset')) else project_font_preset(key))
     eff_name = name or (cached['name'] if cached is not None else '')
     eff_preset = str(font_preset or default_preset_name())
-    cached_pjs = cached.get('page_jsons') if cached is not None else None
+    has_v2_cache = (
+        cached is not None
+        and int(cached.get('storage_v') or 1) >= 2
+        and len(cached.get('pages') or ()) == len(pages)
+    )
+    eff_dirty_masks = True if not has_v2_cache else bool(dirty_masks)
+    eff_dirty_patches = True if not has_v2_cache else bool(dirty_patches)
+    cached_pjs = cached.get('page_jsons') if has_v2_cache else None
     if (
         dirty_page_idx is not None
         and cached_pjs is not None
@@ -652,24 +750,60 @@ def save(key, name, pages, masks, json_path=None, font_preset=None, dirty_page_i
         and 0 <= dirty_page_idx < len(pages)
     ):
         page_jsons = list(cached_pjs)
-        page_jsons[dirty_page_idx] = json.dumps(_page_to_dict(pages[dirty_page_idx]), ensure_ascii=False, separators=(',', ':'))
+        page_jsons[dirty_page_idx] = json.dumps(_page_to_light_dict(pages[dirty_page_idx]), ensure_ascii=False, separators=(',', ':'))
     else:
-        page_jsons = [json.dumps(_page_to_dict(p), ensure_ascii=False, separators=(',', ':')) for p in pages]
-    masks_json = json.dumps(masks, ensure_ascii=False, separators=(',', ':'))
+        page_jsons = [json.dumps(_page_to_light_dict(p), ensure_ascii=False, separators=(',', ':')) for p in pages]
     jpath_json = json.dumps(str(json_path or ''), ensure_ascii=False)
     preset_json = json.dumps(eff_preset, ensure_ascii=False)
-    state = '{"pages":[' + ','.join(page_jsons) + '],"masks":' + masks_json + ',"json_path":' + jpath_json + ',"font_preset":' + preset_json + '}'
+    state = '{"storage_v":2,"pages":[' + ','.join(page_jsons) + '],"masks":{},"json_path":' + jpath_json + ',"font_preset":' + preset_json + '}'
+    masks_json = json.dumps(masks, ensure_ascii=False, separators=(',', ':')) if eff_dirty_masks else None
     ts = float(now_ts())
     with closing(store()) as db, db:
         db.execute(
-            'INSERT INTO projects(id,name,state,updated_at) VALUES (?,?,?,?) '
-            'ON CONFLICT(id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at',
+            'INSERT INTO projects(id,name,state,updated_at,masks_json) VALUES (?,?,?,?,NULL) '
+            'ON CONFLICT(id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at, masks_json=NULL',
             (key, name, state, ts),
         )
+        if eff_dirty_masks:
+            db.execute(
+                'INSERT INTO project_masks(project_id,masks_json) VALUES (?,?) '
+                'ON CONFLICT(project_id) DO UPDATE SET masks_json=excluded.masks_json',
+                (key, masks_json),
+            )
+        if eff_dirty_patches:
+            if dirty_page_idx is not None and has_v2_cache and 0 <= dirty_page_idx < len(pages):
+                pj = json.dumps(pages[dirty_page_idx].clean_patches, ensure_ascii=False, separators=(',', ':'))
+                db.execute(
+                    'INSERT INTO project_page_patches(project_id,page_idx,patches_json) VALUES (?,?,?) '
+                    'ON CONFLICT(project_id,page_idx) DO UPDATE SET patches_json=excluded.patches_json',
+                    (key, dirty_page_idx, pj),
+                )
+            else:
+                for idx_pg, pg in enumerate(pages):
+                    pj = json.dumps(pg.clean_patches, ensure_ascii=False, separators=(',', ':'))
+                    db.execute(
+                        'INSERT INTO project_page_patches(project_id,page_idx,patches_json) VALUES (?,?,?) '
+                        'ON CONFLICT(project_id,page_idx) DO UPDATE SET patches_json=excluded.patches_json',
+                        (key, idx_pg, pj),
+                    )
+                db.execute('DELETE FROM project_page_patches WHERE project_id=? AND page_idx>=?', (key, len(pages)))
         if not eff_name:
             row = db.execute('SELECT name FROM projects WHERE id=?', (key,)).fetchone()
             eff_name = row[0] if row and row[0] else 'manhwa'
-    _project_cache_put(key, eff_name, str(json_path or ''), eff_preset, pages, masks, page_jsons=page_jsons, dirty_page_idx=dirty_page_idx, prev_cached=cached)
+    _project_cache_put(
+        key,
+        eff_name,
+        str(json_path or ''),
+        eff_preset,
+        pages,
+        masks,
+        page_jsons=page_jsons,
+        dirty_page_idx=dirty_page_idx,
+        prev_cached=cached,
+        dirty_masks=eff_dirty_masks,
+        dirty_patches=eff_dirty_patches,
+        storage_v=2,
+    )
 
 
 def _load_json_project_file(json_file: Path):
@@ -1128,7 +1262,12 @@ def _sync_cached_visual_centers_to_project(key: str, n: int, computed: dict, ref
                 b.visual_center = list(vc)
                 changed = True
         if changed and ent.get('page_jsons') is not None and n < len(ent['page_jsons']):
-            ent['page_jsons'][n] = json.dumps(_page_to_dict(pages[n]), ensure_ascii=False, separators=(',', ':'))
+            use_light = int(ent.get('storage_v') or 1) >= 2
+            ent['page_jsons'][n] = json.dumps(
+                _page_to_light_dict(pages[n]) if use_light else _page_to_dict(pages[n]),
+                ensure_ascii=False,
+                separators=(',', ':'),
+            )
 
 
 def _schedule_page_visual_centers_bg(key: str, n: int):
@@ -1223,6 +1362,16 @@ def summary(page):
     )
 
 
+@app.exception_handler(TranslationFormatError)
+async def _handle_translation_format_error(request: Request, exc: TranslationFormatError):
+    return JSONResponse({'detail': str(exc)}, status_code=400)
+
+
+@app.exception_handler(ValueError)
+async def _handle_value_error(request: Request, exc: ValueError):
+    return JSONResponse({'detail': str(exc)}, status_code=400)
+
+
 @app.middleware('http')
 async def local_only(request: Request, call_next):
     host = request.url.hostname
@@ -1232,12 +1381,11 @@ async def local_only(request: Request, call_next):
         return Response(status_code=403)
     try:
         return await call_next(request)
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (TranslationFormatError, ValueError) as exc:
+        return JSONResponse({'detail': str(exc)}, status_code=400)
+    except (RuntimeError, OSError) as exc:
         traceback.print_exc()
-        body = {'detail': str(exc)}
-        if getattr(exc, 'line', None) is not None:
-            body['line'] = exc.line
-        return JSONResponse(body, status_code=400)
+        return JSONResponse({'detail': str(exc)}, status_code=400)
     except Exception as exc:
         traceback.print_exc()
         return JSONResponse({'detail': f'เกิดข้อผิดพลาดในเซิร์ฟเวอร์: {exc}'}, status_code=500)
@@ -1769,6 +1917,8 @@ def cleanup_storage(mode: str = 'older_than_7d', current_key: str = '', max_age_
             if deleted_ids:
                 with db:
                     db.executemany('DELETE FROM projects WHERE id=?', [(pid,) for pid in deleted_ids])
+                    db.executemany('DELETE FROM project_masks WHERE project_id=?', [(pid,) for pid in deleted_ids])
+                    db.executemany('DELETE FROM project_page_patches WHERE project_id=?', [(pid,) for pid in deleted_ids])
 
     deleted_id_set = set(deleted_ids)
     deleted_folders = 0
@@ -3181,23 +3331,19 @@ def _default_editor_box(b, layer, im):
 
 
 def _can_fast_update_existing_text_layer(b, d):
-    """True when editing translation on an existing positioned/sized/styled text_layer can skip full image load & OpenCV."""
+    """True when editing translation on an existing laid-out text_layer (PSD, MTP, or Image+OCR) can skip full image load & OpenCV."""
+    if d.get('relayout'):
+        return False
     previous = getattr(b, 'text_layer', None)
-    if not isinstance(previous, dict) or not previous:
-        return False
-    if not previous.get('font_size') or not (previous.get('editor_box') or previous.get('box')):
-        return False
-    if not (
-        previous.get('manual_position')
-        or previous.get('manual_size')
-        or previous.get('psd_imported')
-        or previous.get('manual_effects')
-        or d.get('preserve_style')
-        or ('box' in d)
-        or ('wrapped' in d)
-    ):
-        return False
-    return True
+    if isinstance(previous, dict) and previous:
+        if previous.get('font_size') and (previous.get('editor_box') or previous.get('box')):
+            return True
+    # Direct fast creation when caller already supplies explicit box + font_size (e.g. inline Type tool or #thai first edit)
+    if ('box' in d) and ('font_size' in d):
+        raw_box = d.get('box')
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            return True
+    return False
 
 
 def text_update(im, page, b, d, font_preset=None):
@@ -3261,6 +3407,7 @@ def text_update(im, page, b, d, font_preset=None):
         return
     previous = b.text_layer
     layer = previous
+    used_fast_path = False
     if not layer or 'translation' in d:
         new_norm = (b.translation or '').strip().replace('\r\n', '\n').replace('\r', '\n')
         merged_to_single_line = (
@@ -3274,7 +3421,8 @@ def text_update(im, page, b, d, font_preset=None):
             ed_width = max(0.0, float(prev_ed_box[2]) - float(prev_ed_box[0]))
         if _can_fast_update_existing_text_layer(b, d):
             # Fast targeted update: wrap/measure text only — ZERO 720x12000 image load, ZERO OpenCV prepare_region!
-            layer = _fast_copy_dict(previous)
+            used_fast_path = True
+            layer = _fast_copy_dict(previous) if (isinstance(previous, dict) and previous) else {}
             eff_choice = normalize_font_choice(b.font_choice or layer.get('font_choice') or FONT_NAME)
             cur_fs = float(d.get('font_size', layer.get('font_size', 24)) or 24)
             ref_rect = d.get('box') if (isinstance(d.get('box'), list) and len(d.get('box')) == 4) else (prev_ed_box or layer.get('box') or b.box)
@@ -3302,9 +3450,13 @@ def text_update(im, page, b, d, font_preset=None):
                 layer['leading'] = round(cur_fs * 1.2)
                 layer['auto_leading'] = True
                 if not isinstance(layer.get('color'), list) or len(layer['color']) != 3:
-                    layer['color'] = [0, 0, 0]
+                    layer['color'] = list(d['color']) if (isinstance(d.get('color'), list) and len(d['color']) == 3) else [0, 0, 0]
                 if not isinstance(layer.get('bubble_box'), list) or len(layer['bubble_box']) != 4:
                     layer['bubble_box'] = list(b.box)
+                if not isinstance(layer.get('box'), list) or len(layer['box']) != 4:
+                    layer['box'] = [float(v) for v in ref_rect]
+                if not isinstance(layer.get('editor_box'), list) or len(layer['editor_box']) != 4:
+                    layer['editor_box'] = [float(v) for v in ref_rect]
                 if 'box' not in d and isinstance(prev_ed_box, list) and len(prev_ed_box) == 4:
                     ped = list(prev_ed_box)
                     pw, ph = ped[2] - ped[0], ped[3] - ped[1]
@@ -3315,7 +3467,15 @@ def text_update(im, page, b, d, font_preset=None):
                         pcx = (ped[0] + ped[2]) / 2.0
                         pcy = (ped[1] + ped[3]) / 2.0
                         layer['editor_box'] = [pcx - nw / 2.0, pcy - nh / 2.0, pcx + nw / 2.0, pcy + nh / 2.0]
-            if previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
+            else:
+                layer.setdefault('text', b.translation)
+                layer.setdefault('translation', b.translation)
+                layer.setdefault('font_size', cur_fs)
+                layer.setdefault('leading', round(cur_fs * 1.2))
+                layer.setdefault('auto_leading', True)
+                layer.setdefault('color', list(d['color']) if (isinstance(d.get('color'), list) and len(d['color']) == 3) else [0, 0, 0])
+                layer.setdefault('bubble_box', list(b.box))
+            if isinstance(previous, dict) and previous.get('color_spans') and 'color_spans' not in d and 'style_spans' not in d:
                 layer['color_spans'] = remap_color_spans(
                     previous.get('color_spans'),
                     prev_layer_text or prev_translation,
@@ -3387,10 +3547,13 @@ def text_update(im, page, b, d, font_preset=None):
         layer['manual_font'] = True
     elif font_synced:
         layer['manual_font'] = False
-    old = layer.get('editor_box')
-    if old is None:
-        old = _default_editor_box(b, layer, im)
-    rect = list(map(float, d.get('box', old)))
+    if 'box' in d:
+        rect = list(map(float, d['box']))
+    else:
+        old = layer.get('editor_box')
+        if old is None:
+            old = _default_editor_box(b, layer, im)
+        rect = list(map(float, old))
     x, y, r, bt = rect
     if not all(map(math.isfinite, rect)) or r <= x or bt <= y:
         raise ValueError('ขนาดกรอบไม่ถูกต้อง')
@@ -3420,7 +3583,7 @@ def text_update(im, page, b, d, font_preset=None):
     if (
         isinstance(prev_box_raw, (list, tuple)) and len(prev_box_raw) == 4
         and isinstance(prev_ed_raw, (list, tuple)) and len(prev_ed_raw) == 4
-        and 'translation' not in d
+        and ('translation' not in d or used_fast_path)
     ):
         old_ed_cx = (float(prev_ed_raw[0]) + float(prev_ed_raw[2])) * 0.5
         old_ed_cy = (float(prev_ed_raw[1]) + float(prev_ed_raw[3])) * 0.5
@@ -4122,10 +4285,16 @@ def save_json_project(key: str, d: dict | None = None):
 def import_txt(key: str, d: dict):
     with lock:
         pages, masks = load(key)
-        raw = str(d.get('text', ''))
-        changes, report = detect_and_parse_translations(raw, pages)
+        raw = str((d or {}).get('text', ''))
+        try:
+            changes, report = detect_and_parse_translations(raw, pages)
+        except (TranslationFormatError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
         if not changes:
-            raise ValueError('ไม่พบคำแปลที่จับคู่กับกรอบในโปรเจกต์นี้ — ตรวจรูปแบบรหัสกรอบหรือเลขข้อ')
+            raise HTTPException(
+                status_code=400,
+                detail='ไม่พบคำแปลที่จับคู่กับกรอบในโปรเจกต์นี้ — ตรวจรูปแบบรหัสกรอบหรือเลขข้อ',
+            )
         frame_tags = report.get('frame_tags') or {}
         active_preset = project_font_preset(key)
         laid_out = 0
@@ -4136,7 +4305,7 @@ def import_txt(key: str, d: dict):
                 if b.id not in changes:
                     continue
                 if im is None:
-                    im = core.load_image(p.path)
+                    im = _page_original_image_ro(p)
                 was_manual_font = b.manual_font or bool((b.text_layer or {}).get('manual_font'))
                 b.translation = changes[b.id]
                 if b.id in frame_tags:
@@ -4163,16 +4332,30 @@ def import_txt(key: str, d: dict):
                     laid_out += 1
                 except Exception:
                     layout_failed += 1
-        save(key, '', pages, masks)
-        note = f'นำเข้าคำแปลสำเร็จ {len(changes)}/{report["total_bubbles"]} บอลลูน'
+        save(key, '', pages, masks, dirty_masks=False, dirty_patches=False)
+        truncated_matches = report.get('truncated_matches') or []
+        skipped_missing = report.get('skipped_missing_ids') or []
+        note_parts = [f'นำเข้าสำเร็จ {len(changes)} ช่อง']
+        if truncated_matches:
+            note_parts.append(f'จับคู่รหัสแหว่ง {len(truncated_matches)} ช่อง')
+        if skipped_missing:
+            line_list = ', '.join(str(it.get('line', '?')) for it in skipped_missing[:10])
+            if len(skipped_missing) > 10:
+                line_list += ', …'
+            note_parts.append(f'ข้าม {len(skipped_missing)} ช่องที่ไม่พบรหัสกรอบ (บรรทัด {line_list})')
         if layout_failed:
-            note += f' (จัดวางอัตโนมัติไม่สำเร็จ {layout_failed})'
+            note_parts.append(f'จัดวางอัตโนมัติไม่สำเร็จ {layout_failed} ช่อง')
+        note = ' · '.join(note_parts)
         return dict(
             pages=[summary(p) for p in pages],
             report=report,
             applied=len(changes),
             laid_out=laid_out,
             layout_failed=layout_failed,
+            truncated_count=len(truncated_matches),
+            truncated_matches=truncated_matches,
+            skipped_missing_count=len(skipped_missing),
+            skipped_missing_ids=skipped_missing,
             note=note,
         )
 
@@ -4182,11 +4365,11 @@ def batch_action(key: str, action: str, d: dict):
     with lock:
         pages, masks = load(key)
         if not pages:
-            raise ValueError('ยังไม่มีหน้าการ์ตูนในโปรเจกต์')
+            raise HTTPException(status_code=400, detail='ยังไม่มีหน้าการ์ตูนในโปรเจกต์')
         note = ''
         if action == 'ocr':
             if any(p.bubbles for p in pages) and not d.get('replace'):
-                raise ValueError('ยืนยันการอ่าน OCR ใหม่ทุกหน้าก่อน')
+                raise HTTPException(status_code=400, detail='ยืนยันการอ่าน OCR ใหม่ทุกหน้าก่อน')
             lang = d.get('lang', 'ko+en')
             engine = d.get('engine', 'rapid')
             for k_sess in [k for k in mask_sessions if k[0] == key]:
@@ -4246,7 +4429,7 @@ def batch_action(key: str, action: str, d: dict):
                     total += 1
             note = f'Clean ทุกหน้าสำเร็จ {len(pages)} หน้า • {total} กรอบ • ต้องตรวจเพิ่ม {review}'
         else:
-            raise ValueError('ไม่รองรับคำสั่งทุกหน้านี้')
+            raise HTTPException(status_code=400, detail='ไม่รองรับคำสั่งทุกหน้านี้')
         save(key, '', pages, masks)
         sounds.play({'clean':'clean_all','ocr':'ocr_all','mask':'mask_all'}.get(action,''))
         return dict(pages=[summary(p) for p in pages], note=note)
@@ -4457,7 +4640,7 @@ def _apply_eraser_restore_stroke(key: str, n: int, points, size):
         if patch is None:
             return dict(page=summary(p), patch_id='', applied=False, note='เส้นยางลบอยู่นอกขอบภาพ')
         p.clean_patches.append(patch)
-        save(key, '', pages, masks, dirty_page_idx=n)
+        save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=True)
         return dict(
             page=summary(p),
             patch_id=patch['patch_id'],
@@ -4498,7 +4681,7 @@ def brush_stroke_page(key: str, n: int, d: dict = None):
         if patch is None:
             return dict(page=summary(p), patch_id='', applied=False, note='เส้นแปรงอยู่นอกขอบภาพ')
         p.clean_patches.append(patch)
-        save(key, '', pages, masks, dirty_page_idx=n)
+        save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=True)
         return dict(
             page=summary(p),
             patch_id=patch['patch_id'],
@@ -4535,7 +4718,7 @@ def brush_undo_page(key: str, n: int, d: dict = None):
             brush_redo_store[(key, n, patch_id)] = copy.deepcopy(removed_patch)
             while len(brush_redo_store) > MAX_BRUSH_REDO_CACHE:
                 brush_redo_store.pop(next(iter(brush_redo_store)))
-        save(key, '', pages, masks, dirty_page_idx=n)
+        save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=True)
         dirty_undo = _dirty_region_patch_from_image(_page_clean_image_ro(p), removed_patch.get('box'))
         note = 'ย้อนเส้นยางลบ Eraser แล้ว' if removed_patch.get('method') == 'eraser' else 'ย้อนเส้นแปรง Brush แล้ว'
         return dict(page=summary(p), removed=True, patch_id=patch_id, dirty_patch=dirty_undo, note=note)
@@ -4554,7 +4737,7 @@ def brush_redo_page(key: str, n: int, d: dict = None):
         if cached is None:
             return dict(page=summary(p), restored=False, patch_id=patch_id, note='ไม่พบเส้นแปรงให้ทำซ้ำ')
         p.clean_patches.append(copy.deepcopy(cached))
-        save(key, '', pages, masks, dirty_page_idx=n)
+        save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=True)
         note = 'ทำซ้ำเส้นยางลบ Eraser แล้ว' if cached.get('method') == 'eraser' else 'ทำซ้ำเส้นแปรง Brush แล้ว'
         return dict(page=summary(p), restored=True, patch_id=patch_id, dirty_patch=_dirty_patch_payload(cached), note=note)
 
@@ -4933,7 +5116,7 @@ def api_patch_page_overlay_body(key: str, n: int, d: dict):
                     idx = by_id[oid]
                     p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], entry)
                     changed.append(_overlay_summary_item(p.image_overlays[idx]))
-            save(key, '', pages, masks, dirty_page_idx=n)
+            save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=False)
             return dict(ok=True, overlays=changed, page=summary(p))
         oid = str(payload.get('id') or '').strip()
         if not oid:
@@ -4942,7 +5125,7 @@ def api_patch_page_overlay_body(key: str, n: int, d: dict):
         if idx < 0:
             raise HTTPException(404, 'ไม่พบภาพซ้อนที่ต้องการแก้ไข')
         p.image_overlays[idx] = _patch_overlay_record(p.image_overlays[idx], payload)
-        save(key, '', pages, masks, dirty_page_idx=n)
+        save(key, '', pages, masks, dirty_page_idx=n, dirty_masks=False, dirty_patches=False)
         return dict(ok=True, overlay=_overlay_summary_item(p.image_overlays[idx]), page=summary(p))
 
 
@@ -5045,7 +5228,7 @@ def action(key: str, n: int, action: str, d: dict):
                     if 'session_token' in d:
                         sess['session_token'] = d.get('session_token')
                 else:
-                    raise ValueError('เปิดโหมดแก้ Mask ก่อนระบาย')
+                    raise HTTPException(status_code=400, detail='เปิดโหมดแก้ Mask ก่อนระบาย')
             reg=sess['region']
             strokes_batch = d.get('strokes')
             if isinstance(strokes_batch, list) and strokes_batch:
@@ -5113,13 +5296,23 @@ def action(key: str, n: int, action: str, d: dict):
                 return get_im()
             return size_im
 
+        def _mask_src_for_bubble(bid_val):
+            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != bid_val]
+            if len(other) == len(p.clean_patches):
+                return _page_clean_image_ro(p)
+            clean_src = get_clean_src()
+            return compose_page(clean_src, other) if other else clean_src
+
         note = ''
         extra_out = {}
+        masks_mutated = False
+        patches_mutated = False
         active_preset = str(d.get('font_preset') or project_font_preset(key))
         if action=='pick_color' and (b or is_freehand):
             xy=[int(value) for value in d['point']]
             pick_im = _page_clean_image(p) if _has_clean_image(p) else get_im()
-            if len(xy)!=2 or not (0<=xy[0]<pick_im.width and 0<=xy[1]<pick_im.height):raise ValueError('เลือกจุดภายในภาพ')
+            if len(xy)!=2 or not (0<=xy[0]<pick_im.width and 0<=xy[1]<pick_im.height):
+                raise HTTPException(status_code=400, detail='เลือกจุดภายในภาพ')
             return dict(color=list(pick_im.convert('RGB').getpixel(tuple(xy))))
         if action == 'batch_edit':
             raw_items = d.get('items')
@@ -5128,7 +5321,7 @@ def action(key: str, n: int, action: str, d: dict):
                 shared_patch = d.get('patch') or {}
                 raw_items = [{'id': bid, **shared_patch} for bid in ids_list]
             if not raw_items:
-                raise ValueError('ไม่พบรายการกรอบสำหรับแก้ไขพร้อมกัน')
+                raise HTTPException(status_code=400, detail='ไม่พบรายการกรอบสำหรับแก้ไขพร้อมกัน')
             by_id = {item.id: item for item in p.bubbles}
             updated_count = 0
             for entry in raw_items:
@@ -5141,13 +5334,14 @@ def action(key: str, n: int, action: str, d: dict):
                 if 'bubble_box' in entry:
                     masks.pop(target_b.id, None)
                     masks.pop('undo:' + target_b.id, None)
+                    masks_mutated = True
                 updated_count += 1
             note = f'แก้ไขพร้อมกัน {updated_count} กรอบแล้ว'
         elif action == 'delete_bubbles':
             del_ids = [str(x) for x in (d.get('ids') or []) if x]
             del_set = set(del_ids)
             if not del_set:
-                raise ValueError('เลือกกรอบก่อนลบ')
+                raise HTTPException(status_code=400, detail='เลือกกรอบก่อนลบ')
             deleted_records = []
             kept = []
             for idx, item in enumerate(p.bubbles):
@@ -5166,12 +5360,14 @@ def action(key: str, n: int, action: str, d: dict):
                     kept.append(item)
             p.bubbles = kept
             p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') not in del_set]
+            masks_mutated = True
+            patches_mutated = True
             extra_out['deleted'] = deleted_records
             note = f'ลบแล้ว {len(deleted_records)} กรอบ'
         elif action == 'restore_bubbles':
             restore_items = d.get('items') or []
             if not isinstance(restore_items, list) or not restore_items:
-                raise ValueError('ไม่มีข้อมูลกรอบสำหรับกู้คืน')
+                raise HTTPException(status_code=400, detail='ไม่มีข้อมูลกรอบสำหรับกู้คืน')
             existing_ids = {item.id for item in p.bubbles}
             restored_ids = []
             ordered = sorted(
@@ -5194,11 +5390,13 @@ def action(key: str, n: int, action: str, d: dict):
                     if isinstance(pt, dict):
                         p.clean_patches.append(copy.deepcopy(pt))
             extra_out['restored_ids'] = restored_ids
+            masks_mutated = True
+            patches_mutated = True
             note = f'กู้คืนแล้ว {len(restored_ids)} กรอบ'
         elif action == 'duplicate_bubbles':
             dup_items = d.get('items') or []
             if not isinstance(dup_items, list) or not dup_items:
-                raise ValueError('ไม่มีกรอบสำหรับก๊อปปี้')
+                raise HTTPException(status_code=400, detail='ไม่มีกรอบสำหรับก๊อปปี้')
             by_id = {item.id: item for item in p.bubbles}
             created_ids = []
             created_records = []
@@ -5268,7 +5466,7 @@ def action(key: str, n: int, action: str, d: dict):
                     'patches': [],
                 })
             if not created_ids:
-                raise ValueError('ไม่พบกรอบต้นฉบับสำหรับก๊อปปี้')
+                raise HTTPException(status_code=400, detail='ไม่พบกรอบต้นฉบับสำหรับก๊อปปี้')
             extra_out['created_ids'] = created_ids
             extra_out['created'] = created_records
             note = f'ก๊อปปี้กรอบแล้ว {len(created_ids)} กรอบ'
@@ -5305,6 +5503,7 @@ def action(key: str, n: int, action: str, d: dict):
             if 'bubble_box' in d:
                 masks.pop(b.id, None)
                 masks.pop('undo:' + b.id, None)
+                masks_mutated = True
         elif action == 'page_font':
             previous = {item.id: [item.font_choice, item.text_layer.get('manual_font', True if item.manual_font else None)] for item in p.bubbles}
             applied = {}
@@ -5359,6 +5558,8 @@ def action(key: str, n: int, action: str, d: dict):
             masks.pop(b.id, None)
             masks.pop('undo:' + b.id, None)
             mask_sessions.pop((key, n, b.id), None)
+            masks_mutated = True
+            patches_mutated = True
             note = 'ลบกรอบแล้ว'
         elif action == 'ocr_bubble' and b:
             lang = d.get('lang', 'ko+en')
@@ -5372,7 +5573,7 @@ def action(key: str, n: int, action: str, d: dict):
             im_fx = get_im()
             sampled=sample_style(im_fx,_page_clean_image(p) if _has_clean_image(p) else None,b,include_color=True)
             if 'color' not in sampled:
-                raise ValueError('ดูดสี Auto: แยกเนื้อตัวอักษรจากพื้นหลังไม่ได้')
+                raise HTTPException(status_code=400, detail='ดูดสี Auto: แยกเนื้อตัวอักษรจากพื้นหลังไม่ได้')
             color=sampled.pop('color')
             text_update(im_fx,p,b,{'style':sampled,'color':color})
             number=p.bubbles.index(b)+1
@@ -5381,7 +5582,7 @@ def action(key: str, n: int, action: str, d: dict):
             note=f'ดูดสี Auto (B{number:02d}): สีหลัก #{bytes(color).hex().upper()} · Stroke: {stroke} · Gradient: {gradient}'
         elif action == 'ocr':
             if p.bubbles and not d.get('replace'):
-                raise ValueError('ยืนยันการอ่าน OCR ใหม่ก่อน')
+                raise HTTPException(status_code=400, detail='ยืนยันการอ่าน OCR ใหม่ก่อน')
             lang = d.get('lang', 'ko+en')
             engine = d.get('engine', 'auto')
             for old in p.bubbles:
@@ -5392,6 +5593,8 @@ def action(key: str, n: int, action: str, d: dict):
             for item in p.bubbles:
                 item.font_choice, _ = resolve_preset_font(active_preset, item.frame_type or 'normal')
             p.clean_patches = []
+            masks_mutated = True
+            patches_mutated = True
         elif action == 'translate':
             from gemini_translator import resolve_api_key, translate_pages_with_gemini
 
@@ -5424,6 +5627,7 @@ def action(key: str, n: int, action: str, d: dict):
             del history[:-8]
             _paint_on_region(reg, d['points'], d['radius'], erase=bool(d.get('erase')))
             masks[b.id] = encode_region(reg)
+            masks_mutated = True
         elif action == 'undo' and b:
             history = masks.get('undo:' + b.id, [])
             if history:
@@ -5432,6 +5636,7 @@ def action(key: str, n: int, action: str, d: dict):
                     masks[b.id] = prev
                 else:
                     masks.pop(b.id, None)
+                masks_mutated = True
         elif action == 'mask_start' and is_freehand:
             mask_sessions.pop((key, n, FREEHAND_MASK_ID), None)
             sess = _get_or_init_freehand_session(key, n, _page_clean_image_ro(p))
@@ -5534,6 +5739,7 @@ def action(key: str, n: int, action: str, d: dict):
             extra_out['after_clean_snap_id'] = after_clean_snap_id
             extra_out['dirty_patches'] = [dp for dp in (_dirty_patch_payload(pt) for pt in patches) if dp is not None]
             extra_out['applied'] = True
+            patches_mutated = True
             note = 'คลีนอิสระเรียบร้อย (บันทึกลงภาพคลีนโดยไม่สร้างกรอบเพิ่ม)'
         elif action == 'mask_cancel' and is_freehand:
             skey = (key, n, FREEHAND_MASK_ID)
@@ -5550,9 +5756,7 @@ def action(key: str, n: int, action: str, d: dict):
             return dict(page=summary(p), has_preview=False, note='ยกเลิกโหมดคลีนอิสระแล้ว')
         elif action == 'mask_start' and b:
             mask_sessions.pop((key, n, b.id), None)
-            clean_src = get_clean_src()
-            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-            mask_src = compose_page(clean_src, other) if other else clean_src
+            mask_src = _mask_src_for_bubble(b.id)
             sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             if 'session_token' in d:
                 sess['session_token'] = d.get('session_token')
@@ -5562,9 +5766,7 @@ def action(key: str, n: int, action: str, d: dict):
                 note='โหมดแก้ Mask รายช่อง — ระบายเพิ่ม/ลบ แล้วกด Preview หรือ Enter เพื่อบันทึก',
             )
         elif action=='mask_rebuild' and b:
-            clean_src = get_clean_src()
-            other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-            mask_src = compose_page(clean_src, other) if other else clean_src
+            mask_src = _mask_src_for_bubble(b.id)
             sess=_get_or_init_mask_session(key,n,mask_src,b,masks)
             sess['undo'].append(copy.deepcopy(sess['region']))
             del sess['undo'][:-50]
@@ -5574,9 +5776,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'mask_undo' and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
-                clean_src = get_clean_src()
-                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-                mask_src = compose_page(clean_src, other) if other else clean_src
+                mask_src = _mask_src_for_bubble(b.id)
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             had_preview = sess.get('preview_patch') is not None
             sess['preview_patch'] = None
@@ -5591,9 +5791,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action in ('mask_preview', 'mask_inpaint') and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
-                clean_src = get_clean_src()
-                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-                mask_src = compose_page(clean_src, other) if other else clean_src
+                mask_src = _mask_src_for_bubble(b.id)
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             else:
                 mask_src = sess.get('source') or get_clean_src()
@@ -5635,9 +5833,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'mask_apply' and b:
             sess = mask_sessions.get((key, n, b.id))
             if sess is None:
-                clean_src = get_clean_src()
-                other = [pt for pt in p.clean_patches if pt.get('bubble_id') != b.id]
-                mask_src = compose_page(clean_src, other) if other else clean_src
+                mask_src = _mask_src_for_bubble(b.id)
                 sess = _get_or_init_mask_session(key, n, mask_src, b, masks)
             reg = sess['region']
             patch = sess.get('preview_patch')
@@ -5673,6 +5869,8 @@ def action(key: str, n: int, action: str, d: dict):
             dp_one = _dirty_patch_payload(patch)
             extra_out['dirty_patches'] = [dp_one] if dp_one is not None else []
             extra_out['applied'] = True
+            masks_mutated = True
+            patches_mutated = True
             note = 'บันทึกผล Clean ของกรอบนี้แล้ว'
         elif action == 'mask_cancel':
             cancel_bid = effective_bid or (b.id if b else '')
@@ -5694,7 +5892,7 @@ def action(key: str, n: int, action: str, d: dict):
         elif action == 'crop_undo':
             hist = crop_history.get((key, n), {}).get('undo', [])
             if not hist:
-                raise ValueError('ไม่มีประวัติ Crop ให้ย้อนกลับ')
+                raise HTTPException(status_code=400, detail='ไม่มีประวัติ Crop ให้ย้อนกลับ')
             snap = hist.pop()
             _apply_page_crop_snapshot(key, n, p, masks, snap)
             save(key, '', pages, masks)
@@ -5703,7 +5901,7 @@ def action(key: str, n: int, action: str, d: dict):
             sid = str(d.get('snapshot_id') or '')
             snap = crop_snapshots.get(sid)
             if not snap or snap.get('key') != key or snap.get('n') != n:
-                raise ValueError('ไม่พบประวัติ Crop สำหรับคืนค่า')
+                raise HTTPException(status_code=400, detail='ไม่พบประวัติ Crop สำหรับคืนค่า')
             _apply_page_crop_snapshot(key, n, p, masks, snap)
             save(key, '', pages, masks)
             return dict(page=summary(p), restored=True, note='คืนสภาพภาพสำเร็จ')
@@ -5711,7 +5909,7 @@ def action(key: str, n: int, action: str, d: dict):
             sid = str(d.get('snapshot_id') or '').strip()
             snap = clean_snapshots.get(sid)
             if not snap or snap.get('key') != key or snap.get('n') != n:
-                raise ValueError('ไม่พบประวัติการคลีนสำหรับคืนค่า')
+                raise HTTPException(status_code=400, detail='ไม่พบประวัติการคลีนสำหรับคืนค่า')
             p.clean_patches = copy.deepcopy(snap['clean_patches'])
             snap_bid = snap.get('bubble_id') or ''
             if snap_bid:
@@ -5727,6 +5925,7 @@ def action(key: str, n: int, action: str, d: dict):
             cleaner = get_cleaner()
             clean_src = get_clean_src()
             review = 0
+            new_patches = []
             for item in targets:
                 reg = decode_region(masks[item.id]) if masks.get(item.id, {}).get('manual_edited') else auto_region(clean_src,item)
                 if reg is None:
@@ -5740,11 +5939,22 @@ def action(key: str, n: int, action: str, d: dict):
                 patch['quality'] = quality
                 review += int(quality['needs_review'])
                 p.clean_patches = [v for v in p.clean_patches if v.get('bubble_id') != item.id] + [patch]
+                new_patches.append(patch)
+            extra_out['dirty_patches'] = [dp for dp in (_dirty_patch_payload(pt) for pt in new_patches) if dp is not None]
+            patches_mutated = True
             note = f'คลีน {len(targets)} กรอบ • ต้องตรวจเพิ่ม {review}'
         else:
-            raise ValueError('เลือกกรอบข้อความก่อนใช้คำสั่งนี้')
+            raise HTTPException(status_code=400, detail='เลือกกรอบข้อความก่อนใช้คำสั่งนี้')
         dirty_idx = None if extra_out.get('following_pages') else n
-        save(key, '', pages, masks, dirty_page_idx=dirty_idx)
+        save(
+            key,
+            '',
+            pages,
+            masks,
+            dirty_page_idx=dirty_idx,
+            dirty_masks=masks_mutated,
+            dirty_patches=patches_mutated,
+        )
         return dict(page=summary(p), note=note, **extra_out)
 
 

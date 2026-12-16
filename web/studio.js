@@ -5469,7 +5469,23 @@ function mountInspectorOnce(){
   const nextVal=$('thai').value;
   const nextEmpty=!nextVal.trim();
   const mergedToSingleLine=prevRaw.includes('\n')&&!nextVal.trim().includes('\n');
-  const hadBox=!!(b.text_layer.editor_box||b.text_layer.box);
+  let hadBox=!!(b.text_layer.editor_box||b.text_layer.box);
+  let createdInitialLayer=false;
+  if(!hadBox&&!nextEmpty&&Array.isArray(b.box)&&b.box.length===4){
+   const fsInit=Number(b.text_layer.font_size)||24;
+   b.text_layer=Object.assign({},b.text_layer,{
+    text:nextVal,
+    font_size:fsInit,
+    alignment:b.text_layer.alignment||'center',
+    color:Array.isArray(b.text_layer.color)&&b.text_layer.color.length===3?[...b.text_layer.color]:[0,0,0],
+    rotation:bubbleRotation(b),
+    editor_box:[...b.box],
+    box:[...b.box],
+    bubble_box:[...b.box]
+   });
+   hadBox=true;
+   createdInitialLayer=true;
+  }
   b.translation=nextVal;
   b.text_layer.text=nextVal;
   b.ocr_low_conf=false;
@@ -5478,18 +5494,30 @@ function mountInspectorOnce(){
    syncClearColorSpansUi(b.text_layer);
   }
   if(textSel&&textSel.source==='thai')textSel=null;
-  const expanded=hadBox&&expandBoxToFitActualText(b);
+  const hasExplicitNl=nextVal.trim().includes('\n');
+  const expanded=hadBox&&hasExplicitNl&&expandBoxToFitActualText(b);
   const payload=mergedToSingleLine?{translation:nextVal,prefer_single_line:true}:{translation:nextVal};
-  if(expanded)payload.box=bounds(b);
-  if(hadBox&&nextVal.trim()&&nextVal.trim().includes('\n')){payload.wrapped=nextVal.trim();payload.manual_newlines=true}
+  if(createdInitialLayer){
+   payload.box=bounds(b);
+   payload.font_size=Number(b.text_layer.font_size)||24;
+   payload.alignment=b.text_layer.alignment||'center';
+   payload.color=Array.isArray(b.text_layer.color)?b.text_layer.color:[0,0,0];
+  }else if(expanded){
+   payload.box=bounds(b);
+  }
+  if(hadBox&&nextVal.trim()&&hasExplicitNl){payload.wrapped=nextVal.trim();payload.manual_newlines=true}
   else if(mergedToSingleLine){payload.manual_newlines=false}
   queueEdit(payload);
   // Targeted DOM update for ONLY the active bubble + its single sidebar row (zero full-page draw()/sidebar()!).
   const node=$('overlay')?.querySelector('.bubble[data-id="'+CSS.escape(b.id)+'"]');
-  if(node&&hadBox&&prevEmpty===nextEmpty){
+  if(node&&hadBox&&(prevEmpty===nextEmpty||createdInitialLayer)){
    const stInfo=statusOf(b);
    node.classList.remove('st-low','st-untranslated','st-ready');
    node.classList.add(stInfo.cls);
+   if(createdInitialLayer&&!maskEdit&&(view==='thai'||compareOriginal)){
+    node.classList.add('view-thai');
+    node.querySelector('.badge')?.remove();
+   }
    applyLiveBubbleNodeStyle(node,b);
    if(!updateSidebarBubbleRow(b))sidebar();
    updateCoordInfo();
@@ -8592,15 +8620,44 @@ async function command(action,all=false,extra={}){
   fx:'กำลังดูดสี Auto fx…'
  };
  return withBusy(async()=>{
-  const result=await api(key+'/page/'+n+'/'+action,{id:all?null:id,...extra});
+  const prevCleanIds=new Set(Array.isArray(page()?.cleaned_ids)?page().cleaned_ids:[]);
+  const targetBid=all?null:id;
+  const result=await api(key+'/page/'+n+'/'+action,{id:targetBid,...extra});
+  const isImageUnchanged=(action==='fx'||action==='ocr_bubble'||action==='translate');
+  if(isImageUnchanged){
+   const editedIds=all?(result.page?.bubbles||[]).map(x=>x.id):[result.id||targetBid].filter(Boolean);
+   reconcileEditedPageInPlace(n,result.page,editedIds);
+   if(result.id)setSingleSelection(result.id);
+   else{
+    pruneSelection();
+    if(!bubble())setSingleSelection(page().bubbles[0]?.id||'');
+   }
+   inspect();
+   info(result.note||'บันทึกแล้ว','','success');
+   return result;
+  }
+  normalizePageBubbleCoords(result.page);
   pages[n]=result.page;
   if(result.id)setSingleSelection(result.id);
   else{
    pruneSelection();
    if(!bubble())setSingleSelection(page().bubbles[0]?.id||'');
   }
+  const dirtyPatches=Array.isArray(result?.dirty_patches)?result.dirty_patches:[];
+  const curP=page();
+  const isTallPage=!!curP&&(Number(curP.width)||0)*(Number(curP.height)||0)>=2500000;
+  const canPatchClean=action==='clean'&&!all&&dirtyPatches.length&&isTallPage&&view!=='original'&&!prevCleanIds.has(targetBid);
   if(action==='clean'||action==='ocr'||action==='mask_apply')clearBitmapCache(key,n);
-  revision++;refresh();prewarmPageCleanBitmap();info(result.note||'บันทึกแล้ว','','success');
+  revision++;
+  if(canPatchClean){
+   await commitDirtyPatchesInRaf(dirtyPatches,()=>{
+    sidebar();inspect();bars();
+    if(!syncOverlayModeState())draw();
+   });
+  }else{
+   refresh();
+  }
+  prewarmPageCleanBitmap();info(result.note||'บันทึกแล้ว','','success');
   return result
  },loadingLabels[action]||'กำลังประมวลผล…')
 }
@@ -8614,6 +8671,7 @@ async function batch(action,extra={},targetView=null){
   if(maskEdit)await cancelMaskEdit(true);
   const result=await api(key+'/batch/'+action,extra);
   pages=result.pages;
+  if(Array.isArray(pages))pages.forEach(normalizePageBubbleCoords);
   pruneSelection();
   if(!bubble())setSingleSelection(page()?.bubbles[0]?.id||'');
   if(targetView)view=targetView;
@@ -8992,7 +9050,10 @@ async function applyMaskEdit(){
   const payload=isFreehand
    ? {id:FREEHAND_MASK_ID,bubble_id:'',freehand:true,session_token:tok,method:methodVal,color:colorVal,auto_expand_glow:autoHalo}
    : {id:bid,bubble_id:bid,freehand:false,session_token:tok,method:methodVal,color:colorVal,auto_expand_glow:autoHalo};
+  const prevCleanedBeforeApply=Array.isArray(pages[pageIdx]?.cleaned_ids)&&pages[pageIdx].cleaned_ids.includes(bid);
+  const hadSeparateArt=maskPreviewOn||(!isFreehand&&prevCleanedBeforeApply);
   const res=await api(projKey+'/page/'+pageIdx+'/mask_apply',payload,{timeoutMs:90000});
+  normalizePageBubbleCoords(res.page);
   pages[pageIdx]=res.page;
   if(res?.before_clean_snap_id&&res?.after_clean_snap_id&&key===projKey&&n===pageIdx){
    pushHistoryEntry(
@@ -9002,11 +9063,12 @@ async function applyMaskEdit(){
    );
   }
   const dirtyPatches=Array.isArray(res?.dirty_patches)?res.dirty_patches:[];
-  const finalizeMaskExit=()=>{
+  const wasApplied=res?.applied!==false&&(dirtyPatches.length>0||!isFreehand);
+  const finalizeMaskExit=(clearCache=true)=>{
    maskEdit=false;maskFreehand=false;maskPreviewOn=false;hasMaskPreview=false;compareOriginal=false;view='thai';move=prevMove;
    resetMaskStrokeState();
    invalidateCurrentPageMaskCache(bid);
-   clearBitmapCache(projKey,pageIdx);
+   if(clearCache)clearBitmapCache(projKey,pageIdx);
    document.body.classList.remove('mask-editing','mask-painting');
    const c=$('paint');
    if(c){c.style.opacity='1';c.width=1;c.dataset.ready=''}
@@ -9015,14 +9077,21 @@ async function applyMaskEdit(){
    if(!syncOverlayModeState())draw();
    updateCursor();
   };
+  if(!wasApplied){
+   finalizeMaskExit(false);
+   info(res.note||'ยังไม่ได้ระบายจุดที่จะคลีน','','info');
+   return;
+  }
   revision++;
   const curP=page();
   const isTallPage=!!curP&&(Number(curP.width)||0)*(Number(curP.height)||0)>=2500000;
   if(dirtyPatches.length&&isTallPage){
-   // Tall page (>=2.5MP): decode small dirty-rect patches offscreen first while #paint remains intact,
-   // paint patch + clear #paint in ONE rAF (instant commit!), then swap pre-decoded #art in background.
-   await commitDirtyPatchesInRaf(dirtyPatches,finalizeMaskExit);
-   image({keepPaintUntilReady:false,clearPatches:true});
+   // Tall page (>=2.5MP): paint dirty-rect patch onto #artPatches in ONE rAF with ZERO full-page /image refetch
+   // whenever #art already holds the clean base image (Mode J freehand or first clean of bubble in Mode M)!
+   await commitDirtyPatchesInRaf(dirtyPatches,()=>finalizeMaskExit(true));
+   if(hadSeparateArt){
+    image({keepPaintUntilReady:false,clearPatches:true});
+   }
   }else{
    // Standard page: pre-fetch & pre-decode clean #art offscreen while #paint stays visible,
    // then swap #art + clear #paint + hide #cleanPanel atomically in ONE rAF (zero flash!).
@@ -12101,8 +12170,10 @@ async function openTxtModal(){
   const loadSeq=info('กำลังนำเข้าและจัดวางคำแปล…','','loading');
   try{
    const res=await api(key+'/txt/import',{text:area.value});
-   pages=res.pages;if(!bubble())id=page()?.bubbles[0]?.id||'';
-   view='thai';revision++;refresh();
+   pages=res.pages;
+   if(Array.isArray(pages))pages.forEach(normalizePageBubbleCoords);
+   if(!bubble())id=page()?.bubbles[0]?.id||'';
+   view='thai';refresh();
    $('dialog').close();
    info(res.note||'นำเข้าคำแปลสำเร็จ','','success')
   }catch(err){

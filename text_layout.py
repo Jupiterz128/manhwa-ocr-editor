@@ -2225,7 +2225,37 @@ def _labelled_items(rows):
     return items
 
 
-def detect_and_parse_translations(text,pages):
+def _match_truncated_bubble_id(raw_id, targets):
+    """Match a bubble ID exactly, or via unique prefix/substring when AI truncated 1-4 chars.
+
+    Returns `(matched_id, was_truncated)`. If not uniquely matched, returns `(None, False)`.
+    """
+    cand = str(raw_id or '').strip().strip('`*_ ')
+    if not cand:
+        return None, False
+    if cand in targets:
+        return cand, False
+    cand_low = cand.lower()
+    exact_ci = [tid for tid in targets if tid.lower() == cand_low]
+    if len(exact_ci) == 1:
+        return exact_ci[0], False
+    if len(cand) >= 6:
+        prefix_matches = [
+            tid for tid in targets
+            if 1 <= (len(tid) - len(cand)) <= 4 and tid.lower().startswith(cand_low)
+        ]
+        if len(prefix_matches) == 1:
+            return prefix_matches[0], True
+        sub_matches = [
+            tid for tid in targets
+            if 1 <= (len(tid) - len(cand)) <= 4 and cand_low in tid.lower()
+        ]
+        if len(sub_matches) == 1:
+            return sub_matches[0], True
+    return None, False
+
+
+def detect_and_parse_translations(text, pages, *, strict_ids=False):
     bubbles=[b for p in pages for b in p.bubbles]
     if len({b.id for b in bubbles})!=len(bubbles):raise ValueError('รหัสกรอบซ้ำในโปรเจกต์')
     rows=[r for r in text.lstrip('\ufeff').splitlines() if r.strip()]
@@ -2237,9 +2267,10 @@ def detect_and_parse_translations(text,pages):
     changes={}
     items=[]
     extra=0
+    id_details={'truncated_matches': [], 'skipped_missing_ids': [], 'skipped_duplicate_ids': []}
     if 'id' in headers:
         fmt='id_template'
-        changes=_parse_id_template(text,pages,notes)
+        changes=_parse_id_template(text,pages,notes,strict_ids=strict_ids,details=id_details)
     elif sum('\t' in r for r in rows)>.6*len(rows):
         fmt='tsv'
         for row in rows:
@@ -2304,17 +2335,34 @@ def detect_and_parse_translations(text,pages):
         category,changes[bid]=extract_frame_tag(value)
         if category:tags[bid]=category
     samples=[(i,b.text,changes[b.id]) for i,b in enumerate(bubbles,1) if b.id in changes][:5]
+    truncated_matches=id_details['truncated_matches']
+    skipped_missing_ids=id_details['skipped_missing_ids']
+    skipped_duplicate_ids=id_details['skipped_duplicate_ids']
+    extra_total=extra+len(skipped_missing_ids)
     if extra:notes.append(f'มี {extra} รายการที่จับคู่ไม่ได้')
-    return changes,dict(detected_format=fmt,matched_count=len(changes),total_bubbles=len(bubbles),
-                        unmatched_bubbles=len(bubbles)-len(changes),extra_items=extra,frame_tags=tags,samples=samples,warnings=notes)
+    return changes,dict(
+        detected_format=fmt,
+        matched_count=len(changes),
+        total_bubbles=len(bubbles),
+        unmatched_bubbles=len(bubbles)-len(changes),
+        extra_items=extra_total,
+        truncated_matches=truncated_matches,
+        truncated_count=len(truncated_matches),
+        skipped_missing_ids=skipped_missing_ids,
+        skipped_missing_count=len(skipped_missing_ids),
+        skipped_duplicate_ids=skipped_duplicate_ids,
+        frame_tags=tags,
+        samples=samples,
+        warnings=notes,
+    )
 
 
 def parse_translations(text,pages,notices=None):
-    changes,report=detect_and_parse_translations(text,pages)
+    changes,report=detect_and_parse_translations(text,pages,strict_ids=True)
     # Preserve the legacy API's ambiguity/error policy for a single unnumbered pair.
     if report['detected_format']=='labelled_pairs' and sum(
             (translation_header(row.strip()) or (None,))[0]=='source' for row in text.splitlines())==1:
-        _parse_id_template(text,pages,None)
+        _parse_id_template(text,pages,None,strict_ids=True)
     for page in pages:
         for bubble in page.bubbles:
             if bubble.id in report["frame_tags"]:
@@ -2325,9 +2373,12 @@ def parse_translations(text,pages,notices=None):
     return changes
 
 
-def _parse_id_template(text,pages,notices=None):
-    """Use exact IDs as authority, or align `[#N]` scripts automatically without manual OCR fixes."""
+def _parse_id_template(text,pages,notices=None,*,strict_ids=False,details=None):
+    """Use exact IDs as authority, with unique truncated-ID recovery & tolerant skip of deleted IDs."""
     notes=[]
+    truncated_matches=[]
+    skipped_missing_ids=[]
+    skipped_duplicate_ids=[]
     targets={b.id:b for p in pages for b in p.bubbles}
     if len(targets)!=sum(len(p.bubbles) for p in pages):raise ValueError('โปรเจกต์มีรหัสกรอบซ้ำ กรุณาตรวจโปรเจกต์ก่อนนำเข้า')
     rows=text.lstrip('\ufeff').splitlines()
@@ -2347,33 +2398,82 @@ def _parse_id_template(text,pages,notices=None):
                 if current:records.append((start,current))
                 current={}
             if not current:start=lineno
-            if key in current:raise TranslationFormatError('หัวข้อซ้ำในรายการคำแปล: '+canonical,lineno)
+            if key in current:
+                if strict_ids:
+                    raise TranslationFormatError('หัวข้อซ้ำในรายการคำแปล: '+canonical,lineno)
+                notes.append(f'บรรทัด {lineno}: พบหัวข้อซ้ำ ({canonical}:) — ข้ามบรรทัดนี้')
+                continue
             current[key]=value;field=key
         elif field in ('source','translation'):current[field]+='\n'+line
-        else:raise TranslationFormatError('อ่านหัวข้อไม่ออก: '+line[:100]+'\nใช้ รหัส: / คำต้นฉบับ: / คำแปลไทย: หรือรูปแบบ [#1] จากไดร์ฟ',lineno)
+        else:
+            if strict_ids:
+                raise TranslationFormatError('อ่านหัวข้อไม่ออก: '+line[:100]+'\nใช้ รหัส: / คำต้นฉบับ: / คำแปลไทย: หรือรูปแบบ [#1] จากไดร์ฟ',lineno)
+            notes.append(f'บรรทัด {lineno}: ข้ามข้อความที่ไม่ใช่หัวข้อ ({line[:60]})')
     if current:records.append((start,current))
     changes={};seen=set()
+    first_missing_err=None
     for lineno,record in records:
         required=('translation',) if record.get('id') else ('source','translation')
         if any(key not in record for key in required):
             missing=[label+':' for label,key in keys.items() if key in required and key not in record]
-            raise TranslationFormatError('รายการนี้ขาดหัวข้อ '+', '.join(missing),lineno)
-        bid=record.get('id')
+            err_msg='รายการนี้ขาดหัวข้อ '+', '.join(missing)
+            if strict_ids:
+                raise TranslationFormatError(err_msg,lineno)
+            if first_missing_err is None:
+                first_missing_err=(err_msg,lineno)
+            notes.append(f'บรรทัด {lineno}: ข้ามรายการที่ไม่สมบูรณ์ ({err_msg})')
+            continue
+        raw_bid=record.get('id')
+        bid=raw_bid
         if bid is None:
             matches=[b.id for b in targets.values() if normalize(b.text)==normalize(record['source'])]
             if len(matches)!=1:
                 skel=_text_skeleton(record['source'])
                 matches=[b.id for b in targets.values() if skel and _text_skeleton(b.text)==skel] if skel else []
-            if len(matches)!=1:raise TranslationFormatError('คำต้นฉบับซ้ำหรือหาไม่พบ กรุณาใช้ไฟล์ส่งแปลที่มีรหัสกรอบ หรือรูปแบบ [#1]',lineno)
+            if len(matches)!=1:
+                if strict_ids:
+                    raise TranslationFormatError('คำต้นฉบับซ้ำหรือหาไม่พบ กรุณาใช้ไฟล์ส่งแปลที่มีรหัสกรอบ หรือรูปแบบ [#1]',lineno)
+                skipped_missing_ids.append({'line': lineno, 'raw_id': str(record.get('source') or '')[:40]})
+                notes.append(f'บรรทัด {lineno}: ข้ามรายการที่จับคู่คำต้นฉบับไม่ได้')
+                continue
             bid=matches[0]
-        if bid not in targets:raise TranslationFormatError('ไม่พบรหัสกรอบในโปรเจกต์นี้: '+bid,lineno)
-        if bid in seen:raise TranslationFormatError('รหัสกรอบซ้ำในคำแปล: '+bid,lineno)
+        else:
+            matched_bid, was_truncated = _match_truncated_bubble_id(raw_bid, targets)
+            if matched_bid is None:
+                if strict_ids:
+                    raise TranslationFormatError('ไม่พบรหัสกรอบในโปรเจกต์นี้: '+str(raw_bid),lineno)
+                skipped_missing_ids.append({'line': lineno, 'raw_id': str(raw_bid).strip()})
+                notes.append(f'บรรทัด {lineno}: ข้ามรหัสกรอบที่ไม่พบในโปรเจกต์ ({str(raw_bid).strip()})')
+                continue
+            if was_truncated:
+                truncated_matches.append({'line': lineno, 'raw_id': str(raw_bid).strip(), 'matched_id': matched_bid})
+                notes.append(f'บรรทัด {lineno}: จับคู่รหัสแหว่ง {str(raw_bid).strip()} → {matched_bid}')
+            bid=matched_bid
+        if bid in seen:
+            if strict_ids:
+                raise TranslationFormatError('รหัสกรอบซ้ำในคำแปล: '+bid,lineno)
+            skipped_duplicate_ids.append({'line': lineno, 'raw_id': str(raw_bid or bid).strip(), 'matched_id': bid})
+            notes.append(f'บรรทัด {lineno}: ข้ามรหัสกรอบซ้ำ ({bid})')
+            continue
         seen.add(bid)
         if 'source' not in record or normalize(targets[bid].text)!=normalize(record['source']):
             notes.append(f'บรรทัด {lineno}: ใช้รหัสกรอบ {bid} จับคู่คำแปล แม้ต้นฉบับต่างหรือไม่มี — เก็บต้นฉบับในโปรเจกต์เดิม')
         value=record['translation'].strip()
         if value:changes[bid]=value
-    if not changes:raise ValueError('ยังไม่มีคำแปลไทยให้นำเข้า — ตรวจว่าเปิดไฟล์ที่แปลเสร็จแล้ว และมีข้อความหลัง คำแปลไทย:')
+    if details is not None:
+        details['truncated_matches']=truncated_matches
+        details['skipped_missing_ids']=skipped_missing_ids
+        details['skipped_duplicate_ids']=skipped_duplicate_ids
+    if not changes:
+        if skipped_missing_ids:
+            sample_lines=', '.join(str(x['line']) for x in skipped_missing_ids[:5])
+            raise TranslationFormatError(
+                f'ไม่พบรหัสกรอบที่ตรงกับโปรเจกต์นี้เลย (ข้ามทั้งหมด {len(skipped_missing_ids)} รายการ · บรรทัด {sample_lines})',
+                skipped_missing_ids[0]['line'],
+            )
+        if first_missing_err is not None:
+            raise TranslationFormatError(first_missing_err[0], first_missing_err[1])
+        raise ValueError('ยังไม่มีคำแปลไทยให้นำเข้า — ตรวจว่าเปิดไฟล์ที่แปลเสร็จแล้ว และมีข้อความหลัง คำแปลไทย:')
     if notices is not None:notices.extend(notes)
     return changes
 
